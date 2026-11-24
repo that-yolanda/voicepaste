@@ -740,6 +740,8 @@
       "download": "Download",
       "configure_model": "Configure {{model}}",
       "param_temperature": "Temperature",
+      "param_reasoning": "Reasoning",
+      "param_reasoning.tooltip": "Turn this on to use the model’s default reasoning behavior. If the model rejects the off setting, turn it on and test again.",
       "param_temperature.tooltip": "Lower is more stable, higher more creative.",
       "param_max_tokens": "Max tokens",
       "param_max_tokens.tooltip": "Maximum tokens per response.",

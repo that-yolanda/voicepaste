@@ -481,7 +481,7 @@ mod tests {
                 params: Some(LlmModelParams {
                     temperature: Some(0.3),
                     max_tokens: Some(42),
-                    top_p: None,
+                    ..Default::default()
                 }),
                 ..Default::default()
             }]),

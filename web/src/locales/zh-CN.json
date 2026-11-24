@@ -740,6 +740,8 @@
       "download": "下载",
       "configure_model": "配置 {{model}}",
       "param_temperature": "温度",
+      "param_reasoning": "推理",
+      "param_reasoning.tooltip": "打开时使用模型默认的推理行为。如果模型拒绝关闭推理，打开后再测试。",
       "param_temperature.tooltip": "越低越稳定，越高越发散。",
       "param_max_tokens": "最大输出长度",
       "param_max_tokens.tooltip": "单次回复的最大 token 数。",

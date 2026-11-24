@@ -412,17 +412,6 @@ pub async fn polish_transcript(
     }
 }
 
-/// OpenAI 模型是否接受 `reasoning_effort`（推理模型：o 系列 / GPT-5）。
-/// 把 reasoning_effort 发给非推理模型（gpt-4o / gpt-4.1 等）会被 API 拒绝。
-fn is_openai_reasoning_model(model: &str) -> bool {
-    let m = model.to_ascii_lowercase();
-    m.starts_with("o1")
-        || m.starts_with("o3")
-        || m.starts_with("o4")
-        || m.starts_with("o5")
-        || m.starts_with("gpt-5")
-}
-
 /// Wall-clock budget for a single LLM attempt. Generous enough to ride out a
 /// briefly degraded provider; with reasoning disabled a healthy response takes
 /// a few seconds, so hitting this means the service itself is struggling.
@@ -432,8 +421,8 @@ const LLM_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 const LLM_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
 /// How many attempts a single polishing call may spend, including the first.
 const LLM_MAX_ATTEMPTS: u32 = 3;
-/// Output token budget. With reasoning disabled this is answer text only.
-const LLM_MAX_TOKENS: u32 = 4096;
+/// Default output budget, including reasoning where the provider counts it.
+const LLM_MAX_TOKENS: u32 = 8_000;
 
 /// Shared HTTP client. Building a fresh `reqwest::Client` per call forced a new
 /// TLS handshake on every polish, spending part of the request budget on setup
@@ -514,14 +503,8 @@ fn resolve_endpoint(config: &LlmConfig, registry: &ModelRegistry) -> Result<Reso
     })
 }
 
-/// Build the OpenAI-compatible chat-completions payload.
-///
-/// Polishing is a deterministic rewriting task with no need for reasoning, so
-/// providers that expose a thinking switch get it turned off. This is not just
-/// a latency optimization: reasoning tokens are drawn from the same `max_tokens`
-/// budget as the answer, so a thinking model on a long transcript can spend the
-/// entire budget deliberating and return `finish_reason: "length"` with empty
-/// content — which is exactly how polishing used to fail intermittently.
+/// Build the OpenAI-compatible payload. By default translations and polishing
+/// request no reasoning. Opting in leaves reasoning to the provider's default.
 fn build_request_body(
     provider_id: &str,
     model: &str,
@@ -539,63 +522,29 @@ fn build_request_body(
         "max_tokens": LLM_MAX_TOKENS,
     });
 
-    match provider_id {
-        // Luna supports no-thinking mode; use the current completion budget field.
-        "openai" if model.starts_with("gpt-6-luna") => {
-            body["reasoning_effort"] = json!("none");
-            body.as_object_mut().unwrap().remove("temperature");
-            body.as_object_mut().unwrap().remove("max_tokens");
-            body["max_completion_tokens"] = json!(LLM_MAX_TOKENS);
-        }
-        "anthropic" if model.starts_with("claude-haiku-5-5") => {
-            body.as_object_mut().unwrap().remove("temperature");
-            body["thinking"] = json!({ "type": "disabled" });
-        }
-        "qwen" if qwen_supports_no_thinking(model) => {
-            body["enable_thinking"] = json!(false);
-        }
-        "siliconflow" if model.starts_with("Qwen/Qwen3.5-") => {
-            body["enable_thinking"] = json!(false);
-        }
-        // Flash-Lite defaults to minimal thinking and ignores custom sampling.
-        "gemini" if model.starts_with("gemini-3.5-flash-lite") => {
-            body.as_object_mut().unwrap().remove("temperature");
-        }
-        // openrouter: `reasoning.effort` is tolerated — it disables thinking on
-        // reasoning models and is ignored by the rest.
-        "openrouter" => {
-            body["reasoning"] = json!({ "effort": "none" });
-            if model.starts_with("openai/gpt-6-luna") {
-                body.as_object_mut().unwrap().remove("temperature");
+    let openai_luna = provider_id == "openai" && model.starts_with("gpt-6-luna");
+    if openai_luna {
+        body.as_object_mut().unwrap().remove("max_tokens");
+        body["max_completion_tokens"] = json!(LLM_MAX_TOKENS);
+    }
+    if openai_luna
+        || (provider_id == "openrouter" && model.starts_with("openai/gpt-6-luna"))
+        || (provider_id == "anthropic" && model.starts_with("claude-haiku-5-5"))
+        || (provider_id == "gemini" && model.starts_with("gemini-3.5-flash-lite"))
+    {
+        body.as_object_mut().unwrap().remove("temperature");
+    }
+
+    if !params.and_then(|p| p.reasoning_enabled).unwrap_or_default() {
+        match provider_id {
+            "qwen" | "siliconflow" => body["enable_thinking"] = json!(false),
+            "deepseek" | "bytedance" | "anthropic" => {
+                body["thinking"] = json!({ "type": "disabled" });
             }
+            "openrouter" => body["reasoning"] = json!({ "effort": "none" }),
+            "openai" | "gemini" | "ollama" => body["reasoning_effort"] = json!("none"),
+            _ => {}
         }
-        // deepseek: the current models (deepseek-flash / deepseek-v4-pro) are
-        // reasoning models that think by default. `reasoning_effort: "none"` is
-        // accepted on the OpenAI-compatible endpoint and drops reasoning tokens
-        // to zero, leaving the whole budget for the answer.
-        "deepseek" => {
-            body["reasoning_effort"] = json!("none");
-        }
-        // bytedance: Doubao-Seed models think by default; the Ark
-        // OpenAI-compatible endpoint accepts `thinking` to disable it. Older
-        // 1.5 models reject unknown params, so gate on the Seed prefix.
-        "bytedance" if model.starts_with("doubao-seed") => {
-            body["thinking"] = json!({ "type": "disabled" });
-        }
-        // ollama's thinking models (qwen3 family) reason by default and are slow
-        // about it on local CPUs. Send both the native `think:false` switch and
-        // the OpenAI-style `reasoning_effort`, so the endpoint disables thinking
-        // whichever one it understands; plain models ignore both.
-        "ollama" => {
-            body["think"] = json!(false);
-            body["reasoning_effort"] = json!("none");
-        }
-        // openai: `reasoning_effort` only applies to the o-series / GPT-5 models
-        // and is rejected (400) by gpt-4o / gpt-4.1, so gate it on the model.
-        "openai" if is_openai_reasoning_model(model) => {
-            body["reasoning_effort"] = json!("minimal");
-        }
-        _ => {}
     }
 
     // User-set per-model inference parameters win last — an explicit choice in
@@ -618,39 +567,6 @@ fn build_request_body(
     }
 
     body
-}
-
-/// Only documented hybrid text models get the switch. Reasoning-only,
-/// older and third-party models must not receive an unsupported parameter.
-fn qwen_supports_no_thinking(model: &str) -> bool {
-    if model == "qwen3.7-max-2026-05-17" {
-        return false;
-    }
-    [
-        "qwen3.8-max",
-        "qwen3.8-flash",
-        "qwen3.8-27b",
-        "qwen3.7-max",
-        "qwen3.7-plus",
-        "qwen3.7-flash",
-        "qwen3.6-plus",
-        "qwen3.6-flash",
-        "qwen3.6-35b-a3b",
-        "qwen3.5-plus",
-        "qwen3.5-flash",
-        "qwen3.5-397b-a17b",
-        "qwen3.5-122b-a10b",
-        "qwen3.5-27b",
-        "qwen3.5-35b-a3b",
-    ]
-    .iter()
-    .any(|prefix| {
-        model == *prefix
-            || model
-                .strip_prefix(prefix)
-                .and_then(|suffix| suffix.strip_prefix('-'))
-                .is_some_and(|suffix| suffix.starts_with(|c: char| c.is_ascii_digit()))
-    })
 }
 
 /// Pull the provider's own explanation out of an error body. Providers return
@@ -683,23 +599,29 @@ fn extract_api_error_message(body: &str) -> String {
 }
 
 /// Map an HTTP failure onto an `AppError`, preferring the provider's own
-/// wording as `detail`. A 400 that names the model is reported as a model
-/// error so the message points the user at the model field rather than at
-/// "bad request". A 404 only means "model not found" when the body says so; a
+/// wording as `detail`. A 400 about reasoning parameters is a rejected request.
+/// Other 400s that name the model point the user at the model field.
+/// A 404 only means "model not found" when the body says so; a
 /// bare 404 from a mis-typed URL would otherwise send the user hunting for a
 /// model name.
 fn classify_http_error(status: u16, body: &str) -> AppError {
     let detail = extract_api_error_message(body);
-    let mentions_model = {
-        let lower = detail.to_ascii_lowercase();
-        lower.contains("model")
-    };
+    let lower = detail.to_ascii_lowercase();
+    let mentions_model = lower.contains("model");
+    let mentions_reasoning = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
+        .any(|word| {
+            matches!(
+                word,
+                "enable_thinking" | "thinking" | "reasoning_effort" | "reasoning"
+            )
+        });
     let code = match status {
         401 | 403 => AppErrorCode::LlmAuthInvalid,
         404 if mentions_model => AppErrorCode::LlmModelNotFound,
         404 => AppErrorCode::LlmUrlNotFound,
         429 => AppErrorCode::LlmRateLimited,
-        400 | 422 if mentions_model => AppErrorCode::LlmModelNotFound,
+        400 | 422 if mentions_model && !mentions_reasoning => AppErrorCode::LlmModelNotFound,
         500..=599 => AppErrorCode::LlmServerError,
         _ => AppErrorCode::LlmRequestRejected,
     };
@@ -1117,6 +1039,14 @@ mod tests {
     }
 
     #[test]
+    fn classify_reasoning_parameter_rejection_as_bad_request() {
+        let detail = "This model does not support enable_thinking=false";
+        let error = classify_http_error(400, detail);
+        assert_eq!(error.code, AppErrorCode::LlmRequestRejected);
+        assert_eq!(error.detail.as_deref(), Some(detail));
+    }
+
+    #[test]
     fn permanent_errors_are_not_retried() {
         assert!(!classify_http_error(401, "{}").code.is_retryable());
         assert!(!classify_http_error(404, "{}").code.is_retryable());
@@ -1348,64 +1278,77 @@ mod tests {
     }
 
     #[test]
-    fn lightweight_defaults_avoid_unnecessary_reasoning() {
-        let body = build_request_body("siliconflow", "Qwen/Qwen3.5-4B", "sys", "hi", None);
-        assert_eq!(body["enable_thinking"], json!(false));
-        let body = build_request_body("gemini", "gemini-3.5-flash-lite", "sys", "hi", None);
-        assert!(body.get("temperature").is_none());
-        assert_eq!(body["max_tokens"], json!(LLM_MAX_TOKENS));
-    }
-
-    #[test]
-    fn new_defaults_preserve_saved_models_and_legacy_request_parameters() {
-        let config = make_openai_config();
-        assert_eq!(
-            resolve_endpoint(&config, &empty_registry()).unwrap().model,
-            "gpt-4.1-mini"
-        );
-        for (provider, model) in [
-            ("openai", "gpt-4.1-mini"),
-            ("openrouter", "openai/gpt-4o-mini"),
-            ("anthropic", "claude-haiku-4-5"),
-            ("siliconflow", "deepseek-ai/DeepSeek-V3"),
-            ("gemini", "gemini-2.5-flash-lite"),
+    fn blank_reasoning_settings_disable_thinking_by_provider() {
+        for (provider, field, expected) in [
+            ("qwen", "enable_thinking", json!(false)),
+            ("siliconflow", "enable_thinking", json!(false)),
+            ("deepseek", "thinking", json!({ "type": "disabled" })),
+            ("bytedance", "thinking", json!({ "type": "disabled" })),
+            ("anthropic", "thinking", json!({ "type": "disabled" })),
+            ("openrouter", "reasoning", json!({ "effort": "none" })),
+            ("openai", "reasoning_effort", json!("none")),
+            ("gemini", "reasoning_effort", json!("none")),
+            ("ollama", "reasoning_effort", json!("none")),
         ] {
-            let body = build_request_body(provider, model, "sys", "hi", None);
-            assert_eq!(body["temperature"], json!(0.3));
-            assert_eq!(body["max_tokens"], json!(LLM_MAX_TOKENS));
-            assert!(body.get("thinking").is_none());
-            assert!(body.get("enable_thinking").is_none());
+            let body = build_request_body(provider, "new-model", "sys", "hi", None);
+            assert_eq!(body[field], expected, "{provider}");
+            assert_eq!(body["max_tokens"], json!(8_000), "{provider}");
         }
     }
 
     #[test]
-    fn deepseek_request_disables_reasoning() {
-        // deepseek-flash reasons by default and draws those tokens from the same
-        // max_tokens budget as the answer, which is what starved the output.
-        let body = build_request_body("deepseek", "deepseek-flash", "sys", "hi", None);
-        assert_eq!(body["reasoning_effort"], json!("none"));
-        assert_eq!(body["max_tokens"], json!(LLM_MAX_TOKENS));
+    fn enabled_reasoning_defers_to_provider_defaults() {
+        let params = LlmModelParams {
+            reasoning_enabled: Some(true),
+            ..Default::default()
+        };
+        for provider in [
+            "qwen",
+            "siliconflow",
+            "deepseek",
+            "bytedance",
+            "anthropic",
+            "openrouter",
+            "openai",
+            "gemini",
+            "ollama",
+            "custom_openai",
+        ] {
+            let body = build_request_body(provider, "new-model", "sys", "hi", Some(&params));
+            for field in [
+                "enable_thinking",
+                "thinking",
+                "reasoning",
+                "reasoning_effort",
+                "think",
+            ] {
+                assert!(body.get(field).is_none(), "{provider}: {field}");
+            }
+        }
     }
 
     #[test]
-    fn openai_reasoning_param_is_gated_on_the_model() {
-        // gpt-4.1 rejects reasoning_effort with a 400; o-series accepts it.
-        assert!(
-            build_request_body("openai", "gpt-4.1-mini", "sys", "hi", None)
-                .get("reasoning_effort")
-                .is_none()
-        );
-        assert_eq!(
-            build_request_body("openai", "o3-mini", "sys", "hi", None)["reasoning_effort"],
-            json!("minimal")
-        );
+    fn custom_gateway_uses_its_default_reasoning() {
+        let body = build_request_body("custom_openai", "new-model", "sys", "hi", None);
+        for field in [
+            "enable_thinking",
+            "thinking",
+            "reasoning",
+            "reasoning_effort",
+            "think",
+        ] {
+            assert!(body.get(field).is_none(), "{field}");
+        }
     }
 
     #[test]
-    fn ollama_request_sends_both_thinking_switches() {
-        let body = build_request_body("ollama", "qwen3", "sys", "hi", None);
-        assert_eq!(body["think"], json!(false));
-        assert_eq!(body["reasoning_effort"], json!("none"));
+    fn saved_openai_model_still_uses_legacy_sampling_and_budget_fields() {
+        let config = make_openai_config();
+        let resolved = resolve_endpoint(&config, &empty_registry()).unwrap();
+        assert_eq!(resolved.model, "gpt-4.1-mini");
+        let body = build_request_body("openai", &resolved.model, "sys", "hi", None);
+        assert_eq!(body["temperature"], json!(0.3));
+        assert_eq!(body["max_tokens"], json!(8_000));
     }
 
     // ── model resolution tests (provider → models → default_model) ─────────
@@ -1463,7 +1406,7 @@ mod tests {
                 params: Some(LlmModelParams {
                     temperature: Some(0.7),
                     max_tokens: Some(2048),
-                    top_p: None,
+                    ..Default::default()
                 }),
             }]),
         });
@@ -1492,6 +1435,7 @@ mod tests {
             temperature: Some(0.9),
             max_tokens: Some(512),
             top_p: Some(0.5),
+            ..Default::default()
         };
         let body = build_request_body("deepseek", "deepseek-flash", "sys", "hi", Some(&params));
         assert_eq!(body["temperature"], json!(0.9));
@@ -1508,15 +1452,6 @@ mod tests {
         let body = build_request_body("openai", "gpt-6-luna", "sys", "hi", Some(&params));
         assert_eq!(body["max_completion_tokens"], json!(256));
         assert!(body.get("max_tokens").is_none());
-    }
-
-    #[test]
-    fn bytedance_seed_models_disable_thinking() {
-        let body = build_request_body("bytedance", "doubao-seed-1-6-250615", "sys", "hi", None);
-        assert_eq!(body["thinking"]["type"], json!("disabled"));
-        // Older 1.5 models reject unknown params — no thinking switch for them.
-        let body = build_request_body("bytedance", "doubao-1-5-pro-32k-250115", "sys", "hi", None);
-        assert!(body.get("thinking").is_none());
     }
 
     // ── connectivity probe tests ───────────────────────────────────────────
@@ -1610,43 +1545,6 @@ mod tests {
             assert_eq!(
                 resolve_endpoint(&config, &registry).unwrap().url,
                 format!("{}{}", url.trim_end_matches('/'), "/chat/completions")
-            );
-        }
-    }
-
-    #[test]
-    fn qwen_only_disables_thinking_for_supported_hybrid_models() {
-        for model in [
-            "qwen3.8-flash",
-            "qwen3.8-max-0902",
-            "qwen3.8-27b",
-            "qwen3.5-35b-a3b",
-            "qwen3.7-plus",
-            "qwen3.6-plus-2026-04-02",
-            "qwen3.5-flash",
-        ] {
-            assert_eq!(
-                build_request_body("qwen", model, "sys", "hi", None)["enable_thinking"],
-                false,
-                "{model}"
-            );
-        }
-        for model in [
-            "qwen-max",
-            "qwen-turbo",
-            "qwen-plus-2025-01-25",
-            "qwen3.7-max-preview",
-            "qwen3.7-max-2026-05-17",
-            "qwen3.8-2.4t-a95b",
-            "qwen3-235b-a22b-thinking-2507",
-            "deepseek-r1",
-            "unknown",
-        ] {
-            assert!(
-                build_request_body("qwen", model, "sys", "hi", None)
-                    .get("enable_thinking")
-                    .is_none(),
-                "{model}"
             );
         }
     }
@@ -1770,13 +1668,13 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST")).and(path("/compatible-mode/v1/chat/completions"))
             .and(header("authorization", "Bearer qwen-key"))
-            .and(body_partial_json(json!({"model": "qwen3.8-flash", "enable_thinking": false, "temperature": 0.2, "max_tokens": 512})))
+            .and(body_partial_json(json!({"model": "deepseek-v4.1-flash-1017", "enable_thinking": false, "temperature": 0.2, "max_tokens": 512})))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"choices": [{"message": {"content": "Hello"}, "finish_reason": "stop"}]})))
             .expect(1).mount(&server).await;
         let config: LlmConfig = serde_json::from_value(json!({
-            "provider": "qwen", "default_model": "qwen3.8-flash",
+            "provider": "qwen", "default_model": "deepseek-v4.1-flash-1017",
             "qwen": {"url": format!("{}/compatible-mode/v1", server.uri()), "api_key": "qwen-key",
-                "models": [{"id": "qwen3.8-flash", "params": {"temperature": 0.2, "max_tokens": 512}}]}
+                "models": [{"id": "deepseek-v4.1-flash-1017", "params": {"temperature": 0.2, "max_tokens": 512}}]}
         })).unwrap();
         assert_eq!(
             call_llm_once(&config, &empty_registry(), "hi", "polish")

@@ -20,6 +20,7 @@ import { Input } from "@/settings/components/Input";
 import { Modal } from "@/settings/components/Modal";
 import { renderControl } from "@/settings/components/models/FieldControl";
 import { type ModelTestTarget, useModelTest } from "@/settings/components/models/ModelTest";
+import { Toggle } from "@/settings/components/Toggle";
 import { SectionItem, SectionItemList } from "@/settings/layout/PageLayout";
 import { DOUBAO_LANGUAGE_CODES, languageName } from "@/settings/lib/languages";
 import {
@@ -215,7 +216,7 @@ export function AsrModelConfigModal({
    ====================================================================== */
 
 const PARAM_FIELDS: {
-  key: keyof LlmModelParams;
+  key: Exclude<keyof LlmModelParams, "reasoning_enabled">;
   label: string;
   min: number;
   max: number;
@@ -236,7 +237,7 @@ const PARAM_FIELDS: {
     min: 1,
     max: 32768,
     step: 1,
-    placeholder: "4096",
+    placeholder: "8000",
   },
   { key: "top_p", label: "ui.models.param_top_p", min: 0, max: 1, step: 0.05, placeholder: "—" },
 ];
@@ -249,6 +250,7 @@ interface LlmModelConfigModalProps {
   /** Request string used when no override is set (preset default or id). */
   requestDefault: string;
   isCustom: boolean;
+  showReasoning: boolean;
   isNew?: boolean;
   saving?: boolean;
   onClose: () => void;
@@ -266,6 +268,7 @@ export function LlmModelConfigModal({
   presetName,
   requestDefault,
   isCustom,
+  showReasoning,
   isNew = false,
   saving = false,
   onClose,
@@ -280,7 +283,7 @@ export function LlmModelConfigModal({
   const { t } = useTranslation();
   const test = useModelTest(testTarget);
 
-  const setParams = (key: keyof LlmModelParams, raw: string) => {
+  const setParams = (key: (typeof PARAM_FIELDS)[number]["key"], raw: string) => {
     const trimmed = raw.trim();
     const next: LlmModelParams = { ...entry.params };
     if (!trimmed) delete next[key];
@@ -391,6 +394,21 @@ export function LlmModelConfigModal({
             />
           }
         />
+        {showReasoning && (
+          <SectionItem
+            title={t("ui.models.param_reasoning")}
+            tooltip={t("ui.models.param_reasoning.tooltip")}
+            action={
+              <Toggle
+                aria-label={t("ui.models.param_reasoning")}
+                checked={entry.params?.reasoning_enabled ?? false}
+                onChange={(reasoning_enabled) =>
+                  onChange({ ...entry, params: { ...entry.params, reasoning_enabled } })
+                }
+              />
+            }
+          />
+        )}
         {PARAM_FIELDS.map((field) => (
           <SectionItem
             key={field.key}

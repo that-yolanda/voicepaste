@@ -306,6 +306,10 @@ export function ProviderDetailPage({
           return { view, entry };
         })()
       : null;
+  const newModelId = newModel?.id.trim() ?? "";
+  const duplicateNewModelId = llmModels.some(
+    (model) => model.id === newModelId || viewRequestId(model) === newModelId,
+  );
 
   /* ---------- credential cards ---------- */
 
@@ -776,6 +780,7 @@ export function ProviderDetailPage({
         <LlmModelConfigModal
           key={modelEntry.entry.id}
           entry={modelEntry.entry}
+          showReasoning={provider.id !== "custom_openai"}
           onModelIdHelp={() => showToast(t("ui.models.model_id_description"), "success")}
           isCurrent={currentLlm?.id === modelEntry.entry.id}
           onSetDefault={() =>
@@ -830,14 +835,29 @@ export function ProviderDetailPage({
           requestDefault=""
           isCustom
           isNew
+          showReasoning={provider.id !== "custom_openai"}
           saving={savingModel}
+          testTarget={{
+            providerId: provider.id,
+            modelId: newModelId,
+            capability: "llm",
+            disabled: savingModel || !newModelId || duplicateNewModelId,
+            getConfig: () =>
+              withLlmModels(
+                testConfig.current,
+                provider.id,
+                [...llmModels.map(toEntry), { ...newModel, id: newModelId }],
+                models,
+              ),
+            showToast,
+          }}
           onClose={() => setNewModel(null)}
           onChange={setNewModel}
           onSave={() => {
-            const id = newModel.id.trim();
+            const id = newModelId;
             const name = newModel.name?.trim();
             if (!id || !name || savingModel) return;
-            if (llmModels.some((model) => model.id === id || viewRequestId(model) === id)) {
+            if (duplicateNewModelId) {
               showToast(t("ui.models.duplicate_model"), "error");
               return;
             }

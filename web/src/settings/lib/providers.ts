@@ -178,6 +178,7 @@ export interface LlmModelView {
 function normalizeParams(value: unknown): LlmModelParams | undefined {
   const raw = asRecord(value);
   const params: LlmModelParams = {};
+  if (typeof raw.reasoning_enabled === "boolean") params.reasoning_enabled = raw.reasoning_enabled;
   if (typeof raw.temperature === "number") params.temperature = raw.temperature;
   if (typeof raw.max_tokens === "number") params.max_tokens = raw.max_tokens;
   if (typeof raw.top_p === "number") params.top_p = raw.top_p;

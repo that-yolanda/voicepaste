@@ -338,12 +338,46 @@ test("custom model is saved only after configuration and duplicate IDs are rejec
     target: { value: "new-model" },
   });
   fireEvent.change(screen.getByRole("spinbutton", { name: "温度" }), { target: { value: "0.5" } });
+  expect(screen.getByRole("spinbutton", { name: "最大输出长度" })).toHaveAttribute(
+    "placeholder",
+    "8000",
+  );
+  const reasoning = screen.getByRole("checkbox", { name: "推理" });
+  expect(reasoning).not.toBeChecked();
+  fireEvent.click(reasoning);
+  expect(reasoning).toBeChecked();
+  fireEvent.click(screen.getByRole("button", { name: "测试" }));
+  expect(await screen.findByText("模型请求成功")).toBeInTheDocument();
+  expect(mocks.testModel).toHaveBeenCalledWith(
+    expect.objectContaining({
+      llm: expect.objectContaining({
+        bytedance: expect.objectContaining({
+          models: [
+            { id: "existing" },
+            {
+              id: "new-model",
+              name: "Test model",
+              params: { temperature: 0.5, reasoning_enabled: true },
+            },
+          ],
+        }),
+      }),
+    }),
+    "bytedance",
+    "new-model",
+    "llm",
+    expect.any(String),
+  );
   expect(mocks.save).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "保存" }));
   await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(1));
   expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
     { id: "existing" },
-    { id: "new-model", name: "Test model", params: { temperature: 0.5 } },
+    {
+      id: "new-model",
+      name: "Test model",
+      params: { temperature: 0.5, reasoning_enabled: true },
+    },
   ]);
 });
 

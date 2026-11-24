@@ -415,6 +415,8 @@ pub struct ProviderConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct LlmModelParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,

@@ -55,6 +55,7 @@ export interface RegistryProvider {
 
 /** Per-model LLM inference parameter overrides (only user-set values). */
 export interface LlmModelParams {
+  reasoning_enabled?: boolean;
   temperature?: number;
   max_tokens?: number;
   top_p?: number;
