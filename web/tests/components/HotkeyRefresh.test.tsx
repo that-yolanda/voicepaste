@@ -11,7 +11,7 @@ vi.mock("@/settings/bridge", () => ({
   savePrompts: async () => {},
   validateHotkeySettings: async () => {},
   getStats: async () => ({}),
-  getHistory: async () => [],
+  getHistoryPage: async () => ({ items: [], hasMore: false }),
   getMicrophoneStatus: async () => ({ status: "granted" }),
   onPreviewEnded: () => () => {},
 }));

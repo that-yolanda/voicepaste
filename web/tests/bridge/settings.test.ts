@@ -27,7 +27,7 @@ import {
   getAccessibilityStatus,
   getData,
   getDownloadedModels,
-  getHistory,
+  getHistoryPage,
   getMicrophoneStatus,
   getModelRegistry,
   getStats,
@@ -92,14 +92,9 @@ describe("settings bridge — data methods", () => {
     expect(invoke).toHaveBeenCalledWith("get_stats");
   });
 
-  it("getHistory invokes get_history with default daysBack", async () => {
-    await getHistory();
-    expect(invoke).toHaveBeenCalledWith("get_history", { daysBack: 1 });
-  });
-
-  it("getHistory invokes get_history with custom daysBack", async () => {
-    await getHistory(7);
-    expect(invoke).toHaveBeenCalledWith("get_history", { daysBack: 7 });
+  it("getHistoryPage invokes get_history_page with the requested page size", async () => {
+    await getHistoryPage(20);
+    expect(invoke).toHaveBeenCalledWith("get_history_page", { limit: 20 });
   });
 
   it("deleteHistory invokes delete_history", async () => {

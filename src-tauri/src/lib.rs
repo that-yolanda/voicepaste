@@ -168,7 +168,7 @@ pub fn run() {
             commands::save_prompts,
             commands::load_builtin_prompts,
             commands::get_stats,
-            commands::get_history,
+            commands::get_history_page,
             commands::delete_history,
             commands::retry_history_transcription,
             commands::retry_latest_failed_transcription,

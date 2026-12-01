@@ -2,9 +2,6 @@ import type { TFunction } from "i18next";
 import { errText } from "@/i18n/errText";
 import type { HistoryItem, HistoryVersion } from "@/settings/types/history";
 
-/** Longest window the backend serves: one file per recorded day, at most 365 of them. */
-export const MAX_HISTORY_DAYS = 365;
-
 /** Local calendar day of a timestamp, formatted as `YYYY-MM-DD`. */
 export function dayKey(input: string | Date): string {
   const d = typeof input === "string" ? new Date(input) : input;
@@ -77,11 +74,4 @@ export function textForVersion(item: HistoryItem, version: HistoryVersion): stri
 export function failedMessage(item: HistoryItem, t: TFunction): string {
   if (item.code) return errText({ code: item.code, params: item.params });
   return item.error || item.text || t("ui.home.check_network");
-}
-
-/** The backend serves the most recent `days` recorded days, so fewer days coming
- * back than were asked for means there is nothing older to load. */
-export function canLoadMore(items: HistoryItem[], days: number): boolean {
-  if (days >= MAX_HISTORY_DAYS) return false;
-  return new Set(items.map((item) => dayKey(item.ts))).size >= days;
 }

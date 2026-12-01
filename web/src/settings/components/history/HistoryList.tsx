@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { errText } from "@/i18n/errText";
 import {
   deleteHistory,
-  getHistory,
+  getHistoryPage,
   loadPrompts,
   onPreviewEnded,
   playRecordingPreview,
@@ -20,12 +20,10 @@ import { Skeleton } from "@/settings/components/Skeleton";
 import { Toast, useToast } from "@/settings/components/Toast";
 import { Section, SectionContent, SectionHeader } from "@/settings/layout/PageLayout";
 import {
-  canLoadMore,
   dateLabel,
   dayKey,
   groupHistoryByDay,
   hasPolished,
-  MAX_HISTORY_DAYS,
   resolveVersion,
   textForVersion,
 } from "@/settings/lib/history";
@@ -34,8 +32,8 @@ import type { PromptItem } from "@/settings/types/prompts";
 
 /** How long the copy button shows a check before returning to the copy icon. */
 const COPY_FEEDBACK_MS = 1600;
-/** Recorded days added by each "load more". */
-const LOAD_MORE_DAYS = 3;
+/** Entries on the first screen, and how many "load more" adds each time. */
+const PAGE_SIZE = 10;
 
 function withoutKey<T>(map: Record<string, T>, key: string): Record<string, T> {
   const { [key]: _dropped, ...rest } = map;
@@ -51,22 +49,25 @@ function retainKeys<T>(map: Record<string, T>, keep: Set<string>): Record<string
 }
 
 /**
- * Input history of the Home page, one card per entry. Longer lists load in steps:
- * the first screen shows the latest recorded day and "load more" adds earlier days.
+ * Input history of the Home page, one card per entry. The list loads in steps of
+ * entries rather than days, so a busy day cannot stretch the page: the first screen
+ * shows the newest few and "load more" reveals the next ones.
  */
 export function HistoryList({ onUsageChanged }: { onUsageChanged?: () => void }) {
   const { t, i18n } = useTranslation();
   const locale = i18n.language ?? "zh-CN";
   const { toast, showToast } = useToast();
   const [history, setHistory] = useState<HistoryItem[]>([]);
+  // Whether the backend holds entries older than the ones listed.
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
   // Turns false once anything has been fetched, so later refetches never flash the skeleton.
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState(false);
-  const [days, setDays] = useState(1);
-  // Mirrors `days` for handlers: a refetch after an action must not read a stale
-  // closure value and shrink a list that "load more" already extended.
-  const daysRef = useRef(1);
+  // How many entries were asked for. Kept in a ref for handlers: a refetch after an
+  // action must not read a stale closure value and shrink a list that "load more"
+  // already extended.
+  const countRef = useRef(PAGE_SIZE);
   // Only the newest request may write the list, e.g. when "load more" is pressed twice.
   const requestSeq = useRef(0);
   const openSeq = useRef(0);
@@ -95,15 +96,20 @@ export function HistoryList({ onUsageChanged }: { onUsageChanged?: () => void })
     [],
   );
 
-  const loadHist = useCallback(async (dayCount: number) => {
+  /** Shows the newest `count` entries. The list is always refetched from the top:
+   * entries are appended to the day files, so skipping ahead would cost the same
+   * read anyway, and this keeps the list immune to entries added or removed since. */
+  const loadLatest = useCallback(async (count: number) => {
+    countRef.current = count;
     const seq = ++requestSeq.current;
     setLoading(true);
     setLoadError(false);
     try {
-      const items = ((await getHistory(dayCount)) || []) as HistoryItem[];
+      const page = await getHistoryPage(count);
       if (seq !== requestSeq.current) return;
-      setHistory(items);
-      const listed = new Set(items.map((item) => item.ts));
+      setHistory(page.items);
+      setHasMore(page.hasMore);
+      const listed = new Set(page.items.map((item) => item.ts));
       setOverrides((prev) => retainKeys(prev, listed));
       setPolishErrors((prev) => retainKeys(prev, listed));
     } catch {
@@ -119,17 +125,12 @@ export function HistoryList({ onUsageChanged }: { onUsageChanged?: () => void })
   }, []);
 
   useEffect(() => {
-    void loadHist(1);
-  }, [loadHist]);
+    void loadLatest(PAGE_SIZE);
+  }, [loadLatest]);
 
   const closeMenu = useCallback(() => setMenu(null), []);
 
-  const loadMore = () => {
-    const next = Math.min(daysRef.current + LOAD_MORE_DAYS, MAX_HISTORY_DAYS);
-    daysRef.current = next;
-    setDays(next);
-    void loadHist(next);
-  };
+  const loadMore = () => void loadLatest(countRef.current + PAGE_SIZE);
 
   const toggleMenu = async (item: HistoryItem, anchor: HTMLButtonElement) => {
     const seq = ++openSeq.current;
@@ -192,7 +193,7 @@ export function HistoryList({ onUsageChanged }: { onUsageChanged?: () => void })
       onError(error);
       return false;
     } finally {
-      await loadHist(daysRef.current);
+      await loadLatest(countRef.current);
       setBusy((prev) => withoutKey(prev, item.ts));
     }
   };
@@ -254,7 +255,7 @@ export function HistoryList({ onUsageChanged }: { onUsageChanged?: () => void })
       await deleteHistory(item.ts);
       setHistory((prev) => prev.filter((entry) => entry.ts !== item.ts));
       showToast(t("ui.home.toast_deleted"));
-      void loadHist(daysRef.current);
+      void loadLatest(countRef.current);
     } catch {
       showToast(t("ui.home.toast_delete_failed"), "error");
     }
@@ -361,7 +362,7 @@ export function HistoryList({ onUsageChanged }: { onUsageChanged?: () => void })
       <SectionContent className="p-0!">
         <div role="alert" className="flex items-center justify-between gap-3 px-4 py-2">
           <span>{t("ui.load_failed")}</span>
-          <Button onClick={() => void loadHist(daysRef.current)}>{t("ui.retry")}</Button>
+          <Button onClick={() => void loadLatest(countRef.current)}>{t("ui.retry")}</Button>
         </div>
       </SectionContent>
     );
@@ -400,7 +401,7 @@ export function HistoryList({ onUsageChanged }: { onUsageChanged?: () => void })
             </div>
           </Section>
         ))}
-        {canLoadMore(history, days) && (
+        {hasMore && (
           <Button variant="ghost" className="w-full" disabled={loading} onClick={loadMore}>
             {t("ui.home.load_more")}
           </Button>

@@ -13,6 +13,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import i18next from "i18next";
 import type { FeedbackEnvironment, FeedbackPayload } from "@/settings/lib/feedback";
+import type { HistoryPage } from "@/settings/types/history";
 import type { HotwordData } from "@/settings/types/hotwords";
 import type { PromptItem } from "@/settings/types/prompts";
 
@@ -217,8 +218,9 @@ export async function getStats(): Promise<Record<string, unknown>> {
   return invoke("get_stats");
 }
 
-export async function getHistory(daysBack = 1): Promise<unknown[]> {
-  return invoke("get_history", { daysBack });
+/** The `limit` newest history entries, plus whether older ones remain. */
+export async function getHistoryPage(limit: number): Promise<HistoryPage> {
+  return invoke("get_history_page", { limit });
 }
 
 export async function deleteHistory(ts: string): Promise<void> {

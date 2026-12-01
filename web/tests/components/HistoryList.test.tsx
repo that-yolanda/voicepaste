@@ -5,7 +5,7 @@ import { HistoryList } from "@/settings/components/history/HistoryList";
 import type { HistoryItem } from "@/settings/types/history";
 
 const mocks = vi.hoisted(() => ({
-  getHistory: vi.fn(),
+  getHistoryPage: vi.fn(),
   deleteHistory: vi.fn(),
   loadPrompts: vi.fn(),
   playRecordingPreview: vi.fn(),
@@ -55,6 +55,18 @@ function entries(): HistoryItem[] {
   ];
 }
 
+/** `count` entries numbered from `start` (0 is the newest), a minute apart, all with audio. */
+function batch(start: number, count: number): HistoryItem[] {
+  return Array.from({ length: count }, (_, index) => {
+    const position = start + index;
+    return {
+      ts: at(0, 9, 59 - position),
+      text: `第 ${position + 1} 条`,
+      audioPath: `/tmp/entry-${position}.wav`,
+    };
+  });
+}
+
 const prompts = [
   { id: "general", title: "通用润色" },
   { id: "brief", title: "简洁表达" },
@@ -99,7 +111,7 @@ function copyButton(card: HTMLElement): HTMLElement {
 let previewEnded: (() => void) | undefined;
 
 beforeEach(() => {
-  mocks.getHistory.mockResolvedValue(entries());
+  mocks.getHistoryPage.mockResolvedValue({ items: entries(), hasMore: false });
   mocks.loadPrompts.mockResolvedValue(prompts);
   mocks.deleteHistory.mockResolvedValue(undefined);
   mocks.playRecordingPreview.mockResolvedValue(undefined);
@@ -206,7 +218,7 @@ describe("HistoryList", () => {
     expect(mocks.retryHistoryTranscription).toHaveBeenCalledWith(all[2].ts);
     // A successful retry counts as usage, so the totals have to be fetched again.
     expect(onUsageChanged).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(mocks.getHistory).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(mocks.getHistoryPage).toHaveBeenCalledTimes(2));
 
     await openMenu("09:10");
     expect(menuLabels()).toEqual(["删除记录"]);
@@ -234,7 +246,7 @@ describe("HistoryList", () => {
     expect(mocks.repolishHistoryEntry).toHaveBeenCalledWith(all[0].ts, "brief");
     await screen.findByText("润色完成");
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
-    expect(mocks.getHistory).toHaveBeenCalledTimes(2);
+    expect(mocks.getHistoryPage).toHaveBeenCalledTimes(2);
   });
 
   it("keeps the reason of a failed polish on the entry and leaves its text untouched", async () => {
@@ -264,9 +276,12 @@ describe("HistoryList", () => {
 
   it("deletes right away and confirms with a toast", async () => {
     const all = entries();
-    mocks.getHistory
-      .mockResolvedValueOnce(all)
-      .mockResolvedValueOnce(all.filter((entry) => entry.ts !== all[1].ts));
+    mocks.getHistoryPage
+      .mockResolvedValueOnce({ items: all, hasMore: false })
+      .mockResolvedValueOnce({
+        items: all.filter((entry) => entry.ts !== all[1].ts),
+        hasMore: false,
+      });
     render(<HistoryList />);
     await screen.findByText("今天");
     await openMenu("11:25");
@@ -275,20 +290,25 @@ describe("HistoryList", () => {
     expect(mocks.deleteHistory).toHaveBeenCalledWith(all[1].ts);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.queryByText("11:25")).not.toBeInTheDocument();
-    await waitFor(() => expect(mocks.getHistory).toHaveBeenCalledTimes(2));
+    // The list is read again rather than patched, asking for the same page size.
+    await waitFor(() => expect(mocks.getHistoryPage).toHaveBeenCalledTimes(2));
+    expect(mocks.getHistoryPage).toHaveBeenLastCalledWith(10);
   });
 
   it("turns re-transcribing off on every entry while one is already running", async () => {
     const pending = deferred<{ ok: boolean; text: string }>();
     mocks.regenerateHistoryTranscription.mockReturnValue(pending.promise);
     const all = entries();
-    mocks.getHistory.mockResolvedValue([
-      all[0],
-      all[1],
-      { ts: at(0, 10, 0), text: "另一条", audioPath: "/tmp/other.wav" },
-      all[2],
-      all[3],
-    ]);
+    mocks.getHistoryPage.mockResolvedValue({
+      items: [
+        all[0],
+        all[1],
+        { ts: at(0, 10, 0), text: "另一条", audioPath: "/tmp/other.wav" },
+        all[2],
+        all[3],
+      ],
+      hasMore: false,
+    });
     render(<HistoryList />);
     await screen.findByText("今天");
 
@@ -335,38 +355,48 @@ describe("HistoryList", () => {
     expect(within(cardAt("11:38")).getByRole("button", { name: "复制" })).toBeInTheDocument();
   });
 
-  it("loads three more recorded days at a time and stops offering once nothing older is left", async () => {
-    mocks.getHistory.mockResolvedValueOnce(entries().slice(0, 2));
+  it("loads ten more entries on demand and stops offering once nothing older is left", async () => {
+    mocks.getHistoryPage
+      .mockResolvedValueOnce({ items: batch(0, 10), hasMore: true })
+      .mockResolvedValueOnce({ items: batch(0, 20), hasMore: false });
     render(<HistoryList />);
-    await screen.findByText("今天");
+    await screen.findByText("第 1 条");
+    expect(screen.queryByText("第 11 条")).not.toBeInTheDocument();
+    expect(mocks.getHistoryPage).toHaveBeenLastCalledWith(10);
+
     fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
-    await screen.findByText("昨天");
-    expect(mocks.getHistory).toHaveBeenLastCalledWith(4);
+    await screen.findByText("第 20 条");
+    expect(mocks.getHistoryPage).toHaveBeenLastCalledWith(20);
     expect(screen.queryByRole("button", { name: "加载更多" })).not.toBeInTheDocument();
   });
 
-  it("keeps offering more while every requested day came back", async () => {
-    mocks.getHistory
-      .mockResolvedValueOnce(entries().slice(0, 2))
-      .mockResolvedValueOnce([
-        ...entries(),
-        { ts: at(3, 8, 0), text: "更早的输入" },
-        { ts: at(5, 8, 0), text: "更更早的输入" },
-      ]);
+  it("asks again for everything on screen when an action finishes, even if the list grew meanwhile", async () => {
+    const pending = deferred<{ ok: boolean; text: string }>();
+    mocks.regenerateHistoryTranscription.mockReturnValue(pending.promise);
+    mocks.getHistoryPage
+      .mockResolvedValueOnce({ items: batch(0, 10), hasMore: true })
+      .mockResolvedValue({ items: batch(0, 20), hasMore: true });
     render(<HistoryList />);
-    await screen.findByText("今天");
+    await screen.findByText("第 1 条");
+
+    await openMenu("09:59");
+    fireEvent.click(menuItem("重新转写"));
+    expect(await screen.findByRole("status")).toHaveTextContent("正在重新转写…");
     fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
-    await screen.findByText("更更早的输入");
-    expect(mocks.getHistory).toHaveBeenLastCalledWith(4);
-    expect(screen.getByRole("button", { name: "加载更多" })).toBeEnabled();
+    await screen.findByText("第 20 条");
+
+    await act(async () => pending.resolve({ ok: true, text: "新转写" }));
+    await screen.findByText("重新转写完成");
+    expect(mocks.getHistoryPage).toHaveBeenLastCalledWith(20);
+    expect(screen.getByText("第 20 条")).toBeInTheDocument();
   });
 
   it("offers a retry when the history cannot be read", async () => {
-    mocks.getHistory.mockRejectedValueOnce(new Error("read failed"));
+    mocks.getHistoryPage.mockRejectedValueOnce(new Error("read failed"));
     render(<HistoryList />);
     const alert = await screen.findByRole("alert");
     fireEvent.click(within(alert).getByRole("button", { name: "重试" }));
     expect(await screen.findByText("今天")).toBeInTheDocument();
-    expect(mocks.getHistory).toHaveBeenCalledTimes(2);
+    expect(mocks.getHistoryPage).toHaveBeenCalledTimes(2);
   });
 });

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   getStats: vi.fn(),
-  getHistory: vi.fn(),
+  getHistoryPage: vi.fn(),
   getMicrophoneStatus: vi.fn(),
 }));
 vi.mock("@/settings/bridge", () => ({
@@ -20,7 +20,7 @@ import { HomePage } from "@/settings/pages/HomePage";
 
 beforeEach(() => {
   mocks.getStats.mockResolvedValue({ totalCharacters: 120, totalSessions: 2, dailyCounts: {} });
-  mocks.getHistory.mockResolvedValue([]);
+  mocks.getHistoryPage.mockResolvedValue({ items: [], hasMore: false });
   mocks.getMicrophoneStatus.mockResolvedValue({ status: "granted" });
 });
 afterEach(() => {
@@ -38,7 +38,7 @@ describe("home loading and recovery", () => {
           finishStats = resolve;
         }),
     );
-    mocks.getHistory.mockImplementation(
+    mocks.getHistoryPage.mockImplementation(
       () =>
         new Promise((resolve) => {
           finishHistory = resolve;
@@ -50,7 +50,7 @@ describe("home loading and recovery", () => {
     await act(async () => finishStats({ totalCharacters: 120, totalSessions: 2, dailyCounts: {} }));
     expect(screen.getByText("120", { exact: true })).toBeInTheDocument();
     expect(screen.queryByText("暂无输入记录")).not.toBeInTheDocument();
-    await act(async () => finishHistory([]));
+    await act(async () => finishHistory({ items: [], hasMore: false }));
     expect(screen.getByText("暂无输入记录")).toBeInTheDocument();
   });
 

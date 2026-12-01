@@ -20,3 +20,10 @@ export interface HistoryItem {
    * drops the polished text, so it does not by itself mean there is a polished version. */
   promptId?: string;
 }
+
+/** One page of history as the backend serves it (mirrors Rust `HistoryPage`). */
+export interface HistoryPage {
+  items: HistoryItem[];
+  /** Whether entries older than this page remain. */
+  hasMore: boolean;
+}

@@ -1,7 +1,6 @@
 import i18next from "i18next";
 import { describe, expect, it } from "vitest";
 import {
-  canLoadMore,
   dateFromDayKey,
   dateLabel,
   dayKey,
@@ -99,15 +98,5 @@ describe("failedMessage", () => {
     ).toBe("没有可重试的失败录音");
     expect(failedMessage(entry("b", { status: "failed", error: "旧错误" }), t)).toBe("旧错误");
     expect(failedMessage(entry("c", { status: "failed", text: "" }), t)).toBe("请检查网络连接");
-  });
-});
-
-describe("canLoadMore", () => {
-  it("is true only while every requested day came back", () => {
-    const items = [entry("2026-12-01T11:38:00"), entry("2026-11-30T17:16:00")];
-    expect(canLoadMore(items, 1)).toBe(true);
-    expect(canLoadMore(items, 2)).toBe(true);
-    expect(canLoadMore(items, 4)).toBe(false);
-    expect(canLoadMore(items, 365)).toBe(false);
   });
 });

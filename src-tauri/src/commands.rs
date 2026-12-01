@@ -4,6 +4,7 @@ use crate::config::{AsrDefaults, PromptItem};
 use crate::errors::{AppError, AppErrorCode};
 use crate::hotword::HotwordData;
 use crate::model;
+use crate::stats::HistoryPage;
 use tauri::{utils::Theme, AppHandle, Emitter, Manager, State};
 
 #[cfg(target_os = "windows")]
@@ -334,14 +335,15 @@ pub async fn get_stats(state: State<'_, AppState>) -> Result<serde_json::Value, 
     Ok(serde_json::to_value(stats.get_stats()).unwrap_or_default())
 }
 
-/// Get usage history.
+/// Read a page of usage history: the `limit` newest entries, plus whether older
+/// ones remain.
 #[tauri::command]
-pub async fn get_history(
+pub async fn get_history_page(
     state: State<'_, AppState>,
-    days_back: u32,
-) -> Result<serde_json::Value, String> {
+    limit: u32,
+) -> Result<HistoryPage, String> {
     let stats = state.stats.lock().await;
-    Ok(serde_json::to_value(stats.get_history(days_back)).unwrap_or_default())
+    Ok(stats.history_page(limit as usize))
 }
 
 /// Delete a history entry.

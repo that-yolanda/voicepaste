@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 
 const MAX_DAILY_COUNTS_DAYS: i64 = 370;
 
+/// How far back the history list and `find_history` reach: the 365 most recent
+/// recorded days. They share the window so every entry the list can show is one an
+/// action on it can still find.
+const MAX_RECORDED_DAYS: usize = 365;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Stats {
     #[serde(rename = "firstUsedAt")]
@@ -48,6 +53,15 @@ pub struct HistoryEntry {
     pub code: Option<crate::errors::AppErrorCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// One page of input history, newest first.
+#[derive(Debug, Serialize)]
+pub struct HistoryPage {
+    pub items: Vec<HistoryEntry>,
+    /// Whether entries older than this page remain.
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
 }
 
 /// Polish provenance for a finished session: enough to re-run the polish later
@@ -275,12 +289,49 @@ impl StatsService {
         &self.stats
     }
 
+    /// Entries of the `days_back` most recent recorded days, newest first.
     pub fn get_history(&self, days_back: u32) -> Vec<HistoryEntry> {
-        // History is sparse — only days with real usage have a file on disk. A
-        // user who hasn't typed recently still has older entries, so we enumerate
-        // the dates that actually have files and keep the most recent N, instead
-        // of probing a contiguous window of calendar days (which would report
-        // "no records" whenever the window falls inside a usage gap).
+        let limit = days_back.min(MAX_RECORDED_DAYS as u32) as usize;
+        let mut all_items = Vec::new();
+        for key in self.recorded_days().into_iter().take(limit) {
+            all_items.extend(self.read_day(&key));
+        }
+
+        all_items.sort_by(|a, b| b.ts.cmp(&a.ts));
+        all_items
+    }
+
+    /// The `limit` newest entries, plus whether older ones remain. Days are read
+    /// newest-first and only until the page is covered, so the cost follows how far
+    /// the user has paged rather than the size of the history.
+    ///
+    /// Entries come back in the order they were written rather than sorted by `ts`:
+    /// day files are append-only, which makes that their true order, whereas `ts`
+    /// strings written by different app versions do not compare chronologically.
+    pub fn history_page(&self, limit: usize) -> HistoryPage {
+        let mut items: Vec<HistoryEntry> = Vec::new();
+        for key in self.recorded_days().into_iter().take(MAX_RECORDED_DAYS) {
+            let mut day = self.read_day(&key);
+            day.reverse();
+            items.extend(day);
+            // One entry past the page is enough to tell whether more remain.
+            if items.len() > limit {
+                break;
+            }
+        }
+
+        let has_more = items.len() > limit;
+        items.truncate(limit);
+        HistoryPage { items, has_more }
+    }
+
+    /// Date keys of the days that have a history file, newest first.
+    ///
+    /// History is sparse — only days with real usage have a file on disk. A user who
+    /// hasn't typed recently still has older entries, so the dates that actually have
+    /// files are enumerated instead of probing a contiguous window of calendar days
+    /// (which would report "no records" whenever the window falls inside a usage gap).
+    fn recorded_days(&self) -> Vec<String> {
         let mut keys: Vec<String> = fs::read_dir(&self.history_dir)
             .map(|rd| {
                 rd.flatten()
@@ -292,22 +343,21 @@ impl StatsService {
             })
             .unwrap_or_default();
         keys.sort_unstable_by(|a, b| b.cmp(a));
+        keys
+    }
 
-        let limit = days_back.min(365) as usize;
-        let mut all_items = Vec::new();
-        for key in keys.into_iter().take(limit) {
-            let file_path = self.history_dir.join(format!("{}.jsonl", key));
-            if let Ok(content) = fs::read_to_string(&file_path) {
-                for line in content.lines() {
-                    if let Ok(entry) = serde_json::from_str::<HistoryEntry>(line) {
-                        all_items.push(entry);
-                    }
-                }
-            }
-        }
-
-        all_items.sort_by(|a, b| b.ts.cmp(&a.ts));
-        all_items
+    /// Entries of one recorded day in the order they were written, oldest first.
+    /// Lines that fail to parse are skipped, so one corrupt record never costs the
+    /// user the rest of that day's history.
+    fn read_day(&self, key: &str) -> Vec<HistoryEntry> {
+        let file_path = self.history_dir.join(format!("{}.jsonl", key));
+        let Ok(content) = fs::read_to_string(&file_path) else {
+            return Vec::new();
+        };
+        content
+            .lines()
+            .filter_map(|line| serde_json::from_str::<HistoryEntry>(line).ok())
+            .collect()
     }
 
     pub fn delete_history(&mut self, ts: &str) {
@@ -611,6 +661,170 @@ mod tests {
         let history = svc.get_history(3);
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].text, "old");
+    }
+
+    /// Writes a history day file holding `lines` in the order given, oldest first.
+    fn write_day(dir: &Path, key: &str, lines: &[String]) {
+        let history_dir = dir.join("history");
+        let _ = fs::create_dir_all(&history_dir);
+        let _ = fs::write(
+            history_dir.join(format!("{key}.jsonl")),
+            format!("{}\n", lines.join("\n")),
+        );
+    }
+
+    fn entry_line(ts: &str, text: &str) -> String {
+        serde_json::json!({ "ts": ts, "text": text, "chars": text.len() }).to_string()
+    }
+
+    fn ts_list(page: &HistoryPage) -> Vec<&str> {
+        page.items.iter().map(|entry| entry.ts.as_str()).collect()
+    }
+
+    #[test]
+    fn history_page_returns_the_newest_entries_and_says_whether_more_remain() {
+        let dir = tempdir().unwrap();
+        write_day(
+            dir.path(),
+            "2026-01-01",
+            &[
+                entry_line("2026-01-01T10:00:00+00:00", "a"),
+                entry_line("2026-01-01T10:01:00+00:00", "b"),
+            ],
+        );
+        write_day(
+            dir.path(),
+            "2026-01-03",
+            &[
+                entry_line("2026-01-03T09:00:00+00:00", "c"),
+                entry_line("2026-01-03T09:05:00+00:00", "d"),
+                entry_line("2026-01-03T09:06:00+00:00", "e"),
+            ],
+        );
+        let svc = StatsService::new(dir.path());
+
+        // Newest day and newest entry first; the day without a file costs nothing.
+        let page = svc.history_page(4);
+        assert_eq!(
+            ts_list(&page),
+            [
+                "2026-01-03T09:06:00+00:00",
+                "2026-01-03T09:05:00+00:00",
+                "2026-01-03T09:00:00+00:00",
+                "2026-01-01T10:01:00+00:00",
+            ]
+        );
+        assert!(page.has_more);
+
+        let page = svc.history_page(5);
+        assert_eq!(page.items.len(), 5);
+        assert!(!page.has_more);
+
+        // Asking for more than exists returns what exists without claiming more.
+        let page = svc.history_page(50);
+        assert_eq!(page.items.len(), 5);
+        assert!(!page.has_more);
+    }
+
+    #[test]
+    fn history_page_keeps_the_order_entries_were_written() {
+        // Two recordings a moment apart can reach the file out of timestamp order.
+        let dir = tempdir().unwrap();
+        write_day(
+            dir.path(),
+            "2026-01-01",
+            &[
+                entry_line("2026-01-01T10:00:00.079669+00:00", "written first"),
+                entry_line("2026-01-01T10:00:00.077353+00:00", "written second"),
+            ],
+        );
+        let svc = StatsService::new(dir.path());
+
+        let page = svc.history_page(10);
+        assert_eq!(
+            ts_list(&page),
+            [
+                "2026-01-01T10:00:00.077353+00:00",
+                "2026-01-01T10:00:00.079669+00:00",
+            ]
+        );
+        assert!(!page.has_more);
+    }
+
+    #[test]
+    fn history_page_skips_corrupt_lines_and_days_left_empty() {
+        let dir = tempdir().unwrap();
+        // Two records glued onto one line, as a concurrent append once produced.
+        let glued = format!(
+            "{}{}",
+            entry_line("2026-01-03T09:01:00+00:00", "first half"),
+            entry_line("2026-01-03T09:01:01+00:00", "second half")
+        );
+        write_day(
+            dir.path(),
+            "2026-01-03",
+            &[
+                entry_line("2026-01-03T09:00:00+00:00", "c"),
+                glued,
+                entry_line("2026-01-03T09:02:00+00:00", "e"),
+            ],
+        );
+        write_day(dir.path(), "2026-01-02", &["not json".to_string()]);
+        write_day(
+            dir.path(),
+            "2026-01-01",
+            &[entry_line("2026-01-01T10:00:00+00:00", "a")],
+        );
+        let svc = StatsService::new(dir.path());
+
+        let page = svc.history_page(10);
+        assert_eq!(
+            ts_list(&page),
+            [
+                "2026-01-03T09:02:00+00:00",
+                "2026-01-03T09:00:00+00:00",
+                "2026-01-01T10:00:00+00:00",
+            ]
+        );
+        assert!(!page.has_more);
+    }
+
+    #[test]
+    fn history_page_is_empty_without_history() {
+        let (svc, _dir) = new_stats_service();
+        let page = svc.history_page(10);
+        assert!(page.items.is_empty());
+        assert!(!page.has_more);
+    }
+
+    #[test]
+    fn history_page_reaches_exactly_the_days_find_history_can_search() {
+        // 366 recorded days. The list must stop where `find_history` stops, or it
+        // would offer entries that retry, polish and delete cannot find.
+        let dir = tempdir().unwrap();
+        let newest = chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        for ago in 0..=365 {
+            let key = (newest - chrono::Duration::days(ago))
+                .format("%Y-%m-%d")
+                .to_string();
+            write_day(
+                dir.path(),
+                &key,
+                &[entry_line(&format!("{key}T10:00:00+00:00"), "entry")],
+            );
+        }
+        let svc = StatsService::new(dir.path());
+
+        let page = svc.history_page(1000);
+        assert_eq!(page.items.len(), MAX_RECORDED_DAYS);
+        assert!(!page.has_more);
+
+        let oldest_key = (newest - chrono::Duration::days(364))
+            .format("%Y-%m-%d")
+            .to_string();
+        let oldest_shown = format!("{oldest_key}T10:00:00+00:00");
+        assert_eq!(page.items.last().unwrap().ts, oldest_shown);
+        assert!(svc.find_history(&oldest_shown).is_some());
     }
 
     #[test]
