@@ -32,12 +32,13 @@ import {
 import { clonePlain } from "@/settings/lib/clone";
 import { type AsrDefaults, localizedModelFields } from "@/settings/lib/model";
 import {
-  allVisibleAsrModels,
+  activeAsrModelId,
+  activeLlmSelection,
   allVisibleLlmModels,
   asRecord,
   catalogProviders,
   localizedProviderFields,
-  resolveDefaultLlmModel,
+  selectableAsrModels,
   visibleProviders,
   withAddedProvider,
   withDefaultLlmModel,
@@ -168,10 +169,7 @@ export function ModelServicesPage() {
   );
 
   const asrCandidates = useMemo(
-    () =>
-      allVisibleAsrModels(config, providers, models).filter(
-        ({ model }) => model.type === "online" || downloaded.includes(model.id),
-      ),
+    () => selectableAsrModels(config, providers, models, downloaded),
     [config, providers, models, downloaded],
   );
   const llmCandidates = useMemo(
@@ -179,18 +177,8 @@ export function ModelServicesPage() {
     [config, providers, models],
   );
 
-  const activeAsrId = typeof audio.provider === "string" ? audio.provider : "doubao-streaming";
-  const llm = asRecord(config.llm);
-  const activeLlmProvider =
-    typeof llm.provider !== "string"
-      ? "bytedance"
-      : llm.provider === "openai_compatible"
-        ? "custom_openai"
-        : llm.provider;
-  const resolvedLlm = resolveDefaultLlmModel(llm, activeLlmProvider, models);
-  const defaultLlm = llmCandidates.find(
-    ({ provider, model }) => provider.id === activeLlmProvider && model.id === resolvedLlm?.id,
-  );
+  const activeAsrId = activeAsrModelId(config);
+  const defaultLlm = activeLlmSelection(asRecord(config.llm), llmCandidates, models);
 
   /* ---------- asr_defaults writers (CustomConfigModal) ---------- */
 
@@ -453,7 +441,7 @@ function DefaultsRow({
       title={label}
       last={last}
       action={
-        <div data-tour={tourTarget} className="w-full">
+        <div data-tour={tourTarget} tabIndex={-1} className="w-full">
           <Select
             disabled={disabled}
             aria-label={label}

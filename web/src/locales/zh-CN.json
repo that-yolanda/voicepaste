@@ -399,6 +399,29 @@
       "no_templates": "暂无润色模板，可前往「文本润色」页面添加。"
     },
     "home": {
+      "setup": {
+        "title": "完成语音输入配置",
+        "microphone": {
+          "title": "麦克风权限待开启",
+          "description": "开启麦克风权限后，即可录制语音。",
+          "action": "设置麦克风权限"
+        },
+        "accessibility": {
+          "title": "辅助功能权限待开启",
+          "description": "开启辅助功能权限后，即可将文字粘贴到其他应用。",
+          "action": "设置辅助功能权限"
+        },
+        "asr": {
+          "title": "待配置语音识别模型",
+          "description": "选择在线模型，或下载并选择本地模型，即可将语音转为文字。",
+          "action": "配置语音识别模型"
+        },
+        "llm": {
+          "title": "启用润色和翻译",
+          "description": "按需选择大语言模型，即可使用润色和翻译。",
+          "action": "选择大语言模型"
+        }
+      },
       "greeting": {
         "night": "夜深了",
         "morning": "早上好",
@@ -609,8 +632,7 @@
       "unknown": "检测失败。请重试。",
       "no_device": "未找到麦克风。请设置默认输入设备。",
       "unavailable": "麦克风不可用。请检查设备。",
-      "settings_failed": "无法打开设置",
-      "required": "需要开启系统权限，才能正常录音和粘贴。"
+      "settings_failed": "无法打开设置"
     },
     "onboarding": {
       "title": "配置引导",

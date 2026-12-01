@@ -1,14 +1,14 @@
 import type { TFunction } from "i18next";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { getAccessibilityStatus, getMicrophoneStatus, getStats } from "@/settings/bridge";
+import { getStats } from "@/settings/bridge";
 import { Button } from "@/settings/components/Button";
 import { Heatmap } from "@/settings/components/Heatmap";
+import { HomeSetupCard, type HomeSetupTarget } from "@/settings/components/HomeSetupCard";
 import { HistoryList } from "@/settings/components/history/HistoryList";
 import { Skeleton } from "@/settings/components/Skeleton";
 import { PageLayout } from "@/settings/layout/PageLayout";
 import { formatCompact } from "@/settings/lib/format";
-import { useSettings } from "@/settings/SettingsProvider";
 
 /* ---------- pure helpers ---------- */
 
@@ -44,30 +44,16 @@ interface Stats {
 
 /* ---------- component ---------- */
 
-export function HomePage({ onOpenSettings }: { onOpenSettings?: () => void }) {
+export function HomePage({
+  onOpenTarget,
+  onOpenGuide,
+}: {
+  onOpenTarget: (target: HomeSetupTarget) => void;
+  onOpenGuide: () => void;
+}) {
   const { t } = useTranslation();
-  const { settings } = useSettings();
-  const [permissionMissing, setPermissionMissing] = useState(false);
   const [statsLoading, setStatsLoading] = useState(true);
   const [statsError, setStatsError] = useState(false);
-  useEffect(() => {
-    let active = true;
-    const checks: Promise<{ status: string }>[] = [getMicrophoneStatus()];
-    if (settings?.runtime?.platform === "macos") checks.push(getAccessibilityStatus());
-    void Promise.allSettled(checks).then((results) => {
-      if (active)
-        setPermissionMissing(
-          results.some(
-            (result) =>
-              result.status === "fulfilled" &&
-              ["denied", "prompt", "restricted"].includes(result.value.status),
-          ),
-        );
-    });
-    return () => {
-      active = false;
-    };
-  }, [settings?.runtime?.platform]);
   const [stats, setStats] = useState<Stats | null>(null);
 
   const load = useCallback(async () => {
@@ -109,12 +95,7 @@ export function HomePage({ onOpenSettings }: { onOpenSettings?: () => void }) {
       <h1 className="mb-6 text-xl font-semibold tracking-[-0.01em] text-text">
         {t(greetingKey())}
       </h1>
-      {permissionMissing && (
-        <div className="flex items-center justify-between gap-3 text-sm text-warning">
-          <span>{t("ui.permissions.required")}</span>
-          <Button onClick={onOpenSettings}>{t("ui.nav.permissions")}</Button>
-        </div>
-      )}
+      <HomeSetupCard onOpenTarget={onOpenTarget} onOpenGuide={onOpenGuide} />
       {/* Achievements */}
       {statsError ? (
         <div role="alert" className="flex items-center justify-between gap-3">

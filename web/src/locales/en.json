@@ -399,6 +399,29 @@
       "no_templates": "No polishing templates yet. Add one on the Text Polishing page."
     },
     "home": {
+      "setup": {
+        "title": "Finish setting up voice input",
+        "microphone": {
+          "title": "Microphone access is off",
+          "description": "Allow microphone access to record your voice.",
+          "action": "Microphone settings"
+        },
+        "accessibility": {
+          "title": "Accessibility access is off",
+          "description": "Allow Accessibility access to paste text into other apps.",
+          "action": "Accessibility settings"
+        },
+        "asr": {
+          "title": "Speech recognition model needed",
+          "description": "Choose a cloud model or download a local model for transcription.",
+          "action": "Set up speech recognition"
+        },
+        "llm": {
+          "title": "Add polishing and translation",
+          "description": "Choose a language model to use these optional features.",
+          "action": "Choose a language model"
+        }
+      },
       "greeting": {
         "night": "Working late",
         "morning": "Good morning",
@@ -609,8 +632,7 @@
       "unknown": "Check failed. Try again.",
       "no_device": "No microphone found. Set a default input device.",
       "unavailable": "Microphone unavailable. Check your device.",
-      "settings_failed": "Couldn't open Settings",
-      "required": "VoicePaste needs system permissions to record and paste."
+      "settings_failed": "Couldn't open Settings"
     },
     "onboarding": {
       "title": "Setup guide",

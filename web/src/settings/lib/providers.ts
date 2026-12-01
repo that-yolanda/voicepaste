@@ -164,6 +164,22 @@ export function allVisibleAsrModels(
   );
 }
 
+export function selectableAsrModels(
+  config: Rec,
+  providers: RegistryProvider[],
+  models: RegistryModel[],
+  downloaded: string[],
+) {
+  return allVisibleAsrModels(config, providers, models).filter(
+    ({ model }) => model.type === "online" || downloaded.includes(model.id),
+  );
+}
+
+export function activeAsrModelId(config: Rec): string {
+  const { provider } = asRecord(config.audio);
+  return typeof provider === "string" ? provider : DOUBAO_FALLBACK_MODEL_ID;
+}
+
 /** LLM model view: registry preset or user-defined custom entry. */
 export interface LlmModelView {
   /** Registry preset id, or the custom model's id (= request string). */
@@ -277,6 +293,20 @@ export function allVisibleLlmModels(
   const llm = asRecord(config.llm);
   return visibleProviders(config, providers, models).flatMap((provider) =>
     visibleLlmModels(llm, provider.id, models).map((model) => ({ provider, model })),
+  );
+}
+
+export function activeLlmSelection(
+  llm: Rec,
+  candidates: ReturnType<typeof allVisibleLlmModels>,
+  models: RegistryModel[],
+) {
+  const providerId = canonicalProviderId(
+    typeof llm.provider === "string" ? llm.provider : "bytedance",
+  );
+  const resolved = resolveDefaultLlmModel(llm, providerId, models);
+  return candidates.find(
+    ({ provider, model }) => provider.id === providerId && model.id === resolved?.id,
   );
 }
 

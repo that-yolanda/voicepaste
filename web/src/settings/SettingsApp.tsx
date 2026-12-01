@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/settings/components/Button";
+import type { HomeSetupTarget } from "@/settings/components/HomeSetupCard";
 import { HomeSkeleton } from "@/settings/components/Skeleton";
 import { Toast } from "@/settings/components/Toast";
 import { useFeedback } from "@/settings/hooks/useFeedback";
@@ -40,8 +41,10 @@ function SettingsShell() {
     return () => mq.removeEventListener("change", update);
   }, [theme]);
   const [section, setSection] = useState<SectionId>("home");
+  const [setupTarget, setSetupTarget] = useState<HomeSetupTarget | null>(null);
   const [visited, setVisited] = useState<SectionId[]>([]);
   const navigate = useCallback((next: SectionId) => {
+    setSetupTarget(null);
     setSection(next);
     if (next === "templates" || next === "hotwords") {
       setVisited((previous) => (previous.includes(next) ? previous : [...previous, next]));
@@ -50,8 +53,14 @@ function SettingsShell() {
   const pageScroll = useRef<HTMLElement>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: Reset scroll on navigation.
   useLayoutEffect(() => {
-    if (pageScroll.current) pageScroll.current.scrollTop = 0;
-  }, [section]);
+    const page = pageScroll.current;
+    if (!page) return;
+    page.scrollTop = 0;
+    if (!setupTarget) return;
+    const target = page.querySelector<HTMLElement>(`[data-tour="${setupTarget}"]`);
+    target?.scrollIntoView?.({ block: "nearest" });
+    target?.focus({ preventScroll: true });
+  }, [section, setupTarget]);
   const feedback = useFeedback(section === "feedback");
   const onboarding = useOnboarding(navigate);
 
@@ -94,7 +103,18 @@ function SettingsShell() {
                 </div>
               ) : (
                 <>
-                  {section === "home" && <HomePage onOpenSettings={() => navigate("app")} />}
+                  {section === "home" && (
+                    <HomePage
+                      onOpenTarget={(target) => {
+                        onboarding.cancelTour();
+                        navigate(
+                          target === "microphone" || target === "accessibility" ? "app" : "models",
+                        );
+                        setSetupTarget(target);
+                      }}
+                      onOpenGuide={() => void onboarding.start()}
+                    />
+                  )}
                   {section === "app" && <AppSettingsPage />}
                   {visited.includes("templates") && (
                     <div hidden={section !== "templates"}>
