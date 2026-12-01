@@ -125,7 +125,7 @@ describe("provider visibility", () => {
     const config = {
       llm: {
         provider: "deepseek",
-        deepseek: { url: "", api_key: "sk-x", model: "deepseek-flash" },
+        deepseek: { url: "", api_key: "sk-x", models: [{ id: "deepseek-flash" }] },
       },
       audio: { provider: "elevenlabs-realtime", "elevenlabs-realtime": { api_key: "k" } },
     };
@@ -169,20 +169,6 @@ describe("llm model lists", () => {
     expect(views).toEqual([]);
   });
 
-  test("legacy model string matching no preset surfaces as custom entry", () => {
-    const llm = { bytedance: { model: "doubao-pro-custom" } };
-    const views = visibleLlmModels(llm, "bytedance", MODELS);
-    const custom = views.find((v) => v.id === "doubao-pro-custom");
-    expect(custom).toBeDefined();
-    expect(custom?.preset).toBeUndefined();
-  });
-
-  test("legacy model string matching a preset request id adds no duplicate", () => {
-    const llm = { bytedance: { model: "doubao-seed-1-6-250615" } };
-    const views = visibleLlmModels(llm, "bytedance", MODELS);
-    expect(views.filter((v) => v.id.includes("doubao-seed-1-6"))).toHaveLength(2);
-  });
-
   test("default resolution mirrors backend priority", () => {
     // default_model wins
     const withDefault = {
@@ -192,11 +178,16 @@ describe("llm model lists", () => {
     expect(resolveDefaultLlmModel(withDefault, "bytedance", MODELS)?.id).toBe(
       "doubao-seed-1-6-flash",
     );
-    // legacy string beats first preset
-    const legacy = { bytedance: { model: "doubao-pro-custom" } };
-    expect(resolveDefaultLlmModel(legacy, "bytedance", MODELS)?.id).toBe("doubao-pro-custom");
-    // plain fallback to first preset
-    expect(resolveDefaultLlmModel({}, "bytedance", MODELS)?.id).toBe("doubao-seed-1-6");
+    const stale = {
+      default_model: "removed-model",
+      model: "stale-root-model",
+      bytedance: { model: "stale-provider-model" },
+    };
+    expect(resolveDefaultLlmModel(stale, "bytedance", MODELS)?.id).toBe("doubao-seed-1-6");
+    expect(visibleLlmModels(stale, "bytedance", MODELS).map((model) => model.id)).toEqual([
+      "doubao-seed-1-6",
+      "doubao-seed-1-6-flash",
+    ]);
   });
 });
 
@@ -261,15 +252,14 @@ describe("config patches", () => {
     expect(asRecord(next.model_providers).added).toContain("elevenlabs");
   });
 
-  test("editing models migrates legacy defaults including preset request ids", () => {
-    for (const legacy of ["doubao-seed-1-6-flash-250715", "custom-model"]) {
-      const config = { llm: { provider: "bytedance", model: legacy, bytedance: {} } };
-      const entries = visibleLlmModels(config.llm, "bytedance", MODELS).map((v) => ({ id: v.id }));
-      const next = withLlmModels(config, "bytedance", entries, MODELS);
-      expect(asRecord(next.llm).default_model).toBe(
-        legacy === "custom-model" ? legacy : "doubao-seed-1-6-flash",
-      );
-      expect(asRecord(next.llm).model).toBeUndefined();
+  test("editing models preserves the saved selection including a custom model", () => {
+    const entries = [{ id: "doubao-seed-1-6-flash" }, { id: "custom-model" }];
+    for (const { id } of entries) {
+      const config = {
+        llm: { provider: "bytedance", default_model: id, bytedance: { models: entries } },
+      };
+      const next = withLlmModels(config, "bytedance", [...entries].reverse(), MODELS);
+      expect(asRecord(next.llm).default_model).toBe(id);
     }
   });
 
@@ -277,20 +267,18 @@ describe("config patches", () => {
     const config = {
       llm: {
         default_model: "doubao-seed-1-6-flash",
-        model: "old-top",
-        deepseek: { model: "deepseek-flash" },
+        deepseek: { models: [{ id: "deepseek-flash" }] },
       },
     };
     const next = withLlmModels(config, "deepseek", [{ id: "deepseek-flash" }], MODELS);
     expect(asRecord(next.llm).default_model).toBe("doubao-seed-1-6-flash");
-    expect(asRecord(next.llm).model).toBe("old-top");
   });
 
   test("custom provider reads canonical section first and migrates legacy on writes", () => {
     const legacy = {
       llm: {
         provider: "openai_compatible",
-        openai_compatible: { url: "old", api_key: "secret", model: "custom-model" },
+        openai_compatible: { url: "old", api_key: "secret", models: [{ id: "custom-model" }] },
       },
     };
     expect(addedProviderIds(legacy, MODELS)).toContain("custom_openai");
@@ -328,7 +316,7 @@ describe("config patches", () => {
         url: "top-url",
         api_key: "top-key",
         custom_openai: null,
-        openai_compatible: { url: "legacy-url", api_key: "", model: "legacy-model" },
+        openai_compatible: { url: "legacy-url", api_key: "", models: [{ id: "custom-model" }] },
       },
     };
     expect(llmCredentialValues(partial, "custom_openai")).toEqual({
@@ -339,7 +327,7 @@ describe("config patches", () => {
     expect(asRecord(asRecord(migratedPartial.llm).custom_openai)).toEqual({
       url: "edited",
       api_key: "top-key",
-      model: "legacy-model",
+      models: [{ id: "custom-model" }],
     });
     const canonical = {
       llm: {
@@ -364,7 +352,6 @@ describe("config patches", () => {
         provider: "openai_compatible",
         url: "top",
         api_key: "top-secret",
-        model: "top-model",
         openai_compatible: { api_key: "old" },
         custom_openai: { api_key: "new" },
         deepseek: { api_key: "keep" },
@@ -380,7 +367,6 @@ describe("config patches", () => {
     };
     const custom = withoutProvider(config, "custom_openai", PROVIDERS, MODELS);
     expect(asRecord(custom.llm)).not.toHaveProperty("api_key");
-    expect(asRecord(custom.llm)).not.toHaveProperty("model");
     expect(asRecord(custom.llm)).not.toHaveProperty("openai_compatible");
     expect(asRecord(custom.llm)).not.toHaveProperty("custom_openai");
     expect(asRecord(asRecord(custom.llm).deepseek).api_key).toBe("keep");
@@ -464,10 +450,10 @@ describe("config patches", () => {
     expect(visibleLlmModels(rec(llmNext.llm), "bytedance", MODELS).length).toBeGreaterThan(0);
   });
 
-  test("withLlmModels clears the legacy model field", () => {
-    const config = { llm: { bytedance: { url: "u", model: "old" } } };
+  test("withLlmModels writes the model list and retains credentials", () => {
+    const config = { llm: { bytedance: { url: "u", models: [{ id: "old" }] } } };
     const next = withLlmModels(config, "bytedance", [{ id: "my-model" }]);
-    expect(rec(next.llm).bytedance.model).toBe("");
+    expect(rec(next.llm).bytedance).not.toHaveProperty("model");
     expect(rec(next.llm).bytedance.models).toEqual([{ id: "my-model" }]);
     expect(rec(next.llm).bytedance.url).toBe("u");
   });

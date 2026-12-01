@@ -387,8 +387,6 @@ pub struct LlmConfig {
     #[serde(default)]
     pub api_key: Option<String>,
     #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
     pub base_url: Option<String>,
 }
 
@@ -398,11 +396,6 @@ pub struct ProviderConfig {
     pub url: String,
     #[serde(default)]
     pub api_key: String,
-    /// Legacy single-model field. Still honored when the provider has no
-    /// `models` list (see llm.rs model resolution); the settings UI writes
-    /// `models` + `llm.default_model` instead.
-    #[serde(default)]
-    pub model: String,
     /// Positive model list. Absent = show all registry presets for the
     /// provider; present = the list is the truth (removals included).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1128,7 +1121,6 @@ impl Default for AppConfig {
                 openai_compatible: None,
                 url: None,
                 api_key: None,
-                model: None,
                 base_url: None,
             },
             model_providers: ModelProvidersConfig::default(),
@@ -2349,7 +2341,6 @@ default_model: doubao-seed-1-6-flash
 bytedance:
   url: https://ark.example/api/v3
   api_key: sk-1
-  model: ""
   models:
     - id: doubao-seed-1-6
       params:
@@ -2371,13 +2362,6 @@ bytedance:
         let cfg: LlmConfig = serde_norway::from_str("{}").unwrap();
         assert_eq!(cfg.provider, "bytedance");
         assert!(cfg.default_model.is_none());
-    }
-
-    #[test]
-    fn legacy_llm_config_without_models_still_parses() {
-        let yaml = "provider: deepseek\ndeepseek:\n  url: https://x\n  api_key: k\n  model: deepseek-chat\n";
-        let cfg: LlmConfig = serde_norway::from_str(yaml).unwrap();
-        assert_eq!(cfg.deepseek.unwrap().model, "deepseek-chat");
     }
 
     #[test]

@@ -474,7 +474,6 @@ mod tests {
         config.llm.openai = Some(ProviderConfig {
             url: server.uri(),
             api_key: "test-key".into(),
-            model: String::new(),
             models: Some(vec![LlmModelEntry {
                 id: "target".into(),
                 model_id: Some("vendor-target".into()),

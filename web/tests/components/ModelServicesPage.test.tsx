@@ -84,7 +84,11 @@ test("deleting the active local model clears the default without selecting anoth
 test("shows a migrated custom OpenAI default and preserves an explicitly empty ASR default", async () => {
   mocks.config = {
     audio: { provider: "" },
-    llm: { provider: "openai_compatible", openai_compatible: { model: "my-legacy-model" } },
+    llm: {
+      provider: "custom_openai",
+      default_model: "my-legacy-model",
+      custom_openai: { models: [{ id: "my-legacy-model" }] },
+    },
   };
   render(<ModelServicesPage />);
   const llm = await screen.findByRole("combobox", { name: "大语言" });

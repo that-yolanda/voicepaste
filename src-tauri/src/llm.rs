@@ -279,36 +279,18 @@ fn canonical_provider(provider: &str) -> &str {
 /// Resolve the active model for a provider into its request string and
 /// per-model parameter overrides.
 ///
-/// Priority: `llm.default_model` (when it names a visible model) → the
-/// legacy `llm.<provider>.model` string (old configs where the user typed a
-/// model id directly; the settings UI clears it once `models`/`default_model`
-/// are written) → the first visible model → the legacy top-level `llm.model`.
+/// Use `llm.default_model` when it names a visible model, otherwise use the
+/// first visible model of the active provider.
 fn resolve_active_model(
     config: &LlmConfig,
     registry: &ModelRegistry,
     provider: &str,
-    _defaults: &ProviderDefaults,
 ) -> Result<(String, Option<LlmModelParams>), AppError> {
     let visible = visible_models(config, registry, provider);
     if let Some(id) = config.default_model.as_deref() {
         if let Some(found) = visible.iter().find(|v| v.id == id) {
             return Ok((found.request_id.clone(), found.params.clone()));
         }
-    }
-    let legacy_model = provider_config(config, provider)
-        .map(|p| p.model.trim())
-        .filter(|m| !m.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            config
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-                .map(str::to_string)
-        });
-    if let Some(model) = legacy_model {
-        return Ok((model, None));
     }
     if let Some(first) = visible.first() {
         return Ok((first.request_id.clone(), first.params.clone()));
@@ -468,7 +450,7 @@ fn resolve_endpoint(config: &LlmConfig, registry: &ModelRegistry) -> Result<Reso
     let provider_id = canonical_provider(&config.provider);
     let defaults = get_provider_defaults(provider_id);
 
-    let (model, params) = resolve_active_model(config, registry, provider_id, &defaults)?;
+    let (model, params) = resolve_active_model(config, registry, provider_id)?;
 
     let provider_cfg = provider_config(config, provider_id);
     let custom_section_present = provider_id == "custom_openai" && config.custom_openai.is_some();
@@ -846,7 +828,7 @@ mod tests {
     use super::*;
     use crate::config::{LlmConfig, LlmModelEntry, LlmModelParams, ProviderConfig};
 
-    /// Registry without LLM presets — exercises the legacy resolution paths.
+    /// Registry without LLM presets, for configs with explicit model lists.
     fn empty_registry() -> ModelRegistry {
         ModelRegistry {
             version: 1,
@@ -882,7 +864,6 @@ mod tests {
             default_model: None,
             url: None,
             api_key: None,
-            model: None,
             base_url: None,
             deepseek: None,
             openai: None,
@@ -898,19 +879,24 @@ mod tests {
         }
     }
 
+    fn model_list(id: &str) -> Option<Vec<LlmModelEntry>> {
+        Some(vec![LlmModelEntry {
+            id: id.into(),
+            ..Default::default()
+        }])
+    }
+
     fn make_deepseek_config() -> LlmConfig {
         LlmConfig {
             provider: "deepseek".to_string(),
             default_model: None,
             url: Some("https://api.deepseek.com/v1".to_string()),
             api_key: Some("sk-test".to_string()),
-            model: Some("deepseek-flash".to_string()),
             base_url: None,
             deepseek: Some(ProviderConfig {
                 url: "".to_string(),
                 api_key: "".to_string(),
-                model: "".to_string(),
-                models: None,
+                models: model_list("deepseek-flash"),
             }),
             openai: None,
             anthropic: None,
@@ -931,14 +917,12 @@ mod tests {
             default_model: None,
             url: None,
             api_key: None,
-            model: None,
             base_url: None,
             deepseek: None,
             openai: Some(ProviderConfig {
                 url: "https://api.openai.com/v1".to_string(),
                 api_key: "sk-test-openai".to_string(),
-                model: "gpt-4.1-mini".to_string(),
-                models: None,
+                models: model_list("gpt-4.1-mini"),
             }),
             anthropic: None,
             gemini: None,
@@ -1212,7 +1196,11 @@ mod tests {
             .mount(&server)
             .await;
         let mut config = make_llm_config("openai");
-        config.model = Some("test-model".into());
+        config.openai = Some(ProviderConfig {
+            url: String::new(),
+            api_key: String::new(),
+            models: model_list("test-model"),
+        });
         config.url = Some(server.uri());
         config.api_key = Some(api_key.into());
         let error = call_llm_once(&config, &empty_registry(), "text", "prompt")
@@ -1232,7 +1220,11 @@ mod tests {
         );
         drop(server);
         let mut config = make_llm_config("gemini");
-        config.model = Some("test-model".into());
+        config.gemini = Some(ProviderConfig {
+            url: String::new(),
+            api_key: String::new(),
+            models: model_list("test-model"),
+        });
         config.url = Some(endpoint);
         config.api_key = Some("private-gemini-credential".into());
         let error = call_llm_once(&config, &empty_registry(), "text", "prompt")
@@ -1359,7 +1351,6 @@ mod tests {
         config.bytedance = Some(ProviderConfig {
             url: String::new(),
             api_key: "k".to_string(),
-            model: String::new(),
             models: None,
         });
         config.default_model = Some("doubao-seed-1-6-flash".to_string());
@@ -1375,18 +1366,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_model_string_wins_over_presets() {
-        // Old configs typed a model id directly; it must keep working verbatim
-        // once the provider gains registry presets.
-        let mut config = make_llm_config("bytedance");
-        config.bytedance = Some(ProviderConfig {
-            url: String::new(),
-            api_key: "k".to_string(),
-            model: "doubao-pro-custom".to_string(),
-            models: None,
-        });
+    fn old_model_fields_do_not_override_the_active_provider_selection() {
+        let config: LlmConfig = serde_json::from_value(json!({
+            "provider": "bytedance",
+            "model": "stale-root-model",
+            "default_model": "removed-model",
+            "bytedance": {"model": "stale-provider-model"}
+        }))
+        .unwrap();
         let resolved = resolve_endpoint(&config, &bytedance_preset_registry()).unwrap();
-        assert_eq!(resolved.model, "doubao-pro-custom");
+        assert_eq!(resolved.model, "doubao-seed-1-6-250615");
     }
 
     #[test]
@@ -1398,7 +1387,6 @@ mod tests {
         config.bytedance = Some(ProviderConfig {
             url: String::new(),
             api_key: "k".to_string(),
-            model: String::new(),
             models: Some(vec![LlmModelEntry {
                 id: "my-model".to_string(),
                 name: Some("我的模型".to_string()),
@@ -1423,7 +1411,6 @@ mod tests {
         config.bytedance = Some(ProviderConfig {
             url: String::new(),
             api_key: "k".to_string(),
-            model: String::new(),
             models: Some(vec![]),
         });
         assert!(resolve_endpoint(&config, &bytedance_preset_registry()).is_err());
@@ -1475,7 +1462,6 @@ mod tests {
         config.openai = Some(ProviderConfig {
             url: format!("{}/v1/", server.uri()),
             api_key: "test-key".into(),
-            model: String::new(),
             models: Some(vec![]),
         });
         let result = list_provider_models(&config, "openai").await.unwrap();
@@ -1713,13 +1699,11 @@ mod tests {
             provider: "ollama".to_string(),
             url: Some("http://localhost:11434/v1".to_string()),
             api_key: Some("".to_string()),
-            model: Some("llama3.1".to_string()),
             base_url: None,
             ollama: Some(ProviderConfig {
                 url: "".to_string(),
                 api_key: "".to_string(),
-                model: "".to_string(),
-                models: None,
+                models: model_list("llama3.1"),
             }),
             ..make_llm_config("ollama")
         };
@@ -1729,7 +1713,7 @@ mod tests {
     #[test]
     fn validate_missing_model() {
         let mut config = make_deepseek_config();
-        config.model = Some("".to_string());
+        config.deepseek.as_mut().unwrap().models = Some(vec![]);
         let result = validate_llm_config(&config, &empty_registry());
         assert!(result.is_err());
     }
@@ -1753,13 +1737,11 @@ mod tests {
             provider: "openai_compatible".to_string(),
             url: Some("https://custom.api.com/v1".to_string()),
             api_key: Some("sk-custom".to_string()),
-            model: Some("custom-model".to_string()),
             base_url: None,
             openai_compatible: Some(ProviderConfig {
                 url: "https://custom.api.com/v1".to_string(),
                 api_key: "sk-custom".to_string(),
-                model: "custom-model".to_string(),
-                models: None,
+                models: model_list("custom-model"),
             }),
             ..make_llm_config("openai_compatible")
         };
@@ -1833,7 +1815,7 @@ mod custom_provider_alias_tests {
             serde_json::from_str(include_str!("../../registry.json")).unwrap();
         let config: LlmConfig = serde_json::from_value(json!({
             "provider": "openai_compatible", "custom_openai": null,
-            "openai_compatible": {"model": "legacy-model", "url": "", "api_key": ""},
+            "openai_compatible": {"models": [{"id": "test-model"}], "url": "", "api_key": ""},
             "url": "https://top.invalid", "api_key": "top-key"
         }))
         .unwrap();
@@ -1847,7 +1829,7 @@ mod custom_provider_alias_tests {
         let registry: ModelRegistry =
             serde_json::from_str(include_str!("../../registry.json")).unwrap();
         let config: LlmConfig = serde_json::from_value(json!({
-            "provider": "custom_openai", "custom_openai": {"model": "test", "url": "", "api_key": ""},
+            "provider": "custom_openai", "custom_openai": {"models": [{"id": "test"}], "url": "", "api_key": ""},
             "openai_compatible": {"url": "https://old.invalid", "api_key": "old"},
             "url": "https://top.invalid", "api_key": "top-key"
         })).unwrap();

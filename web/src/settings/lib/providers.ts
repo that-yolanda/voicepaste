@@ -204,8 +204,7 @@ function normalizeParams(value: unknown): LlmModelParams | undefined {
 /**
  * LLM models visible for a provider. `llm.<provider>.models` is the truth
  * when the field exists (even empty — removals included); otherwise the
- * registry presets are visible, plus a synthesized custom entry when a
- * legacy single-model string does not match any preset.
+ * registry presets are visible.
  */
 export function visibleLlmModels(
   llm: Rec,
@@ -217,20 +216,10 @@ export function visibleLlmModels(
   const list = Array.isArray(providerCfg.models) ? providerCfg.models : null;
 
   if (!list) {
-    const views: LlmModelView[] = presets.map((preset) => ({
+    return presets.map((preset) => ({
       id: preset.id,
       preset,
     }));
-    // Legacy normalization: a hand-typed model string that matches no preset
-    // surfaces as a custom entry so old configs keep working untouched.
-    const legacy = [
-      typeof providerCfg.model === "string" ? providerCfg.model.trim() : "",
-      typeof llm.model === "string" ? llm.model.trim() : "",
-    ].find((m) => m.length > 0);
-    if (legacy && !presets.some((p) => p.id === legacy || presetRequestId(p) === legacy)) {
-      views.push({ id: legacy });
-    }
-    return views;
   }
 
   const views: LlmModelView[] = [];
@@ -262,7 +251,7 @@ export function viewRequestId(view: LlmModelView): string {
 
 /**
  * The provider's active LLM model. Mirrors llm.rs priority:
- * `llm.default_model` → legacy model string → first visible → none.
+ * `llm.default_model` → first visible → none.
  */
 export function resolveDefaultLlmModel(
   llm: Rec,
@@ -271,17 +260,7 @@ export function resolveDefaultLlmModel(
 ): LlmModelView | null {
   const visible = visibleLlmModels(llm, providerId, models);
   const defaultId = typeof llm.default_model === "string" ? llm.default_model : "";
-  const byDefault = visible.find((v) => v.id === defaultId);
-  if (byDefault) return byDefault;
-
-  const providerCfg = llmProviderConfig(llm, providerId);
-  const legacy = [
-    typeof providerCfg.model === "string" ? providerCfg.model.trim() : "",
-    typeof llm.model === "string" ? llm.model.trim() : "",
-  ].find((m) => m.length > 0);
-  if (legacy) return visible.find((v) => v.id === legacy || viewRequestId(v) === legacy) ?? null;
-
-  return visible[0] ?? null;
+  return visible.find((v) => v.id === defaultId) ?? visible[0] ?? null;
 }
 
 /** All visible LLM models across visible providers (default-model picker). */
@@ -425,7 +404,6 @@ export function withoutProvider(
     if (activeLlmId === providerId) {
       delete llm.url;
       delete llm.api_key;
-      delete llm.model;
     }
   }
   const shared = asRecord(asRecord(next.model_providers).credentials);
@@ -494,10 +472,7 @@ export function withoutProvider(
   return next;
 }
 
-/**
- * Replace a provider's LLM model list. Clears the legacy single-model field
- * so it cannot override `default_model` (see llm.rs priority note).
- */
+/** Replace a provider's LLM model list and preserve its selected model if present. */
 export function withLlmModels(
   config: Rec,
   providerId: string,
@@ -512,14 +487,10 @@ export function withLlmModels(
   const selected = active ? resolveDefaultLlmModel(llm, providerId, models) : null;
   migrateCustomProvider(llm, providerId);
   const providerCfg = llmProviderConfig(llm, providerId);
-  const updated: Rec = { ...providerCfg, model: "", models: entries };
-  next.llm = { ...llm, [providerId]: updated };
-  const nextLlm = asRecord(next.llm);
-  if (active) {
-    if (selected && entries.some((entry) => entry.id === selected.id))
-      nextLlm.default_model = selected.id;
-    delete nextLlm.model;
-  }
+  const updated: Rec = { ...llm, [providerId]: { ...providerCfg, models: entries } };
+  if (selected && entries.some((entry) => entry.id === selected.id))
+    updated.default_model = selected.id;
+  next.llm = updated;
   return next;
 }
 
