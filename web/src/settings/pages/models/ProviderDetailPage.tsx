@@ -261,6 +261,11 @@ export function ProviderDetailPage({
     }
     if (model.type === "offline") {
       // Local model removal deletes the downloaded files; the row stays.
+      if (activeAsrId === model.id) {
+        const next = clonePlain(config);
+        next.audio = { ...asRecord(next.audio), provider: "" };
+        if (!(await save(next))) return;
+      }
       try {
         await deleteModel(model.id);
       } catch (error) {
@@ -268,7 +273,6 @@ export function ProviderDetailPage({
         return;
       }
       await onDownloadedChange();
-      await refresh();
       return;
     }
     await save(withAsrModelVisible(config, model.id, false, models, isModelDownloaded));
@@ -486,7 +490,7 @@ export function ProviderDetailPage({
             </span>
           )}
         </span>
-        {activeAsrId === model.id && (
+        {downloadedNow && activeAsrId === model.id && (
           <Badge variant="accent" size="xs" className="pointer-events-none relative shrink-0">
             {t("ui.models.current_badge")}
           </Badge>

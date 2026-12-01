@@ -44,8 +44,12 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-test("deleting local files refreshes the row and removes the model from default choices", async () => {
-  render(<ModelServicesPage />);
+test("deleting the active local model clears the default without selecting another", async () => {
+  const view = render(<ModelServicesPage />);
+  mocks.save.mockImplementationOnce(async (config) => {
+    mocks.config = config;
+  });
+  mocks.refresh.mockImplementation(async () => view.rerender(<ModelServicesPage />));
   const asr = await screen.findByRole("combobox", { name: "语音识别" });
   await waitFor(() =>
     expect(
@@ -59,11 +63,17 @@ test("deleting local files refreshes the row and removes the model from default 
     const updatedRow = screen
       .getByText(localModel.name, { exact: true })
       .closest(".group") as HTMLElement;
-    return within(updatedRow).getByRole("button", { name: "下载" });
+    const row = within(updatedRow);
+    expect(row.queryByText("当前使用")).not.toBeInTheDocument();
+    return row.getByRole("button", { name: "下载" });
   });
+  expect(mocks.save).toHaveBeenCalledWith(
+    expect.objectContaining({ audio: expect.objectContaining({ provider: "" }) }),
+  );
   fireEvent.click(download);
   expect(mocks.downloadModel).toHaveBeenCalledWith(localModel.id);
   fireEvent.click(screen.getByRole("button", { name: /本地语音识别模型/ }));
+  expect(asr).toHaveValue("");
   expect(
     within(screen.getByRole("combobox", { name: "语音识别" })).queryByRole("option", {
       name: new RegExp(localModel.name),
