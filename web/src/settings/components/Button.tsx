@@ -9,6 +9,9 @@ interface ButtonProps {
   disabled?: boolean;
   type?: "button" | "submit";
   title?: string;
+  /** For buttons that open a menu: tells assistive technology that one exists and is open. */
+  "aria-haspopup"?: "menu";
+  "aria-expanded"?: boolean;
 }
 
 export function Button({
@@ -20,6 +23,8 @@ export function Button({
   disabled,
   type = "button",
   title,
+  "aria-haspopup": ariaHaspopup,
+  "aria-expanded": ariaExpanded,
 }: ButtonProps) {
   const base =
     "inline-flex items-center gap-1 font-medium rounded-md transition-colors focus:outline-none justify-center";
@@ -39,6 +44,8 @@ export function Button({
       onClick={onClick}
       disabled={disabled}
       title={title}
+      aria-haspopup={ariaHaspopup}
+      aria-expanded={ariaExpanded}
     >
       {children}
     </button>
