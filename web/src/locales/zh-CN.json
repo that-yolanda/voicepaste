@@ -450,7 +450,6 @@
       "busy_polish": "正在润色…",
       "busy_retranscribe": "正在重新转写…",
       "busy_retry": "正在转写…",
-      "failed_retry_hint": "可以使用已保存的录音重试。",
       "failed_no_audio_hint": "这条记录没有可用录音。",
       "load_more": "加载更多"
     },

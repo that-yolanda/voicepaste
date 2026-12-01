@@ -388,6 +388,7 @@ export function HistoryList({ onUsageChanged }: { onUsageChanged?: () => void })
                   version={resolveVersion(item, overrides[item.ts])}
                   time={timeFormat.format(new Date(item.ts))}
                   busy={busy[item.ts]}
+                  transcribing={transcribing}
                   polishError={polishErrors[item.ts]}
                   copied={copied === item.ts}
                   menuOpen={menu?.ts === item.ts}
@@ -395,6 +396,7 @@ export function HistoryList({ onUsageChanged }: { onUsageChanged?: () => void })
                     setOverrides((prev) => ({ ...prev, [item.ts]: version }))
                   }
                   onCopy={() => void copy(item)}
+                  onRetry={() => void retry(item)}
                   onToggleMenu={(anchor) => void toggleMenu(item, anchor)}
                 />
               ))}

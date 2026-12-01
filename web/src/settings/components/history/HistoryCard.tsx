@@ -27,12 +27,15 @@ interface HistoryCardProps {
   version: HistoryVersion;
   time: string;
   busy?: HistoryBusy;
+  /** A transcription is running on some entry; a second one would cancel it. */
+  transcribing?: boolean;
   /** Why the last polish failed, already localized. */
   polishError?: string;
   copied?: boolean;
   menuOpen?: boolean;
   onVersionChange: (version: HistoryVersion) => void;
   onCopy: () => void;
+  onRetry: () => void;
   onToggleMenu: (anchor: HTMLButtonElement) => void;
 }
 
@@ -41,11 +44,13 @@ export function HistoryCard({
   version,
   time,
   busy,
+  transcribing = false,
   polishError,
   copied = false,
   menuOpen = false,
   onVersionChange,
   onCopy,
+  onRetry,
   onToggleMenu,
 }: HistoryCardProps) {
   const { t } = useTranslation();
@@ -53,15 +58,24 @@ export function HistoryCard({
   const polished = hasPolished(item);
   let body: ReactNode;
   if (failed) {
-    body = (
+    const reason = (
+      <p className={`text-warning ${TEXT}`}>
+        {t("ui.home.transcribe_failed", { message: failedMessage(item, t) })}
+      </p>
+    );
+    body = item.audioPath ? (
+      // The button sits right after the reason, dropping below it when the text is long.
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        {reason}
+        <Button className={FOCUS_RING} disabled={transcribing} onClick={onRetry}>
+          {t("ui.retry")}
+        </Button>
+      </div>
+    ) : (
       <>
-        <p className={`text-warning ${TEXT}`}>
-          {t("ui.home.transcribe_failed", { message: failedMessage(item, t) })}
-        </p>
-        {/* Retry now lives in the menu, so say whether it is possible at all. */}
-        <p className="text-xs text-text-muted">
-          {t(item.audioPath ? "ui.home.failed_retry_hint" : "ui.home.failed_no_audio_hint")}
-        </p>
+        {reason}
+        {/* No recording means nothing to retry with, so say why the button is missing. */}
+        <p className="text-xs text-text-muted">{t("ui.home.failed_no_audio_hint")}</p>
       </>
     );
   } else {

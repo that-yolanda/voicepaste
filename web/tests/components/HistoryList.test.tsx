@@ -191,17 +191,44 @@ describe("HistoryList", () => {
     );
   });
 
-  it("explains a failed entry, says whether it can be retried, and offers nothing that makes no sense", async () => {
+  it("names why an entry failed and offers a retry only where the recording survived", async () => {
     render(<HistoryList />);
     await screen.findByText("今天");
     const withAudio = cardAt("17:16");
     expect(withAudio.textContent).toContain("转写失败：ASR 连接超时");
-    expect(withAudio.textContent).toContain("可以使用已保存的录音重试。");
+    // The button takes the place of the line that used to point at the menu: nothing is
+    // left below the reason, and the button comes right after it.
+    expect(withAudio.children).toHaveLength(2);
+    const retry = within(withAudio).getByRole("button", { name: "重试" });
+    expect(retry).toBeEnabled();
+    expect(retry.previousElementSibling).toHaveTextContent("转写失败：ASR 连接超时");
     expect(within(withAudio).queryByRole("button", { name: "原文" })).not.toBeInTheDocument();
     expect(within(withAudio).getByRole("button", { name: "复制" })).toBeDisabled();
     const noAudio = cardAt("09:10");
     expect(noAudio.textContent).toContain("转写失败：旧错误");
     expect(noAudio.textContent).toContain("这条记录没有可用录音。");
+    expect(within(noAudio).queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+  });
+
+  it("retries a failed entry from the button beside its reason, with no trip to the menu", async () => {
+    const pending = deferred<{ ok: boolean; text: string }>();
+    mocks.retryHistoryTranscription.mockReturnValue(pending.promise);
+    const all = entries();
+    const onUsageChanged = vi.fn();
+    render(<HistoryList onUsageChanged={onUsageChanged} />);
+    await screen.findByText("今天");
+
+    fireEvent.click(within(cardAt("17:16")).getByRole("button", { name: "重试" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("正在转写…");
+    expect(mocks.retryHistoryTranscription).toHaveBeenCalledOnce();
+    expect(mocks.retryHistoryTranscription).toHaveBeenCalledWith(all[2].ts);
+    // Its own transcription counts too, so the button waits for it.
+    expect(within(cardAt("17:16")).getByRole("button", { name: "重试" })).toBeDisabled();
+
+    await act(async () => pending.resolve({ ok: true, text: "重试结果" }));
+    expect(await screen.findByText("转写完成")).toBeInTheDocument();
+    expect(onUsageChanged).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
   it("offers play, retry and delete for a failed entry that kept its recording, and only delete otherwise", async () => {
@@ -319,6 +346,8 @@ describe("HistoryList", () => {
     const other = await openMenu("10:00");
     expect(within(other).getByRole("menuitem", { name: "重新转写" })).toBeDisabled();
     expect(within(other).getByRole("menuitemradio", { name: "简洁表达" })).toBeEnabled();
+    // The retry button on a failed entry obeys the same rule.
+    expect(within(cardAt("17:16")).getByRole("button", { name: "重试" })).toBeDisabled();
     await act(async () => pending.resolve({ ok: true, text: "新转写" }));
   });
 

@@ -450,7 +450,6 @@
       "busy_polish": "Polishing…",
       "busy_retranscribe": "Transcribing again…",
       "busy_retry": "Transcribing…",
-      "failed_retry_hint": "You can retry with the saved recording.",
       "failed_no_audio_hint": "This entry has no recording to retry with.",
       "load_more": "Load more"
     },
