@@ -394,7 +394,9 @@
       "cancel_hint_suffix": "to cancel",
       "main_section": "Recording hotkey",
       "main_subtitle": "Starts recording in Tap mode. Hold mode uses a separate shortcut. Begin with a modifier key (such as Ctrl or Shift), Tab, or a function key such as F1.",
-      "wake": "Start recording",
+      "start_recording": "Start recording",
+      "stop_recording": "Stop recording",
+      "release_to_finish": "Release to finish",
       "hotkeys_section": "Hotkeys",
       "voice_input": "Voice input",
       "no_templates": "No polishing templates yet. Add one on the Text Polishing page."
@@ -685,11 +687,11 @@
         },
         "hotkeyVoiceStart": {
           "title": "Tap: start recording",
-          "description": "The key on the left starts recording. To change it, edit Start recording under Recording hotkey above."
+          "description": "Shortcuts in Tap mode share this start key. To change it, edit Start recording under Recording hotkey above."
         },
         "hotkeyVoiceStop": {
           "title": "Tap: stop recording",
-          "description": "The key on the right stops recording and inserts the transcript. Click it, then press a new key to change it."
+          "description": "This key stops recording and inserts the transcript. Click it, then press a new key to change it."
         },
         "hotkeyVoiceHold": {
           "title": "Set a Hold shortcut",

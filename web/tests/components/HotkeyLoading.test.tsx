@@ -25,9 +25,9 @@ it("shows placeholders rather than an empty-template message while shortcuts loa
   expect(view.container.querySelector('[aria-busy="true"]')).not.toBeNull();
   expect(screen.getByRole("heading", { name: "全局语音主键" })).toBeVisible();
   expect(screen.getByText("语音输入")).toBeVisible();
-  const fields = screen.getAllByRole("button", { name: "快捷键" });
-  expect(fields.some((field) => !field.hasAttribute("disabled"))).toBe(true);
-  const globalKey = fields[0];
+  const [globalKey, sharedKey] = screen.getAllByRole("button", { name: "开始录音" });
+  expect(globalKey).toBeEnabled();
+  expect(sharedKey).toBeDisabled();
   await act(async () => finish([{ id: "p", title: "Loaded template", hotkey: "F2" }]));
   expect(globalKey.isConnected).toBe(true);
   expect(screen.getByText("Loaded template")).toBeVisible();

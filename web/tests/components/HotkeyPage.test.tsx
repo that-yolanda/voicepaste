@@ -72,21 +72,28 @@ describe("HotkeyPage", () => {
     mocks.settings.parsedConfig.app.hotkey = undefined;
     render(<HotkeyPage />);
     await screen.findByText("润色");
-    expect(screen.getAllByLabelText("快捷键")[0]).toHaveTextContent(label);
+    expect(screen.getAllByRole("button", { name: "开始录音" })[0]).toHaveTextContent(label);
   });
   it("keeps an explicitly cleared global key unbound", async () => {
     mocks.settings.parsedConfig.app.hotkey = "";
     render(<HotkeyPage />);
     await screen.findByText("润色");
-    expect(screen.getAllByLabelText("快捷键")[0]).not.toHaveTextContent("Ctrl");
+    expect(screen.getAllByRole("button", { name: "开始录音" })[0]).not.toHaveTextContent("Ctrl");
   });
   it("lets raw toggle stop change independently from its locked global start", async () => {
     render(<HotkeyPage />);
     await screen.findByText("润色");
-    const fields = screen.getAllByLabelText("快捷键");
-    expect(fields[1]).toBeDisabled();
-    expect(fields[2]).toHaveTextContent("F2");
-    fireEvent.click(fields[2]);
+    const [globalStart, voiceStart, templateStart] = screen.getAllByRole("button", {
+      name: "开始录音",
+    });
+    expect(globalStart).toBeEnabled();
+    expect(voiceStart).toBeDisabled();
+    expect(voiceStart).toHaveTextContent("F13");
+    expect(templateStart).toBeDisabled();
+    const [voiceStop, templateStop] = screen.getAllByRole("button", { name: "结束录音" });
+    expect(templateStop).toBeEnabled();
+    expect(voiceStop).toHaveTextContent("F2");
+    fireEvent.click(voiceStop);
     await waitFor(() => expect(mocks.save).toHaveBeenCalledWith({ app: { voice_hotkey: "F3" } }));
     expect(mocks.validate).toHaveBeenCalled();
   });
@@ -94,19 +101,22 @@ describe("HotkeyPage", () => {
     mocks.validate.mockRejectedValue("快捷键存在包含关系");
     render(<HotkeyPage />);
     await screen.findByText("润色");
-    fireEvent.click(screen.getAllByLabelText("快捷键")[0]);
+    const globalStart = screen.getAllByRole("button", { name: "开始录音" })[0];
+    fireEvent.click(globalStart);
     expect(await screen.findByText("快捷键存在包含关系")).toBeInTheDocument();
     expect(mocks.save).not.toHaveBeenCalled();
-    expect(screen.getAllByLabelText("快捷键")[0]).toHaveTextContent("F13");
+    expect(globalStart).toHaveTextContent("F13");
   });
   it("keeps the global wake editable and requires first-key validation for raw hold", async () => {
     mocks.settings.parsedConfig.app.hotkey_mode = "hold";
     mocks.settings.parsedConfig.app.voice_hotkey = "";
     render(<HotkeyPage />);
     await screen.findByText("润色");
-    const fields = screen.getAllByLabelText("快捷键");
-    expect(fields[0]).toBeEnabled();
-    fireEvent.click(fields[1]);
+    const startFields = screen.getAllByRole("button", { name: "开始录音" });
+    expect(startFields).toHaveLength(2);
+    expect(startFields[0]).toBeEnabled();
+    expect(screen.getAllByRole("button", { name: "结束录音" })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "松开结束" }));
     await waitFor(() => expect(mocks.record).toHaveBeenCalledWith("main"));
   });
   it("shows legacy disabled-binding warnings only in a transient toast", async () => {
@@ -123,8 +133,7 @@ describe("HotkeyPage", () => {
     mocks.savePrompts.mockRejectedValue("润色键与全局主键重复");
     render(<HotkeyPage />);
     await screen.findByText("润色");
-    const fields = screen.getAllByLabelText("快捷键");
-    fireEvent.click(fields[fields.length - 1]);
+    fireEvent.click(screen.getAllByRole("button", { name: "结束录音" })[1]);
     expect(await screen.findByText("润色键与全局主键重复")).toBeInTheDocument();
     expect(mocks.refresh).not.toHaveBeenCalled();
   });
@@ -160,6 +169,8 @@ describe("HotkeyPage", () => {
     );
     expect(mocks.save).not.toHaveBeenCalled();
     expect(await screen.findByText(/已清除该快捷键/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "松开结束" })).toBeVisible();
+    expect(screen.getAllByRole("button", { name: "结束录音" })).toHaveLength(1);
   });
   it("never clears a shortcut for a persistence failure", async () => {
     mocks.save.mockRejectedValue("写入失败");

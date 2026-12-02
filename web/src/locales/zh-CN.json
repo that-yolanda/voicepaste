@@ -394,7 +394,9 @@
       "cancel_hint_suffix": "取消",
       "main_section": "全局语音主键",
       "main_subtitle": "所有免提模式均以此键开始录音；按住说话需另设独立快捷键。使用以辅助键（如 Ctrl、Shift、Tab 等）或 F1 等功能键为首的按键作为主键。",
-      "wake": "语音唤起",
+      "start_recording": "开始录音",
+      "stop_recording": "结束录音",
+      "release_to_finish": "松开结束",
       "hotkeys_section": "快捷键",
       "voice_input": "语音输入",
       "no_templates": "暂无润色模板，可前往「文本润色」页面添加。"
@@ -684,11 +686,11 @@
         },
         "hotkeyVoiceStart": {
           "title": "免提：开始录音",
-          "description": "左侧显示的是语音唤醒键，用于开始录音。它与上方设置一致；可在上方「语音唤起」中修改。"
+          "description": "免提模式共用这个开始键。要修改它，请前往上方「全局语音主键」里的「开始录音」。"
         },
         "hotkeyVoiceStop": {
           "title": "免提：结束录音",
-          "description": "右侧按键用于结束录音并输出识别结果。点击当前快捷键，再按下新按键即可修改。"
+          "description": "这个按键用于结束录音并输出识别结果。点击当前快捷键，再按下新按键即可修改。"
         },
         "hotkeyVoiceHold": {
           "title": "设置按住说话的快捷键",

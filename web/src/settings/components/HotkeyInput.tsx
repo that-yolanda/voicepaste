@@ -1,11 +1,15 @@
 import { X } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { HotkeyRecordResult } from "@/settings/bridge";
 import { recordHotkey } from "@/settings/bridge";
 import { normalizeHotkeyToken } from "@/settings/lib/hotkey";
 
 interface HotkeyInputProps {
+  /** Button ID for an external label. */
+  id?: string;
+  /** Optional visible label next to the shortcut. */
+  label?: string;
   /** `+`-joined physical key names, e.g. "ControlLeft+ShiftLeft" or "F13". Empty = unbound. */
   value: string;
   isMac: boolean;
@@ -41,6 +45,8 @@ const INVALID_PREVIEW_MS = 1500;
  *  field is a native `<button>` (so it is keyboard-focusable and a11y-correct);
  *  the × is a sibling button, never nested. */
 export function HotkeyInput({
+  id,
+  label,
   value,
   isMac,
   onCommit,
@@ -53,6 +59,8 @@ export function HotkeyInput({
   onDone,
 }: HotkeyInputProps) {
   const { t } = useTranslation();
+  const generatedId = useId();
+  const buttonId = id ?? generatedId;
   const [recording, setRecording] = useState(false);
   const [invalidPreview, setInvalidPreview] = useState<string | null>(null);
 
@@ -99,14 +107,15 @@ export function HotkeyInput({
       ? "bg-input-bg border-accent ring-1 ring-accent-dim text-text"
       : "bg-input-bg border-border text-text focus-within:ring-1 focus-within:ring-accent-dim";
 
-  return (
+  const input = (
     <div
       data-hotkey-recording={recording || undefined}
-      className={`relative group flex items-center h-8.5 min-w-20 px-2 rounded-lg border text-xs whitespace-nowrap transition-colors ${containerClass}`}
+      className={`relative group flex items-center h-8.5 ${locked ? "min-w-9" : "min-w-20"} px-2 rounded-lg border text-xs whitespace-nowrap transition-colors ${containerClass}`}
     >
       <button
+        id={buttonId}
         type="button"
-        aria-label={t("ui.hotkey.aria_label")}
+        aria-label={label || id ? undefined : t("ui.hotkey.aria_label")}
         disabled={locked || busy || recording}
         onClick={handleClick}
         className={`flex flex-1 items-center gap-0.5 min-h-0 overflow-hidden bg-transparent text-left focus:outline-none ${locked || busy || recording ? "cursor-not-allowed" : "cursor-pointer"}`}
@@ -134,6 +143,17 @@ export function HotkeyInput({
         </button>
       ) : null}
     </div>
+  );
+
+  return label ? (
+    <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
+      <label htmlFor={buttonId} className="text-xs text-text-dim">
+        {label}
+      </label>
+      {input}
+    </div>
+  ) : (
+    input
   );
 }
 

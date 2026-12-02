@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { errText } from "@/i18n/errText";
 import { loadPrompts, savePrompts, validateHotkeySettings } from "@/settings/bridge";
@@ -25,6 +25,10 @@ const MODE_OPTIONS = [
 
 export function HotkeyPage() {
   const { t } = useTranslation();
+  const globalKeyId = useId();
+  const startLabel = t("ui.hotkey_page.start_recording");
+  const stopLabel = t("ui.hotkey_page.stop_recording");
+  const holdLabel = t("ui.hotkey_page.release_to_finish");
   const { settings, scheduleSave, refresh } = useSettings();
   const cfg = settings?.parsedConfig || ({} as Record<string, unknown>);
   const app = (cfg.app || {}) as Record<string, string | undefined>;
@@ -38,6 +42,7 @@ export function HotkeyPage() {
     params?: Record<string, string>;
   }[];
   const hotkeyMode = (app.hotkey_mode as string) || "toggle";
+  const voiceIsHold = hotkeyMode !== "toggle";
   const { toast, showToast } = useToast();
   const modeOptions = MODE_OPTIONS.map((o) => ({ ...o, label: t(o.label) }));
 
@@ -172,12 +177,14 @@ export function HotkeyPage() {
         <SectionContent>
           <SectionItemList>
             <SectionItem
-              title={t("ui.hotkey_page.wake")}
+              title={startLabel}
+              htmlFor={globalKeyId}
               tooltip={t("ui.hotkey_page.main_subtitle")}
               last
               action={
                 <div data-tour="hotkey-wake-edit">
                   <HotkeyInput
+                    id={globalKeyId}
                     value={hotkeyStr}
                     isMac={isMac}
                     busy={isBusyFor("main")}
@@ -196,7 +203,7 @@ export function HotkeyPage() {
       </Section>
 
       {/* Section 2 — per-feature hotkeys (voice input + each polish prompt) */}
-      <Section data-tour="hotkey-voice">
+      <Section className="hotkey-shortcuts" data-tour="hotkey-voice">
         <SectionHeader title={t("ui.hotkey_page.hotkeys_section")} />
         <SectionContent>
           <SectionItemList>
@@ -204,32 +211,19 @@ export function HotkeyPage() {
               title={t("ui.hotkey_page.voice_input")}
               action={
                 <div className="flex flex-wrap items-center justify-end gap-2">
-                  {hotkeyMode === "toggle" ? (
-                    <>
-                      {/* start = main key (locked); stop = independently configurable raw-input key */}
+                  <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-2">
+                    {!voiceIsHold && (
                       <div data-tour="hotkey-voice-start">
-                        <HotkeyInput value={hotkeyStr} isMac={isMac} locked />
+                        <HotkeyInput label={startLabel} value={hotkeyStr} isMac={isMac} locked />
                       </div>
-                      <span className="text-xs text-text-muted">→</span>
-                      <div data-tour="hotkey-voice-key">
-                        <HotkeyInput
-                          value={voiceHotkey}
-                          isMac={isMac}
-                          busy={isBusyFor("voice")}
-                          onStart={() => setActiveRecorder("voice")}
-                          onDone={() => setActiveRecorder(null)}
-                          onCommit={(hk) => updateApp({ voice_hotkey: hk })}
-                          onClear={() => updateApp({ voice_hotkey: "" })}
-                          onInvalid={(reason) => showToast(errText({ code: reason }), "error")}
-                        />
-                      </div>
-                    </>
-                  ) : (
+                    )}
                     <div data-tour="hotkey-voice-key">
                       <HotkeyInput
+                        key={hotkeyMode}
+                        label={voiceIsHold ? holdLabel : stopLabel}
                         value={voiceHotkey}
                         isMac={isMac}
-                        validateFirstKey
+                        validateFirstKey={voiceIsHold}
                         busy={isBusyFor("voice")}
                         onStart={() => setActiveRecorder("voice")}
                         onDone={() => setActiveRecorder(null)}
@@ -238,7 +232,7 @@ export function HotkeyPage() {
                         onInvalid={(reason) => showToast(errText({ code: reason }), "error")}
                       />
                     </div>
-                  )}
+                  </div>
                   <div data-tour="hotkey-voice-mode" data-voice-mode={hotkeyMode}>
                     <SegmentedControl
                       options={modeOptions}
@@ -280,22 +274,22 @@ export function HotkeyPage() {
                     last={idx === prompts.length - 1}
                     action={
                       <div className="flex flex-wrap items-center justify-end gap-2">
-                        {mode === "toggle" ? (
-                          <>
-                            {/* start = main key (locked); stop = this prompt's polish key */}
-                            <HotkeyInput value={hotkeyStr} isMac={isMac} locked />
-                            <span className="text-xs text-text-muted">→</span>
+                        <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-2">
+                          {mode === "toggle" && (
                             <HotkeyInput
-                              value={item.hotkey || ""}
-                              {...promptRecorderProps(item, idx)}
+                              label={startLabel}
+                              value={hotkeyStr}
+                              isMac={isMac}
+                              locked
                             />
-                          </>
-                        ) : (
+                          )}
                           <HotkeyInput
+                            key={mode}
+                            label={mode === "toggle" ? stopLabel : holdLabel}
                             value={item.hotkey || ""}
                             {...promptRecorderProps(item, idx)}
                           />
-                        )}
+                        </div>
                         <SegmentedControl
                           options={modeOptions}
                           value={mode}

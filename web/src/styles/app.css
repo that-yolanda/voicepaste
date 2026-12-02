@@ -190,6 +190,12 @@ main {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
 }
+.hotkey-shortcuts .section-item-row:has(> .section-item-action) {
+  grid-template-columns: minmax(5rem, 1fr) minmax(0, auto);
+}
+.hotkey-shortcuts .section-item-label {
+  overflow-wrap: anywhere;
+}
 .section-item-action {
   width: 100%;
   max-width: 100%;
