@@ -44,7 +44,13 @@ interface Stats {
 
 /* ---------- component ---------- */
 
-export function HomePage({ onOpenTarget }: { onOpenTarget: (target: HomeSetupTarget) => void }) {
+export function HomePage({
+  setupCheckInitiallyOpen,
+  onOpenTarget,
+}: {
+  setupCheckInitiallyOpen?: boolean;
+  onOpenTarget: (target: HomeSetupTarget) => void;
+}) {
   const { t } = useTranslation();
   const [statsLoading, setStatsLoading] = useState(true);
   const [statsError, setStatsError] = useState(false);
@@ -88,7 +94,7 @@ export function HomePage({ onOpenTarget }: { onOpenTarget: (target: HomeSetupTar
     <PageLayout>
       <header className="relative flex min-h-9 flex-wrap items-center justify-between gap-2">
         <h1 className="text-xl font-semibold tracking-[-0.01em] text-text">{t(greetingKey())}</h1>
-        <HomeSetupCheck onOpenTarget={onOpenTarget} />
+        <HomeSetupCheck initiallyOpen={setupCheckInitiallyOpen} onOpenTarget={onOpenTarget} />
       </header>
       {/* Achievements */}
       {statsError ? (

@@ -7,7 +7,6 @@ import { Toast } from "@/settings/components/Toast";
 import { useFeedback } from "@/settings/hooks/useFeedback";
 import { type SectionId, Sidebar } from "@/settings/layout/Sidebar";
 import { applyTheme, initialTheme, isThemePref } from "@/settings/lib/theme";
-import { useOnboarding } from "@/settings/onboarding/useOnboarding";
 import { AboutPage } from "@/settings/pages/AboutPage";
 import { AppSettingsPage } from "@/settings/pages/AppSettingsPage";
 import { FeedbackPage } from "@/settings/pages/FeedbackPage";
@@ -42,9 +41,11 @@ function SettingsShell() {
   }, [theme]);
   const [section, setSection] = useState<SectionId>("home");
   const [setupTarget, setSetupTarget] = useState<HomeSetupTarget | null>(null);
+  const [reopenSetupCheck, setReopenSetupCheck] = useState(false);
   const [visited, setVisited] = useState<SectionId[]>([]);
-  const navigate = useCallback((next: SectionId) => {
-    setSetupTarget(null);
+  const navigate = useCallback((next: SectionId, target: HomeSetupTarget | null = null) => {
+    setSetupTarget(target);
+    if (next !== "home") setReopenSetupCheck(target !== null);
     setSection(next);
     if (next === "templates" || next === "hotwords") {
       setVisited((previous) => (previous.includes(next) ? previous : [...previous, next]));
@@ -57,12 +58,11 @@ function SettingsShell() {
     if (!page) return;
     page.scrollTop = 0;
     if (setupTarget !== "microphone" && setupTarget !== "accessibility") return;
-    const target = page.querySelector<HTMLElement>(`[data-tour="${setupTarget}"]`);
+    const target = page.querySelector<HTMLElement>(`[data-setup-target="${setupTarget}"]`);
     target?.scrollIntoView?.({ block: "nearest" });
     target?.focus({ preventScroll: true });
   }, [section, setupTarget]);
   const feedback = useFeedback(section === "feedback");
-  const onboarding = useOnboarding(navigate);
 
   // Prevent Alt and F10 from activating the WebView2 menu bar, which
   // would pause JavaScript execution and block IPC promise resolution
@@ -78,76 +78,65 @@ function SettingsShell() {
   }, []);
 
   return (
-    <>
-      <div className="flex h-screen overflow-hidden font-ui text-text text-sm leading-relaxed antialiased">
-        <Sidebar
-          active={section}
-          onNavigate={(next) => {
-            onboarding.cancelTour();
-            navigate(next);
-          }}
-          onStartOnboarding={() => void onboarding.start()}
-        />
-        <div className="relative min-w-0 flex-1">
-          <main
-            ref={pageScroll}
-            className="settings-page-scroll h-full relative rounded-tl-xl border-l border-border"
-          >
-            <div className="max-w-[640px] mx-auto py-5 px-6">
-              {loading ? (
-                <HomeSkeleton />
-              ) : error && !config ? (
-                <div role="alert" className="space-y-4">
-                  <p>{t("ui.load_failed")}</p>
-                  <Button onClick={() => void refresh()}>{t("ui.retry")}</Button>
-                </div>
-              ) : (
-                <>
-                  {section === "home" && (
-                    <HomePage
-                      onOpenTarget={(target) => {
-                        onboarding.cancelTour();
-                        navigate(
-                          target === "microphone" || target === "accessibility" ? "app" : "models",
-                        );
-                        setSetupTarget(target);
-                      }}
-                    />
-                  )}
-                  {section === "app" && <AppSettingsPage />}
-                  {visited.includes("templates") && (
-                    <div hidden={section !== "templates"}>
-                      <TemplatesPage />
-                    </div>
-                  )}
-                  {section === "hotkey" && <HotkeyPage />}
-                  {section === "models" && (
-                    <ModelServicesPage
-                      setupTarget={
-                        setupTarget !== "microphone" && setupTarget !== "accessibility"
-                          ? setupTarget
-                          : null
-                      }
-                    />
-                  )}
-                  {visited.includes("hotwords") && (
-                    <div hidden={section !== "hotwords"}>
-                      <HotwordsPage />
-                    </div>
-                  )}
-                  {section === "about" && <AboutPage />}
-                  {section === "feedback" && <FeedbackPage feedback={feedback} />}
-                </>
-              )}
-            </div>
-          </main>
-          {onboarding.guide}
-        </div>
-        <div role="status" aria-live="polite">
-          <Toast toast={feedback.toast} />
-        </div>
+    <div className="flex h-screen overflow-hidden font-ui text-text text-sm leading-relaxed antialiased">
+      <Sidebar active={section} onNavigate={navigate} />
+      <div className="relative min-w-0 flex-1">
+        <main
+          ref={pageScroll}
+          className="settings-page-scroll h-full relative rounded-tl-xl border-l border-border"
+        >
+          <div className="max-w-[640px] mx-auto py-5 px-6">
+            {loading ? (
+              <HomeSkeleton />
+            ) : error && !config ? (
+              <div role="alert" className="space-y-4">
+                <p>{t("ui.load_failed")}</p>
+                <Button onClick={() => void refresh()}>{t("ui.retry")}</Button>
+              </div>
+            ) : (
+              <>
+                {section === "home" && (
+                  <HomePage
+                    setupCheckInitiallyOpen={reopenSetupCheck}
+                    onOpenTarget={(target) => {
+                      navigate(
+                        target === "microphone" || target === "accessibility" ? "app" : "models",
+                        target,
+                      );
+                    }}
+                  />
+                )}
+                {section === "app" && <AppSettingsPage />}
+                {visited.includes("templates") && (
+                  <div hidden={section !== "templates"}>
+                    <TemplatesPage />
+                  </div>
+                )}
+                {section === "hotkey" && <HotkeyPage />}
+                {section === "models" && (
+                  <ModelServicesPage
+                    setupTarget={
+                      setupTarget !== "microphone" && setupTarget !== "accessibility"
+                        ? setupTarget
+                        : null
+                    }
+                  />
+                )}
+                {visited.includes("hotwords") && (
+                  <div hidden={section !== "hotwords"}>
+                    <HotwordsPage />
+                  </div>
+                )}
+                {section === "about" && <AboutPage />}
+                {section === "feedback" && <FeedbackPage feedback={feedback} />}
+              </>
+            )}
+          </div>
+        </main>
       </div>
-      {onboarding.overlay}
-    </>
+      <div role="status" aria-live="polite">
+        <Toast toast={feedback.toast} />
+      </div>
+    </div>
   );
 }

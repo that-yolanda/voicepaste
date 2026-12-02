@@ -13,9 +13,6 @@ vi.mock("@/settings/SettingsProvider", () => ({
   useSettings: () => ({ config: mocks.config, loading: false }),
 }));
 vi.mock("@/settings/hooks/useFeedback", () => ({ useFeedback: () => ({}) }));
-vi.mock("@/settings/onboarding/useOnboarding", () => ({
-  useOnboarding: () => ({ cancelTour: vi.fn() }),
-}));
 vi.mock("@/settings/layout/Sidebar", () => ({
   Sidebar: ({ onNavigate }: { onNavigate: (section: string) => void }) => (
     <nav>

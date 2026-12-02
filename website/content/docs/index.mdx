@@ -9,7 +9,7 @@ description: "Set up VoicePaste in minutes: install on macOS or Windows, grant m
 2. On macOS, choose Apple Silicon or Intel to match your Mac. On Windows, choose the x64 installer.
 3. Finish installation, open VoicePaste, and go to Settings.
 
-When you first open VoicePaste, follow the **setup guide** to configure permissions, a recognition model, and shortcuts. The steps below provide more detail whenever you need it.
+On the Home page in Settings, open **Setup check** to see which permissions or speech recognition settings still need attention. Select an item to open its settings.
 
 **Windows users**: Installation may trigger a system security notice. See [FAQ](/en/docs/faq#windows-install) for help.
 
@@ -25,6 +25,8 @@ See [System permissions](/en/docs/permissions) for the full steps.
 
 A speech recognition model (ASR) converts audio into text. Choose either an online or a local model.
 
+If the speech recognition list is empty, use **Add Provider** in Model Services, then add a model under that provider.
+
 - **Online**: Choose an online model and obtain credentials from its provider. Expand the provider in Model Services, enter credentials, test the model, and select it as the current recognizer. See the [compatibility list](/en/docs/compatibility) for setup guides.
 - **Local**: Expand Local ASR in Model Services, download a model, test it, and set it as default. No API key is needed.
 
@@ -36,9 +38,9 @@ For translation or polishing, configure and select a language model under Model 
 
 Find supported services and setup guides in the [compatibility list](/en/docs/compatibility), then follow [Language models and templates](/en/docs/templates).
 
-## 5. Set shortcuts and try your first input
+## 5. Try your first input
 
-1. Open Hotkeys, check the bindings, and choose hands-free or push-to-talk mode.
+1. Use the default shortcut (left Command on macOS, left Ctrl on Windows), or open Hotkeys to review or change your bindings and recording mode.
 2. Focus an input field in any app and use your shortcut to start speech recognition.
 3. **Hands-free:** press the main key to start, then press the voice input end key when finished. **Push-to-talk:** hold its shortcut for 0.5 seconds to start, then release it when finished. Check that the text appears.
 

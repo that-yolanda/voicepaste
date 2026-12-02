@@ -101,7 +101,7 @@ test("shows a migrated custom OpenAI default and preserves an explicitly empty A
     },
   };
   render(<ModelServicesPage />);
-  const llm = await screen.findByRole("combobox", { name: "大语言" });
+  const llm = await screen.findByRole("combobox", { name: "大语言（可选）" });
   await waitFor(() => expect(llm).toHaveValue("custom_openai::my-legacy-model"));
   expect(screen.getByRole("combobox", { name: "语音识别" })).not.toHaveValue("doubao-streaming");
 });
@@ -115,7 +115,7 @@ test("uses the backend default provider when the saved provider is omitted", asy
   };
   render(<ModelServicesPage />);
   await waitFor(() =>
-    expect(screen.getByRole("combobox", { name: "大语言" })).toHaveValue(
+    expect(screen.getByRole("combobox", { name: "大语言（可选）" })).toHaveValue(
       "bytedance::doubao-seed-1-6-flash",
     ),
   );
@@ -144,7 +144,7 @@ test("keeps the first LLM candidate unselected until the user sets it as default
     llm: initialLlm,
   };
   const view = render(<ModelServicesPage />);
-  const llm = screen.getByRole<HTMLSelectElement>("combobox", { name: "大语言" });
+  const llm = screen.getByRole<HTMLSelectElement>("combobox", { name: "大语言（可选）" });
   await waitFor(() => expect(llm).toBeEnabled());
   expect(Array.from(llm.options, (option) => option.value)).toEqual(["", value]);
   expect(llm).toHaveValue("");
@@ -172,7 +172,7 @@ test("keeps the existing LLM default when another provider gets a model", async 
     llm: { ...activeLlm, deepseek: { models: [] } },
   };
   const view = render(<ModelServicesPage />);
-  const llm = screen.getByRole<HTMLSelectElement>("combobox", { name: "大语言" });
+  const llm = screen.getByRole<HTMLSelectElement>("combobox", { name: "大语言（可选）" });
   await waitFor(() => expect(llm).toHaveValue("bytedance::doubao-seed-1-6-flash"));
 
   mocks.config = {
@@ -277,17 +277,10 @@ test("fresh installs show only Add Provider and adding one does not seed models"
     expect(button).toBeEnabled();
     return button;
   });
-  expect(add.closest('[data-tour="models-add-provider"]')).toContainElement(add);
   expect(add).toHaveAttribute("aria-expanded", "false");
   expect(screen.queryByRole("button", { name: new RegExp(`^${providerName}`) })).toBeNull();
   expect(screen.getByRole("combobox", { name: "语音识别" })).toHaveValue("");
-  expect(document.querySelector('[data-tour="models-default-asr"]')).toContainElement(
-    screen.getByRole("combobox", { name: "语音识别" }),
-  );
-  expect(document.querySelector('[data-tour="models-default-llm"]')).toContainElement(
-    screen.getByRole("combobox", { name: "大语言" }),
-  );
-  expect(screen.getByRole("combobox", { name: "大语言" })).toHaveValue("");
+  expect(screen.getByRole("combobox", { name: "大语言（可选）" })).toHaveValue("");
   fireEvent.click(add);
   fireEvent.click(await screen.findByRole("button", { name: new RegExp(`^${providerName}`) }));
   await screen.findByRole("tab", { name: "语音识别" });
@@ -361,31 +354,8 @@ test("opens the provider and focuses the requested download after model data loa
   expect(mocks.downloadModel).toHaveBeenCalledWith(localModel.id);
 });
 
-test.each([
-  ["models-default-asr", "语音识别"],
-  ["models-default-llm", "大语言"],
-] as const)("focuses %s when there are no selectable models", async (setupTarget, label) => {
-  mocks.config = {
-    audio: { provider: "", models: [] },
-    llm: { provider: "" },
-    model_providers: { added: [] },
-  };
-  render(<ModelServicesPage setupTarget={setupTarget} />);
-  const picker = screen.getByRole("combobox", { name: label });
-  await screen.findByRole("button", { name: "添加供应商" });
-  expect(within(picker).getAllByRole("option")).toHaveLength(1);
-  await waitFor(() => expect(picker).toHaveFocus());
-});
-
-test.each([
-  ["models-default-asr", "语音识别"],
-  ["models-default-llm", "大语言"],
-] as const)("waits for %s to be enabled before focusing it", async (setupTarget, label) => {
-  mocks.config = {
-    ...mocks.config,
-    llm: { provider: "bytedance", bytedance: { models: [{ id: "llm-test" }] } },
-  };
-  render(<ModelServicesPage setupTarget={setupTarget} />);
-  const picker = screen.getByRole("combobox", { name: label });
+test("waits for the speech model picker to be enabled before focusing it", async () => {
+  render(<ModelServicesPage setupTarget="models-default-asr" />);
+  const picker = screen.getByRole("combobox", { name: "语音识别" });
   await waitFor(() => expect(picker).toHaveFocus());
 });

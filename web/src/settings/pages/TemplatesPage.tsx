@@ -105,7 +105,6 @@ export function TemplatesPage() {
           {prompts.map((item, index) => (
             <SectionAccordionItem
               key={item.id}
-              data-tour="llm-templates"
               title={item.title || t("ui.llm.untitled")}
               open={expandedId === item.id}
               onToggle={() => setExpandedId(expandedId === item.id ? null : item.id)}
@@ -162,7 +161,7 @@ export function TemplatesPage() {
         </SectionRows>
       )}
       <div className="flex items-center gap-2">
-        <span data-tour="llm-add-template" className="inline-flex">
+        <span className="inline-flex">
           <Button
             variant="ghost"
             onClick={async () => {
@@ -185,7 +184,7 @@ export function TemplatesPage() {
             {t("ui.library.add")}
           </Button>
         </span>
-        <span data-tour="llm-library" className="inline-flex">
+        <span className="inline-flex">
           <Button variant="ghost" onClick={() => setBuiltinOpen(true)}>
             <Lightbulb size={14} aria-hidden="true" />
             {t("ui.library.templates")}

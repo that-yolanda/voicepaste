@@ -187,8 +187,6 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
   const focusedSetupTarget = useRef<ModelSetupTarget | null>(null);
   const modelsLoading = registryLoading || downloadsLoading || defaultsLoading;
   const setupModelId = typeof setupTarget === "object" ? setupTarget?.modelId : undefined;
-  const setupPicker =
-    setupTarget === "models-default-llm" ? "models-default-llm" : "models-default-asr";
 
   useLayoutEffect(() => {
     const page = pageRef.current;
@@ -200,13 +198,14 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
         )
       : undefined;
     const download = downloadRow?.querySelector<HTMLButtonElement>("button:not(:disabled)");
-    const picker = page.querySelector<HTMLSelectElement>(`[data-tour="${setupPicker}"] select`);
+    const pickerTarget = typeof setupTarget === "string" ? setupTarget : "models-default-asr";
+    const picker = page.querySelector<HTMLSelectElement>(`[data-setup-target="${pickerTarget}"]`);
     const control = download ?? picker;
     if (!control) return;
     focusedSetupTarget.current = setupTarget;
     control.scrollIntoView?.({ block: "nearest" });
     control.focus({ preventScroll: true });
-  }, [setupTarget, modelsLoading, setupModelId, setupPicker]);
+  }, [setupTarget, modelsLoading, setupModelId]);
 
   /* ---------- asr_defaults writers (CustomConfigModal) ---------- */
 
@@ -232,12 +231,12 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
   return (
     <PageLayout ref={pageRef}>
       {/* 当前使用 */}
-      <Section aria-label={t("ui.models.current_models")} data-tour="models-defaults">
+      <Section aria-label={t("ui.models.current_models")}>
         <SectionContent>
           <SectionItemList>
             <DefaultsRow
               disabled={modelsLoading}
-              tourTarget="models-default-asr"
+              setupTarget="models-default-asr"
               label={t("ui.models.tab_asr")}
               value={activeAsrId}
               options={asrCandidates.map(({ provider, model }) => ({
@@ -251,8 +250,8 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
             <DefaultsRow
               last
               disabled={modelsLoading}
-              tourTarget="models-default-llm"
-              label={t("ui.models.tab_llm")}
+              setupTarget="models-default-llm"
+              label={t("ui.models.default_llm_optional")}
               value={defaultLlm ? `${defaultLlm.provider.id}::${defaultLlm.model.id}` : ""}
               options={llmCandidates.map(({ provider, model }) => ({
                 value: `${provider.id}::${model.id}`,
@@ -268,7 +267,7 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
         </SectionContent>
       </Section>
 
-      <Section aria-label={t("ui.models.provider_list")} data-tour="models-providers">
+      <Section aria-label={t("ui.models.provider_list")}>
         <SectionHeader
           title={t("ui.models.provider_list")}
           action={
@@ -276,7 +275,6 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
               variant="ghost"
               size="icon"
               title={t("ui.audio.custom_config")}
-              data-tour="models-custom-config"
               onClick={() => setCustomConfigOpen(true)}
             >
               <Settings size={16} />
@@ -342,7 +340,7 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
                       />
                     </SectionRow>
                     <Collapse open={expanded} id={panelId}>
-                      <div className="bg-surface-expanded px-3 pb-3 pt-1" data-tour="model-detail">
+                      <div className="bg-surface-expanded px-3 pb-3 pt-1">
                         <ProviderDetailPage
                           provider={provider}
                           providers={providers}
@@ -402,31 +400,29 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
                       ))}
                     </div>
                   </Collapse>
-                  <div data-tour="models-add-provider">
-                    <button
-                      type="button"
-                      aria-expanded={catalogOpen}
-                      aria-controls="provider-catalog"
-                      className="flex min-h-9 w-full items-center justify-center gap-1 border-t border-border-subtle text-xs text-text-muted hover:bg-fill-hover focus:ring-2 focus:ring-inset focus:ring-accent"
-                      onClick={() => {
-                        setCatalogOpen(!catalogOpen);
-                        setDetailProviderId(null);
-                      }}
-                    >
-                      {t(
-                        catalogOpen
-                          ? "ui.models.collapse_providers"
-                          : visible.length === 0
-                            ? "ui.models.add_provider"
-                            : "ui.models.show_remaining_providers",
-                        { count: catalog.length },
-                      )}
-                      <ChevronDown
-                        size={13}
-                        className={`transition-transform motion-reduce:transition-none ${catalogOpen ? "rotate-180" : ""}`}
-                      />
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    aria-expanded={catalogOpen}
+                    aria-controls="provider-catalog"
+                    className="flex min-h-9 w-full items-center justify-center gap-1 border-t border-border-subtle text-xs text-text-muted hover:bg-fill-hover focus:ring-2 focus:ring-inset focus:ring-accent"
+                    onClick={() => {
+                      setCatalogOpen(!catalogOpen);
+                      setDetailProviderId(null);
+                    }}
+                  >
+                    {t(
+                      catalogOpen
+                        ? "ui.models.collapse_providers"
+                        : visible.length === 0
+                          ? "ui.models.add_provider"
+                          : "ui.models.show_remaining_providers",
+                      { count: catalog.length },
+                    )}
+                    <ChevronDown
+                      size={13}
+                      className={`transition-transform motion-reduce:transition-none ${catalogOpen ? "rotate-180" : ""}`}
+                    />
+                  </button>
                 </>
               )}
             </>
@@ -449,7 +445,7 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
 
 function DefaultsRow({
   label,
-  tourTarget,
+  setupTarget,
   value,
   options,
   onChange,
@@ -458,7 +454,7 @@ function DefaultsRow({
 }: {
   disabled?: boolean;
   label: string;
-  tourTarget: string;
+  setupTarget: Extract<ModelSetupTarget, string>;
   last?: boolean;
   value: string;
   options: { value: string; label: string }[];
@@ -469,12 +465,9 @@ function DefaultsRow({
       title={label}
       last={last}
       action={
-        <div
-          data-tour={tourTarget}
-          tabIndex={-1}
-          className="w-full rounded-md focus-within:ring-2 focus-within:ring-accent"
-        >
+        <div className="w-full rounded-md focus-within:ring-2 focus-within:ring-accent">
           <Select
+            data-setup-target={setupTarget}
             disabled={disabled}
             aria-label={label}
             value={options.some((o) => o.value === value) ? value : ""}

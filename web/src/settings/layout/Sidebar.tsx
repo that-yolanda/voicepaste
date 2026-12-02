@@ -4,7 +4,6 @@ import {
   Info,
   Key,
   Keyboard,
-  ListChecks,
   MessageSquare,
   NotebookText,
   Settings2,
@@ -38,10 +37,9 @@ const USAGE_ITEMS = [
 interface SidebarProps {
   active: SectionId;
   onNavigate: (id: SectionId) => void;
-  onStartOnboarding?: () => void;
 }
 
-export function Sidebar({ active, onNavigate, onStartOnboarding }: SidebarProps) {
+export function Sidebar({ active, onNavigate }: SidebarProps) {
   const { t } = useTranslation();
   const { settings } = useSettings();
   const version = settings?.runtime?.version as string | undefined;
@@ -180,17 +178,6 @@ export function Sidebar({ active, onNavigate, onStartOnboarding }: SidebarProps)
           <Collapse open={menuOpen} id="settings-menu">
             <div className="mb-1 w-full">
               {navBtn("app", Settings2, "ui.nav.general", false)}
-              <button
-                type="button"
-                className={utilityClass}
-                onClick={() => {
-                  closeMenu();
-                  onStartOnboarding?.();
-                }}
-              >
-                <ListChecks size={18} />
-                {t("ui.onboarding.title")}
-              </button>
               <button
                 type="button"
                 className={utilityClass}

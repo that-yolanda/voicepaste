@@ -102,8 +102,8 @@ export interface ModelDownloadProgress {
 
 // ---- Data methods ----
 
-export async function openHelpGuide(page = ""): Promise<void> {
-  return openExternalUrl(`https://voicepaste.dev/docs${page ? `/${page}` : ""}`);
+export async function openHelpGuide(): Promise<void> {
+  return openExternalUrl("https://voicepaste.dev/docs");
 }
 
 export async function openExternalUrl(path: string): Promise<void> {

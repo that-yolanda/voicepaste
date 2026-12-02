@@ -406,27 +406,26 @@
         "title": "Setup check",
         "progress_label_known": "Setup check, {{complete}} of {{total}} complete",
         "progress_label_unknown": "Setup check",
-        "remaining_one": "{{count}} item to set up",
-        "remaining_other": "{{count}} items to set up",
-        "optional_only": "1 optional item to set up",
+        "complete": "Complete",
+        "incomplete": "Incomplete",
+        "optional": "Optional",
         "microphone": {
-          "title": "Microphone access is off",
+          "title": "Microphone access",
           "action": "Allow access"
         },
         "accessibility": {
-          "title": "Accessibility access is off",
+          "title": "Accessibility access",
           "action": "Allow access"
         },
         "asr": {
-          "title": "No speech recognition model selected",
+          "title": "Speech recognition model",
           "action": "Choose model"
         },
         "download": {
-          "title": "{{model}} isn’t downloaded",
           "action": "Download"
         },
         "llm": {
-          "title": "No text polishing model · Optional",
+          "title": "Language model",
           "action": "Set up"
         }
       },
@@ -642,85 +641,6 @@
       "unavailable": "Microphone unavailable. Check your device.",
       "settings_failed": "Couldn't open Settings"
     },
-    "onboarding": {
-      "title": "Setup guide",
-      "welcomeTitle": "Set up VoicePaste",
-      "welcomeDescription": "Set up permissions, models, and shortcuts, then try voice input in a text field. Speech models transcribe audio; language models are optional for translation or polishing.",
-      "dismiss": "Don't show again",
-      "start": "Start setup",
-      "exit": "Exit",
-      "finish": "Done",
-      "collapse": "Collapse checklist",
-      "backToChecklist": "Back to setup checklist",
-      "next": "Next",
-      "previous": "Previous",
-      "completeTask": "Reviewed",
-      "reviewed": "Reviewed",
-      "progress": "{{done}} / {{total}}",
-      "saveError": "Could not save the guide preference. Please try again.",
-      "targetError": "This setting is not available yet. Return to the checklist and try again.",
-      "tasks": {
-        "permissions": "System permissions",
-        "models": "Model setup",
-        "hotkey": "Shortcuts"
-      },
-      "steps": {
-        "microphone": {
-          "title": "Allow microphone access",
-          "description": "Click Allow to enable microphone access. If disabled, enable it in system settings. Continue when you see a green check."
-        },
-        "accessibility": {
-          "title": "Allow Accessibility access",
-          "description": "Enable VoicePaste under Accessibility in system settings. Return and click Check."
-        },
-        "hotkeyMain": {
-          "title": "Recording hotkey",
-          "description": "Voice input and all polishing templates share this start key in Tap (hands-free) mode."
-        },
-        "hotkeyVoice": {
-          "title": "Choose a voice input mode",
-          "description": "Tap: press the recording hotkey to start, then the stop key to finish. Hold: hold the shortcut to record and release to finish. Press Esc anytime while recording to cancel."
-        },
-        "hotkeyWakeEdit": {
-          "title": "Change the recording hotkey",
-          "description": "Click the current shortcut, then press a new key or combination. To avoid disrupting typing, use Ctrl, ⌘, Shift, or a function key such as F1. For combinations, press one of these keys first."
-        },
-        "hotkeyVoiceStart": {
-          "title": "Tap: start recording",
-          "description": "Shortcuts in Tap mode share this start key. To change it, edit Start recording under Recording hotkey above."
-        },
-        "hotkeyVoiceStop": {
-          "title": "Tap: stop recording",
-          "description": "This key stops recording and inserts the transcript. Click it, then press a new key to change it."
-        },
-        "hotkeyVoiceHold": {
-          "title": "Set a Hold shortcut",
-          "description": "Click the current shortcut, then press a new key or combination. Hold it to record; release to insert the transcript."
-        },
-        "hotkeyTemplates": {
-          "title": "Set template shortcuts",
-          "description": "Each template has its own mode. Tap shares the recording hotkey and has an editable stop key that applies the template. Hold uses the template’s own shortcut."
-        },
-        "modelProviders": {
-          "title": "Choose model providers",
-          "description": "Choose providers for speech recognition and language models (optional, for text polishing)."
-        },
-        "modelSetup": {
-          "title": "Configure model services",
-          "description": "Add your providers, expand them, obtain an API key, and enter the credentials and API URL. Add the models you need, then click Next. Local models need no API key; download them before use."
-        },
-        "modelSelectAsr": {
-          "title": "Choose a speech recognition model",
-          "description": "Select the configured speech recognition model to transcribe recordings, then click Next."
-        },
-        "modelSelectLlm": {
-          "title": "Choose a language model (optional)",
-          "description": "Select a configured language model for polishing or translation. Skip if you only need transcription."
-        }
-      },
-      "openDocs": "Help",
-      "skipText": "Skip"
-    },
     "load_failed": "Could not load. Please retry.",
     "retry": "Retry",
     "models": {
@@ -739,6 +659,7 @@
       "tag_asr": "Speech",
       "tag_llm": "Text",
       "tab_asr": "Speech recognition",
+      "default_llm_optional": "LLM (optional)",
       "tab_llm": "LLM",
       "capabilities": "Capability",
       "remove_provider": "Remove",

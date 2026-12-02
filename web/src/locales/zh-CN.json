@@ -406,26 +406,26 @@
         "title": "配置检查",
         "progress_label_known": "配置检查，已完成 {{complete}} 项，共 {{total}} 项",
         "progress_label_unknown": "配置检查",
-        "remaining": "还有 {{count}} 项未配置",
-        "optional_only": "还有 1 项可选配置",
+        "complete": "已完成",
+        "incomplete": "未完成",
+        "optional": "可选",
         "microphone": {
-          "title": "麦克风权限未开启",
+          "title": "麦克风权限",
           "action": "去授权"
         },
         "accessibility": {
-          "title": "辅助功能权限未开启",
+          "title": "辅助功能权限",
           "action": "去授权"
         },
         "asr": {
-          "title": "未选择语音识别模型",
+          "title": "语音识别模型",
           "action": "选模型"
         },
         "download": {
-          "title": "{{model}} 未下载",
           "action": "去下载"
         },
         "llm": {
-          "title": "文本润色模型未配置 · 可选",
+          "title": "大语言模型",
           "action": "去配置"
         }
       },
@@ -641,85 +641,6 @@
       "unavailable": "麦克风不可用。请检查设备。",
       "settings_failed": "无法打开设置"
     },
-    "onboarding": {
-      "title": "配置引导",
-      "welcomeTitle": "配置 VoicePaste",
-      "welcomeDescription": "跟随引导配置系统权限、模型和快捷键，再到输入框尝试语音输入。语音模型用于识别，大语言模型用于翻译或润色，可按需配置。",
-      "dismiss": "不再显示",
-      "start": "进入引导",
-      "exit": "退出",
-      "finish": "完成",
-      "collapse": "折叠清单",
-      "backToChecklist": "返回配置清单",
-      "next": "下一步",
-      "previous": "上一步",
-      "completeTask": "已浏览此项",
-      "reviewed": "已浏览",
-      "progress": "{{done}} / {{total}}",
-      "saveError": "未能保存引导状态，请重试。",
-      "targetError": "暂时无法定位配置项，请返回清单重试。",
-      "tasks": {
-        "permissions": "系统权限",
-        "models": "模型配置",
-        "hotkey": "快捷键"
-      },
-      "steps": {
-        "microphone": {
-          "title": "允许使用麦克风",
-          "description": "点击「授权」允许使用麦克风。若权限已关闭，前往系统设置开启；出现绿色勾后继续。"
-        },
-        "accessibility": {
-          "title": "开启辅助功能权限",
-          "description": "前往系统设置，开启 VoicePaste 的辅助功能权限。返回后点击「检测」确认。"
-        },
-        "hotkeyMain": {
-          "title": "了解语音唤醒键",
-          "description": "语音输入和各个润色模板在免提模式下，都用这个按键开始录音。"
-        },
-        "hotkeyVoice": {
-          "title": "选择语音输入模式",
-          "description": "免提：按一下唤醒键开始录音，再按结束键停止。按住说话：按住快捷键录音，松开即结束。录音中按 Esc 可随时取消。"
-        },
-        "hotkeyWakeEdit": {
-          "title": "修改语音唤醒键",
-          "description": "点击当前快捷键，再按下新的按键或组合键。为避免影响打字，请使用 Ctrl、⌘、Shift、F1 等非文字输入键；组合键也需先按这类按键。"
-        },
-        "hotkeyVoiceStart": {
-          "title": "免提：开始录音",
-          "description": "免提模式共用这个开始键。要修改它，请前往上方「全局语音主键」里的「开始录音」。"
-        },
-        "hotkeyVoiceStop": {
-          "title": "免提：结束录音",
-          "description": "这个按键用于结束录音并输出识别结果。点击当前快捷键，再按下新按键即可修改。"
-        },
-        "hotkeyVoiceHold": {
-          "title": "设置按住说话的快捷键",
-          "description": "点击当前快捷键，再按下新的按键或组合键。使用时按住录音，松开结束并输出识别结果。"
-        },
-        "hotkeyTemplates": {
-          "title": "为润色模板设置快捷键",
-          "description": "每个模板都可单独选择模式。免提共用语音唤醒键，结束键可单独修改，按下后结束录音并按该模板处理文字；按住说话则使用该模板自己的快捷键。"
-        },
-        "modelProviders": {
-          "title": "选择需要的模型供应商",
-          "description": "选择需要的语音识别模型和大语言模型（可选，用于文本润色）。"
-        },
-        "modelSetup": {
-          "title": "配置模型服务",
-          "description": "选择并添加需要的供应商，展开后申请 API Key，并填写对应的接入凭证和接口地址。添加需要的模型，完成配置后点击「下一步」。本地模型无需 API Key，使用前需先下载。"
-        },
-        "modelSelectAsr": {
-          "title": "选择语音识别模型",
-          "description": "在这里选择已配置的语音识别模型，用于将录音转为文字。选择后点击「下一步」。"
-        },
-        "modelSelectLlm": {
-          "title": "选择大语言模型（可选）",
-          "description": "需要文本润色或翻译时，选择已配置的大语言模型；仅需语音转文字可以跳过。"
-        }
-      },
-      "openDocs": "帮助",
-      "skipText": "跳过"
-    },
     "load_failed": "加载失败，请重试。",
     "retry": "重试",
     "models": {
@@ -738,6 +659,7 @@
       "tag_asr": "语音",
       "tag_llm": "文本",
       "tab_asr": "语音识别",
+      "default_llm_optional": "大语言（可选）",
       "tab_llm": "大语言",
       "capabilities": "能力类型",
       "remove_provider": "移除",

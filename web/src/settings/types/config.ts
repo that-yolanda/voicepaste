@@ -2,7 +2,6 @@
 
 export interface AppConfig {
   theme?: "light" | "dark" | "system";
-  onboarding_pending?: boolean;
   hotkey?: string;
   hotkeyMode?: "toggle" | "hold";
   removeTrailingPeriod?: boolean;

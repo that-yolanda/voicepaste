@@ -109,7 +109,6 @@ export function HotkeyInput({
 
   const input = (
     <div
-      data-hotkey-recording={recording || undefined}
       className={`relative group flex items-center h-8.5 ${locked ? "min-w-9" : "min-w-20"} px-2 rounded-lg border text-xs whitespace-nowrap transition-colors ${containerClass}`}
     >
       <button

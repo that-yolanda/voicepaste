@@ -23,9 +23,6 @@ vi.mock("@/settings/layout/Sidebar", () => ({
   ),
 }));
 vi.mock("@/settings/hooks/useFeedback", () => ({ useFeedback: () => ({ toast: null }) }));
-vi.mock("@/settings/onboarding/useOnboarding", () => ({
-  useOnboarding: () => ({ cancelTour: () => {}, guide: null, overlay: null }),
-}));
 
 import { SettingsApp } from "@/settings/SettingsApp";
 
@@ -52,7 +49,7 @@ it.each([0, 1])("keeps shortcut controls mounted while mode row %s refreshes", a
   const view = render(<SettingsApp />);
   fireEvent.click(screen.getByText("open-hotkeys"));
   await waitFor(() => expect(screen.getByText("Test template")).toBeVisible());
-  const page = view.container.querySelector('[data-tour="hotkey-main"]');
+  const page = screen.getByRole("heading", { name: "全局语音主键" });
   let finishRefresh: (value: unknown) => void = () => {};
   mocks.getData.mockImplementation(
     () =>
@@ -62,7 +59,7 @@ it.each([0, 1])("keeps shortcut controls mounted while mode row %s refreshes", a
   );
   fireEvent.click(screen.getAllByRole("button", { name: "按住说话" })[row]);
   await waitFor(() => expect(mocks.getData).toHaveBeenCalledTimes(2));
-  expect(view.container.querySelector('[data-tour="hotkey-main"]')).toBe(page);
+  expect(screen.getByRole("heading", { name: "全局语音主键" })).toBe(page);
   expect(view.container.querySelector('main [aria-hidden="true"].space-y-5')).toBeNull();
   await act(async () =>
     finishRefresh({
@@ -77,7 +74,7 @@ it.each([0, 1])("keeps shortcut controls mounted while mode row %s refreshes", a
       runtime: { platform: "windows" },
     }),
   );
-  expect(view.container.querySelector('[data-tour="hotkey-main"]')).toBe(page);
+  expect(screen.getByRole("heading", { name: "全局语音主键" })).toBe(page);
   expect(screen.getAllByRole("button", { name: "按住说话" })[row]).toHaveAttribute(
     "aria-pressed",
     "true",

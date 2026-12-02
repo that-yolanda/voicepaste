@@ -172,7 +172,7 @@ export function HotkeyPage() {
   return (
     <PageLayout>
       {/* Section 1 — global main key (the hands-free wake key) */}
-      <Section data-tour="hotkey-main">
+      <Section>
         <SectionHeader title={t("ui.hotkey_page.main_section")} />
         <SectionContent>
           <SectionItemList>
@@ -182,20 +182,18 @@ export function HotkeyPage() {
               tooltip={t("ui.hotkey_page.main_subtitle")}
               last
               action={
-                <div data-tour="hotkey-wake-edit">
-                  <HotkeyInput
-                    id={globalKeyId}
-                    value={hotkeyStr}
-                    isMac={isMac}
-                    busy={isBusyFor("main")}
-                    onStart={() => setActiveRecorder("main")}
-                    onDone={() => setActiveRecorder(null)}
-                    onCommit={(hk) => updateApp({ hotkey: hk })}
-                    onClear={() => updateApp({ hotkey: "" })}
-                    validateFirstKey
-                    onInvalid={(reason) => showToast(errText({ code: reason }), "error")}
-                  />
-                </div>
+                <HotkeyInput
+                  id={globalKeyId}
+                  value={hotkeyStr}
+                  isMac={isMac}
+                  busy={isBusyFor("main")}
+                  onStart={() => setActiveRecorder("main")}
+                  onDone={() => setActiveRecorder(null)}
+                  onCommit={(hk) => updateApp({ hotkey: hk })}
+                  onClear={() => updateApp({ hotkey: "" })}
+                  validateFirstKey
+                  onInvalid={(reason) => showToast(errText({ code: reason }), "error")}
+                />
               }
             />
           </SectionItemList>
@@ -203,7 +201,7 @@ export function HotkeyPage() {
       </Section>
 
       {/* Section 2 — per-feature hotkeys (voice input + each polish prompt) */}
-      <Section className="hotkey-shortcuts" data-tour="hotkey-voice">
+      <Section className="hotkey-shortcuts">
         <SectionHeader title={t("ui.hotkey_page.hotkeys_section")} />
         <SectionContent>
           <SectionItemList>
@@ -213,43 +211,38 @@ export function HotkeyPage() {
                 <div className="flex flex-wrap items-center justify-end gap-2">
                   <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-2">
                     {!voiceIsHold && (
-                      <div data-tour="hotkey-voice-start">
-                        <HotkeyInput label={startLabel} value={hotkeyStr} isMac={isMac} locked />
-                      </div>
+                      <HotkeyInput label={startLabel} value={hotkeyStr} isMac={isMac} locked />
                     )}
-                    <div data-tour="hotkey-voice-key">
-                      <HotkeyInput
-                        key={hotkeyMode}
-                        label={voiceIsHold ? holdLabel : stopLabel}
-                        value={voiceHotkey}
-                        isMac={isMac}
-                        validateFirstKey={voiceIsHold}
-                        busy={isBusyFor("voice")}
-                        onStart={() => setActiveRecorder("voice")}
-                        onDone={() => setActiveRecorder(null)}
-                        onCommit={(hk) => updateApp({ voice_hotkey: hk })}
-                        onClear={() => updateApp({ voice_hotkey: "" })}
-                        onInvalid={(reason) => showToast(errText({ code: reason }), "error")}
-                      />
-                    </div>
-                  </div>
-                  <div data-tour="hotkey-voice-mode" data-voice-mode={hotkeyMode}>
-                    <SegmentedControl
-                      options={modeOptions}
-                      value={hotkeyMode}
-                      onChange={(v) =>
-                        updateApp({
-                          hotkey_mode: v,
-                          voice_hotkey: voiceHotkey || (v === "toggle" ? hotkeyStr : ""),
-                        })
-                      }
+                    <HotkeyInput
+                      key={hotkeyMode}
+                      label={voiceIsHold ? holdLabel : stopLabel}
+                      value={voiceHotkey}
+                      isMac={isMac}
+                      validateFirstKey={voiceIsHold}
+                      busy={isBusyFor("voice")}
+                      onStart={() => setActiveRecorder("voice")}
+                      onDone={() => setActiveRecorder(null)}
+                      onCommit={(hk) => updateApp({ voice_hotkey: hk })}
+                      onClear={() => updateApp({ voice_hotkey: "" })}
+                      onInvalid={(reason) => showToast(errText({ code: reason }), "error")}
                     />
                   </div>
+                  <SegmentedControl
+                    align="start"
+                    options={modeOptions}
+                    value={hotkeyMode}
+                    onChange={(v) =>
+                      updateApp({
+                        hotkey_mode: v,
+                        voice_hotkey: voiceHotkey || (v === "toggle" ? hotkeyStr : ""),
+                      })
+                    }
+                  />
                 </div>
               }
             />
 
-            <div data-tour="hotkey-templates" className="space-y-2">
+            <div className="space-y-2">
               {promptsLoading ? (
                 <div aria-busy="true">
                   <Skeleton className="h-9 w-full" />

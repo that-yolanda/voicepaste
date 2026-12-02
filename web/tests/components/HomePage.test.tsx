@@ -36,7 +36,6 @@ function renderHome() {
 }
 
 beforeEach(() => {
-  localStorage.clear();
   mockSettings();
   mocks.getStats.mockResolvedValue({ totalCharacters: 120, totalSessions: 2, dailyCounts: {} });
   mocks.getHistoryPage.mockResolvedValue({ items: [], hasMore: false });
@@ -102,7 +101,7 @@ describe("home loading and recovery", () => {
     const { onOpenTarget } = renderHome();
     const trigger = await screen.findByRole("button", { name: "配置检查，已完成 2 项，共 3 项" });
     fireEvent.click(trigger);
-    fireEvent.click(screen.getByRole("button", { name: /麦克风权限未开启/ }));
+    fireEvent.click(screen.getByRole("button", { name: /麦克风权限.*未完成/ }));
     expect(onOpenTarget).toHaveBeenCalledWith("microphone");
     expect(mocks.getAccessibilityStatus).not.toHaveBeenCalled();
 
@@ -121,14 +120,14 @@ describe("home loading and recovery", () => {
       screen.getByRole("heading", { level: 1 }),
     );
     const rows = [
-      [/麦克风权限未开启/, "microphone"],
-      [/辅助功能权限未开启/, "accessibility"],
-      [/未选择语音识别模型/, "models-default-asr"],
-      [/文本润色模型未配置/, "models-default-llm"],
+      [/麦克风权限/, "microphone"],
+      [/辅助功能权限/, "accessibility"],
+      [/语音识别模型/, "models-default-asr"],
+      [/大语言模型/, "models-default-llm"],
     ] as const;
     for (const [label, target] of rows) {
       fireEvent.click(trigger);
-      const panel = screen.getByRole("region", { name: "还有 4 项未配置" });
+      const panel = screen.getByRole("region", { name: "配置检查" });
       expect(within(panel).getAllByRole("button")).toHaveLength(4);
       fireEvent.click(within(panel).getByRole("button", { name: label }));
       expect(onOpenTarget).toHaveBeenLastCalledWith(target);
@@ -140,24 +139,37 @@ describe("home loading and recovery", () => {
     mocks.getDownloadedModels.mockResolvedValue([]);
     const { onOpenTarget } = renderHome();
     fireEvent.click(await screen.findByRole("button", { name: "配置检查，已完成 2 项，共 3 项" }));
-    fireEvent.click(screen.getByRole("button", { name: /Test model 未下载/ }));
+    fireEvent.click(screen.getByRole("button", { name: /语音识别模型.*Test model.*去下载/ }));
     expect(onOpenTarget).toHaveBeenCalledWith({ providerId: "local_asr", modelId: "local-test" });
   });
 
-  it("shows an optional-only remainder even if the old tip was dismissed", async () => {
-    localStorage.setItem("voicepaste.home.llm-tip-dismissed", "true");
-    mockSettings({ ...config, llm: { ...config.llm, provider: "" } });
-    renderHome();
-    const trigger = await screen.findByRole("button", { name: "配置检查，已完成 2 项，共 3 项" });
+  it("lists completed items alongside the optional language model", async () => {
+    mockSettings({ ...config, llm: { ...config.llm, provider: "" } }, "macos");
+    const { onOpenTarget } = renderHome();
+    const trigger = await screen.findByRole("button", { name: "配置检查，已完成 3 项，共 4 项" });
     fireEvent.click(trigger);
-    const panel = screen.getByRole("region", { name: "还有 1 项可选配置" });
-    expect(panel).toBeInTheDocument();
+    const panel = screen.getByRole("region", { name: "配置检查" });
+    expect(within(panel).queryByRole("heading")).not.toBeInTheDocument();
+    expect(
+      within(panel)
+        .getAllByRole("listitem")
+        .map((row) => row.textContent),
+    ).toEqual([
+      "麦克风权限 已完成",
+      "辅助功能权限 已完成",
+      "语音识别模型 已完成",
+      "大语言模型可选 未完成去配置",
+    ]);
+    expect(within(panel).getAllByRole("button")).toHaveLength(1);
     fireEvent.keyDown(within(panel).getByRole("button"), { key: "Escape" });
     expect(panel).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
     fireEvent.click(trigger);
     fireEvent.pointerDown(screen.getByRole("heading", { level: 1 }));
     expect(trigger).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("button", { name: /大语言模型.*未完成/ }));
+    expect(onOpenTarget).toHaveBeenCalledWith("models-default-llm");
   });
 
   it("does not mistake an unsuccessful download check for missing model files or count it as complete", async () => {
@@ -165,7 +177,8 @@ describe("home loading and recovery", () => {
     mocks.getMicrophoneStatus.mockResolvedValue({ status: "denied" });
     renderHome();
     fireEvent.click(await screen.findByRole("button", { name: "配置检查" }));
-    expect(screen.queryByRole("button", { name: /未下载/ })).not.toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "还有 1 项未配置" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /语音识别模型/ })).not.toBeInTheDocument();
+    const panel = screen.getByRole("region", { name: "配置检查" });
+    expect(within(panel).getByText("语音识别模型")).toHaveTextContent(/^语音识别模型$/);
   });
 });

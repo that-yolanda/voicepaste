@@ -4,21 +4,12 @@ interface ModalProps {
   open: boolean;
   onClose: () => void;
   title?: string;
-  closeLabel?: string;
   children: ReactNode;
   footer?: ReactNode;
   headerAction?: ReactNode;
 }
 
-export function Modal({
-  open,
-  onClose,
-  title,
-  closeLabel = "Close modal",
-  children,
-  footer,
-  headerAction,
-}: ModalProps) {
+export function Modal({ open, onClose, title, children, footer, headerAction }: ModalProps) {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -31,12 +22,12 @@ export function Modal({
   if (!open) return null;
 
   return (
-    <div data-settings-dialog className="fixed inset-0 z-50 flex items-center justify-center h-svh">
+    <div className="fixed inset-0 z-50 flex items-center justify-center h-svh">
       <button
         type="button"
         className="absolute inset-0 settings-modal-scrim bg-black/50 backdrop-blur-sm border-0 cursor-pointer w-full"
         onClick={onClose}
-        aria-label={closeLabel}
+        aria-label="Close modal"
       />
       <div
         role="dialog"

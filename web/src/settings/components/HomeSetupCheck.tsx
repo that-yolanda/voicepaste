@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { ChevronDown, ChevronRight, CircleCheck, CircleDashed } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -38,8 +38,10 @@ function permissionMissing(status: string): boolean | null {
 }
 
 export function HomeSetupCheck({
+  initiallyOpen = false,
   onOpenTarget,
 }: {
+  initiallyOpen?: boolean;
   onOpenTarget: (target: HomeSetupTarget) => void;
 }) {
   const { t, i18n } = useTranslation();
@@ -55,10 +57,11 @@ export function HomeSetupCheck({
     models: RegistryModel[];
   }>();
   const [downloaded, setDownloaded] = useState<string[]>();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initiallyOpen);
   const panelId = useId();
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const focusOnReturn = useRef(initiallyOpen);
 
   useEffect(() => {
     let active = true;
@@ -154,18 +157,21 @@ export function HomeSetupCheck({
       : { key: "asr", target: "models-default-asr", missing: asrMissing },
     { key: "llm", target: "models-default-llm", missing: llmMissing },
   );
-  const missing = items.filter((item) => item.missing === true);
-  const hasMissing = missing.length > 0;
+  const hasMissing = items.some((item) => item.missing === true);
   const complete = items.filter((item) => item.missing === false).length;
   const known = items.every((item) => item.missing !== null);
-  const optionalOnly = missing.length === 1 && missing[0].key === "llm";
+  const expanded = open && hasMissing;
 
   useEffect(() => {
-    if (!hasMissing) setOpen(false);
-  }, [hasMissing]);
+    if (known && !hasMissing) setOpen(false);
+  }, [hasMissing, known]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!expanded) return;
+    if (focusOnReturn.current) {
+      focusOnReturn.current = false;
+      triggerRef.current?.focus({ preventScroll: true });
+    }
     const closeOutside = (event: Event) => {
       if (event.target instanceof Node && !containerRef.current?.contains(event.target)) {
         setOpen(false);
@@ -184,7 +190,7 @@ export function HomeSetupCheck({
       document.removeEventListener("keydown", closeOnEscape);
       document.removeEventListener("focusin", closeOutside);
     };
-  }, [open]);
+  }, [expanded]);
 
   if (!hasMissing) return null;
 
@@ -193,8 +199,8 @@ export function HomeSetupCheck({
       <button
         ref={triggerRef}
         type="button"
-        aria-expanded={open}
-        aria-controls={open ? panelId : undefined}
+        aria-expanded={expanded}
+        aria-controls={expanded ? panelId : undefined}
         aria-label={t("ui.home.setup.progress_label", {
           complete,
           total: items.length,
@@ -232,44 +238,70 @@ export function HomeSetupCheck({
         <ChevronDown
           size={13}
           aria-hidden="true"
-          className={open ? "rotate-180 text-text-muted" : "text-text-muted"}
+          className={expanded ? "rotate-180 text-text-muted" : "text-text-muted"}
         />
       </button>
-      {open && (
+      {expanded && (
         <section
           id={panelId}
-          aria-labelledby={`${panelId}-title`}
+          aria-label={t("ui.home.setup.title")}
           className="absolute top-full right-0 z-30 mt-1.5 max-h-[50vh] w-80 max-w-full overflow-y-auto rounded-xl border border-border bg-surface-solid p-1.5 shadow-lg"
         >
-          <h2
-            id={`${panelId}-title`}
-            className="px-2 pt-1.5 pb-1 text-xs font-medium text-text-muted"
-          >
-            {optionalOnly
-              ? t("ui.home.setup.optional_only")
-              : t("ui.home.setup.remaining", { count: missing.length })}
-          </h2>
           <ul className="divide-y divide-border-subtle">
-            {missing.map(({ key, target, modelName }) => (
-              <li key={key}>
-                <button
-                  type="button"
-                  className="flex min-h-10 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-text hover:bg-fill-hover focus-visible:ring-2 focus-visible:ring-accent"
-                  onClick={() => {
-                    setOpen(false);
-                    onOpenTarget(target);
-                  }}
-                >
+            {items.map(({ key, target, missing, modelName }) => {
+              const status =
+                missing === null
+                  ? null
+                  : t(missing ? "ui.home.setup.incomplete" : "ui.home.setup.complete");
+              const rowClass =
+                "flex min-h-10 w-full items-center gap-2 px-2 py-1.5 text-left text-sm";
+              const label = (
+                <>
+                  <span
+                    className="grid size-4 shrink-0 place-items-center"
+                    title={status ?? undefined}
+                    aria-hidden="true"
+                  >
+                    {missing === false && <CircleCheck size={16} className="text-success" />}
+                    {missing === true && <CircleDashed size={16} className="text-text-muted" />}
+                  </span>
                   <span className="min-w-0 flex-1 break-words">
-                    {t(`ui.home.setup.${key}.title`, { model: modelName })}
+                    {t(`ui.home.setup.${key === "download" ? "asr" : key}.title`)}
+                    {key === "llm" && (
+                      <span className="ml-1.5 text-xs text-text-muted">
+                        {t("ui.home.setup.optional")}
+                      </span>
+                    )}
+                    {modelName && (
+                      <span className="block text-xs text-text-muted">{modelName}</span>
+                    )}
+                    {status && <span className="sr-only"> {status}</span>}
                   </span>
-                  <span className="flex shrink-0 items-center gap-0.5 whitespace-nowrap text-xs text-accent">
-                    {t(`ui.home.setup.${key}.action`)}
-                    <ChevronRight size={13} aria-hidden="true" />
-                  </span>
-                </button>
-              </li>
-            ))}
+                </>
+              );
+              return (
+                <li key={key === "download" ? "asr" : key}>
+                  {missing === true ? (
+                    <button
+                      type="button"
+                      className={`${rowClass} rounded-md hover:bg-fill-hover focus-visible:ring-2 focus-visible:ring-accent`}
+                      onClick={() => {
+                        setOpen(false);
+                        onOpenTarget(target);
+                      }}
+                    >
+                      {label}
+                      <span className="flex shrink-0 items-center gap-0.5 text-xs text-accent">
+                        {t(`ui.home.setup.${key}.action`)}
+                        <ChevronRight size={13} aria-hidden="true" />
+                      </span>
+                    </button>
+                  ) : (
+                    <div className={rowClass}>{label}</div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}
