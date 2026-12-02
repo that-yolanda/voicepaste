@@ -401,7 +401,7 @@ export async function listLlmModels(
 /** Online ASR model catalog (v1: OpenRouter STT models). */
 export async function listAsrModels(
   providerId: string,
-): Promise<{ data: Array<{ id: string; name?: string }> }> {
+): Promise<{ data: Array<{ id: string; name?: string }>; selectionCleared?: boolean }> {
   return invoke("list_asr_models", { providerId });
 }
 

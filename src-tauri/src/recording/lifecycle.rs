@@ -40,6 +40,17 @@ pub(super) async fn start_recording(app_handle: AppHandle) {
             return;
         }
     };
+    if config.audio_provider().trim().is_empty() {
+        *recording_state.0.lock().unwrap() = false;
+        reset_matcher_recording(&app_handle);
+        overlay::show_restart_error(
+            &app_handle,
+            &app_inner,
+            &AppError::new(AppErrorCode::AsrModelNotSelected),
+        )
+        .await;
+        return;
+    }
 
     // Prompt-specific LLM validation is deferred to finalize_and_paste: the
     // prompt is resolved from the stop chord (not known at start), and a bad

@@ -80,6 +80,12 @@ pub(super) async fn connect_and_attach(
     // Retry transient setup failures once; permanent provider errors need user action.
     let mut result = create_active_session(&app_handle, &config, &hotwords).await;
     if result.as_ref().err().is_some_and(|error| {
+        if matches!(
+            error.code,
+            AppErrorCode::AsrModelNotSelected | AppErrorCode::AsrModelNotInRegistry
+        ) {
+            return false;
+        }
         if crate::asr::qwen::is_qwen_model(config.audio_provider()) {
             matches!(
                 error.code,

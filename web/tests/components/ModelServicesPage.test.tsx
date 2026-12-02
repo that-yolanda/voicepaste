@@ -39,6 +39,7 @@ beforeEach(() => {
   mocks.getDownloaded.mockImplementation(async () => [...mocks.downloaded]);
   mocks.deleteModel.mockImplementation(async () => {
     mocks.downloaded = [];
+    mocks.config = { ...mocks.config, audio: { provider: "" } };
   });
   mocks.refresh.mockResolvedValue(undefined);
 });
@@ -46,9 +47,6 @@ afterEach(cleanup);
 
 test("deleting the active local model clears the default without selecting another", async () => {
   const view = render(<ModelServicesPage />);
-  mocks.save.mockImplementationOnce(async (config) => {
-    mocks.config = config;
-  });
   mocks.refresh.mockImplementation(async () => view.rerender(<ModelServicesPage />));
   const asr = await screen.findByRole("combobox", { name: "语音识别" });
   await waitFor(() =>
@@ -67,9 +65,9 @@ test("deleting the active local model clears the default without selecting anoth
     expect(row.queryByText("当前使用")).not.toBeInTheDocument();
     return row.getByRole("button", { name: "下载" });
   });
-  expect(mocks.save).toHaveBeenCalledWith(
-    expect.objectContaining({ audio: expect.objectContaining({ provider: "" }) }),
-  );
+  expect(mocks.deleteModel).toHaveBeenCalledWith(localModel.id);
+  expect(mocks.refresh).toHaveBeenCalled();
+  expect(mocks.save).not.toHaveBeenCalled();
   fireEvent.click(download);
   expect(mocks.downloadModel).toHaveBeenCalledWith(localModel.id);
   fireEvent.click(screen.getByRole("button", { name: /本地语音识别模型/ }));
@@ -79,6 +77,18 @@ test("deleting the active local model clears the default without selecting anoth
       name: new RegExp(localModel.name),
     }),
   ).not.toBeInTheDocument();
+});
+
+test("a failed local model deletion keeps the current selection", async () => {
+  mocks.deleteModel.mockRejectedValueOnce("Cannot delete the model");
+  render(<ModelServicesPage />);
+  const asr = await screen.findByRole("combobox", { name: "语音识别" });
+  fireEvent.click(await screen.findByRole("button", { name: /本地语音识别模型/ }));
+  fireEvent.click(screen.getByRole("button", { name: `配置 ${localModel.name}` }));
+  fireEvent.click(screen.getByRole("button", { name: "删除模型文件" }));
+  expect(await screen.findByText("Cannot delete the model")).toBeInTheDocument();
+  expect(asr).toHaveValue(localModel.id);
+  expect(mocks.save).not.toHaveBeenCalled();
 });
 
 test("shows a migrated custom OpenAI default and preserves an explicitly empty ASR default", async () => {
@@ -109,6 +119,16 @@ test("uses the backend default provider when the saved provider is omitted", asy
       "bytedance::doubao-seed-1-6-flash",
     ),
   );
+});
+
+test("keeps ASR unselected when the saved model is omitted and Doubao is available", async () => {
+  mocks.config = { model_providers: { added: ["bytedance"] } };
+  render(<ModelServicesPage />);
+  const asr = await screen.findByRole("combobox", { name: "语音识别" });
+  await waitFor(() => expect(asr).toBeEnabled());
+  expect(within(asr).getByRole("option", { name: /豆包/ })).toBeInTheDocument();
+  expect(asr).toHaveValue("");
+  expect(mocks.save).not.toHaveBeenCalled();
 });
 
 test("keeps the first LLM candidate unselected until the user sets it as default", async () => {

@@ -799,6 +799,7 @@ pub async fn download_model(
 #[tauri::command]
 pub async fn delete_model(
     app: AppHandle,
+    state: State<'_, AppState>,
     model_id: String,
 ) -> Result<serde_json::Value, crate::errors::AppError> {
     let data_dir = app.path().app_data_dir().map_err(|e| {
@@ -806,6 +807,9 @@ pub async fn delete_model(
             .with_detail(format!("Failed to resolve data dir: {}", e))
     })?;
     model::delete_model(&data_dir, &model_id)?;
+    state
+        .config_manager
+        .clear_asr_selection_if(|config| config.audio_provider() == model_id)?;
     Ok(serde_json::json!({ "ok": true }))
 }
 
@@ -827,6 +831,7 @@ pub async fn list_llm_models(
 /// so a missing key still works.
 #[tauri::command]
 pub async fn list_asr_models(
+    app: AppHandle,
     state: State<'_, AppState>,
     provider_id: String,
 ) -> Result<serde_json::Value, AppError> {
@@ -855,7 +860,34 @@ pub async fn list_asr_models(
         .trim()
         .to_string();
     let catalog = crate::asr::openrouter::list_stt_models(url, &api_key).await?;
-    Ok(crate::asr::openrouter::catalog_entries(&catalog))
+    let active = config.audio_provider();
+    let mut result = crate::asr::openrouter::catalog_entries(&catalog);
+    if crate::asr::openrouter::is_openrouter_model(active) {
+        let (data_dir, resource_dir) = model_dirs(&app)?;
+        let registry = model::load_registry(&data_dir, &resource_dir);
+        let selected = registry.models.iter().any(|entry| {
+            entry.id == active
+                && entry.category == model::ModelCategory::Asr
+                && entry.engine == "openrouter"
+        });
+        if selected {
+            let effective =
+                crate::config::AppConfig::resolve_model_config(&registry, active, &config.audio);
+            let same_catalog = effective["url"].as_str().is_some_and(|model_url| {
+                model_url.trim().trim_end_matches('/') == url.trim().trim_end_matches('/')
+            });
+            if same_catalog
+                && effective["model"].as_str().is_some_and(|slug| {
+                    crate::asr::openrouter::catalog_excludes_model(&catalog, slug)
+                })
+            {
+                result["selectionCleared"] = serde_json::json!(state
+                    .config_manager
+                    .clear_asr_selection_if(|current| current.audio == config.audio)?);
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// Add an OpenRouter STT model from the online catalog (or a manual slug) to
@@ -894,10 +926,14 @@ pub async fn add_asr_model(
 #[tauri::command]
 pub async fn remove_asr_model(
     app: AppHandle,
+    state: State<'_, AppState>,
     model_id: String,
 ) -> Result<serde_json::Value, AppError> {
     let dirs = model_dirs(&app)?;
     model::remove_custom_model(&dirs.0, &dirs.1, &model_id)?;
+    state
+        .config_manager
+        .clear_asr_selection_if(|config| config.audio_provider() == model_id)?;
     Ok(serde_json::json!({ "ok": true }))
 }
 

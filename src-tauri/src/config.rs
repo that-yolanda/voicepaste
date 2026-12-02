@@ -489,12 +489,10 @@ pub struct PromptItem {
 
 // Default value functions
 fn default_audio_settings() -> BTreeMap<String, serde_norway::Value> {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "provider".to_string(),
-        serde_norway::Value::String(DOUBAO_STREAMING_ID.to_string()),
-    );
-    map
+    BTreeMap::from([(
+        "provider".into(),
+        serde_norway::Value::String(String::new()),
+    )])
 }
 
 pub(crate) const DEFAULT_HOTKEY: &str = if cfg!(target_os = "macos") {
@@ -744,7 +742,7 @@ impl AppConfig {
         self.audio
             .get("provider")
             .and_then(|v| v.as_str())
-            .unwrap_or(DOUBAO_STREAMING_ID)
+            .unwrap_or_default()
     }
 
     /// Resolve effective config for any engine by merging four layers:
@@ -1438,7 +1436,30 @@ impl ConfigManager {
                 error.with_param("field", format!("audio.{id}.{field}"))
             })?;
         }
-        let yaml = serde_norway::to_string(&config)
+        self.write_config(&config)
+    }
+
+    pub(crate) fn clear_asr_selection_if(
+        &self,
+        matches_selection: impl FnOnce(&AppConfig) -> bool,
+    ) -> Result<bool, crate::errors::AppError> {
+        let _guard = self.hotkey_updates.lock().unwrap();
+        let mut raw = self.get_editable_config()?;
+        let current: AppConfig = serde_norway::from_value(raw.clone()).map_err(|error| {
+            crate::errors::AppError::new(crate::errors::AppErrorCode::ConfigInvalid)
+                .with_detail(error.to_string())
+        })?;
+        if current.audio_provider().trim().is_empty() || !matches_selection(&current) {
+            return Ok(false);
+        }
+        raw["audio"]["provider"] = serde_norway::Value::String(String::new());
+        self.write_config(&raw)?;
+        Ok(true)
+    }
+
+    fn write_config(&self, config: &serde_norway::Value) -> Result<(), crate::errors::AppError> {
+        use crate::errors::{AppError, AppErrorCode};
+        let yaml = serde_norway::to_string(config)
             .map_err(|e| AppError::new(AppErrorCode::ConfigIoWrite).with_detail(e.to_string()))?;
         fs::write(&self.config_path, yaml)
             .map_err(|e| AppError::new(AppErrorCode::ConfigIoWrite).with_detail(e.to_string()))?;
@@ -1611,9 +1632,9 @@ mod tests {
     // ── audio_provider ───────────────────────────────────────────────────
 
     #[test]
-    fn audio_provider_defaults_to_doubao() {
+    fn audio_provider_defaults_to_no_selection() {
         let cfg = AppConfig::default();
-        assert_eq!(cfg.audio_provider(), "doubao-streaming");
+        assert_eq!(cfg.audio_provider(), "");
     }
 
     #[test]
@@ -2244,6 +2265,34 @@ mod provider_layer_tests {
             .save_config(&serde_norway::to_value(manager.load_config().unwrap()).unwrap())
             .unwrap();
         (data, resources, manager)
+    }
+
+    #[test]
+    fn clear_asr_selection_preserves_a_new_selection_and_persists_the_matching_clear() {
+        let (data, resources, manager) = manager_with_registry();
+        let mut raw = manager.get_editable_config().unwrap();
+        raw["audio"]["provider"] = "openrouter-current".into();
+        let saved_models: serde_norway::Value =
+            serde_norway::from_str("[doubao-streaming]").unwrap();
+        raw["audio"]["models"] = saved_models.clone();
+        manager.save_config(&raw).unwrap();
+
+        assert!(!manager
+            .clear_asr_selection_if(|config| config.audio_provider() == "openrouter-previous")
+            .unwrap());
+        assert_eq!(
+            manager.load_config().unwrap().audio_provider(),
+            "openrouter-current"
+        );
+
+        assert!(manager
+            .clear_asr_selection_if(|config| config.audio_provider() == "openrouter-current")
+            .unwrap());
+        assert_eq!(manager.load_config().unwrap().audio_provider(), "");
+        let restarted = ConfigManager::new(data.path(), resources.path());
+        let saved = restarted.get_editable_config().unwrap();
+        assert_eq!(saved["audio"]["provider"].as_str(), Some(""));
+        assert_eq!(saved["audio"]["models"], saved_models);
     }
 
     #[test]

@@ -377,7 +377,7 @@ describe("config patches", () => {
     expect(asRecord(asr.llm).api_key).toBe("top-secret");
   });
 
-  test("ASR fallback respects visibility and downloaded status", () => {
+  test("removing the selected ASR model or its provider clears the selection", () => {
     const config = {
       audio: { provider: "doubao-streaming" },
       model_providers: { added: ["bytedance", "local_asr"] },
@@ -386,29 +386,21 @@ describe("config patches", () => {
       asRecord(withAsrModelVisible(config, "doubao-streaming", false, MODELS).audio).provider,
     ).toBe("");
     expect(
-      asRecord(
-        withAsrModelVisible(
-          config,
-          "doubao-streaming",
-          false,
-          MODELS,
-          (m) => m.id === "sherpa-sense-voice",
-        ).audio,
-      ).provider,
-    ).toBe("sherpa-sense-voice");
+      asRecord(withAsrModelVisible(config, "sherpa-sense-voice", false, MODELS).audio).provider,
+    ).toBe("doubao-streaming");
     expect(asRecord(withoutProvider(config, "bytedance", PROVIDERS, MODELS).audio).provider).toBe(
       "",
     );
   });
 
-  test("missing ASR provider uses the implicit doubao default when removing it", () => {
+  test("missing ASR selection stays unset when removing Doubao", () => {
     const config = { audio: {}, model_providers: { added: ["bytedance", "elevenlabs"] } };
     expect(asRecord(withoutProvider(config, "bytedance", PROVIDERS, MODELS).audio).provider).toBe(
-      "elevenlabs-realtime",
+      undefined,
     );
     expect(
       asRecord(withAsrModelVisible(config, "doubao-streaming", false, MODELS).audio).provider,
-    ).toBe("elevenlabs-realtime");
+    ).toBeUndefined();
     const explicitEmpty = { ...config, audio: { provider: "" } };
     expect(
       asRecord(withAsrModelVisible(explicitEmpty, "doubao-streaming", false, MODELS).audio)
@@ -468,14 +460,14 @@ describe("config patches", () => {
     expect(rec(next.llm).default_model).toBe("deepseek-flash");
   });
 
-  test("withAsrModelVisible reselects the default when it is removed", () => {
+  test("hiding the selected preset clears the default", () => {
     const config = { audio: { provider: "doubao-streaming" } };
     const next = withAsrModelVisible(config, "doubao-streaming", false, MODELS);
     expect(rec(next.audio).models).not.toContain("doubao-streaming");
     expect(rec(next.audio).provider).toBe("");
   });
 
-  test("removing a custom default selects another model or clears the default", () => {
+  test("removing a custom default leaves other available models unselected", () => {
     const customModels: RegistryModel[] = ["first", "second"].map((id) => ({
       id: `openrouter-${id}`,
       provider: "openrouter",
@@ -489,7 +481,7 @@ describe("config patches", () => {
       audio: { provider: customModels[0].id, models: [] },
     };
     const next = withAsrModelVisible(config, customModels[0].id, false, customModels);
-    expect(asRecord(next.audio).provider).toBe(customModels[1].id);
+    expect(asRecord(next.audio).provider).toBe("");
     const last = withAsrModelVisible(config, customModels[0].id, false, [customModels[0]]);
     expect(asRecord(last.audio).provider).toBe("");
   });
@@ -504,7 +496,7 @@ describe("config patches", () => {
     expect(asRecord(asRecord(next.audio)["doubao-streaming"]).language).toBe("ja");
   });
 
-  test("withoutProvider clears sections and falls back defaults", () => {
+  test("withoutProvider clears ASR and applies the LLM fallback", () => {
     const config = {
       llm: {
         provider: "deepseek",
@@ -522,8 +514,6 @@ describe("config patches", () => {
     expect(rec(next.model_providers).added).not.toContain("bytedance");
     // ASR credentials cleared
     expect(asRecord(asRecord(next.audio).credentials).bytedance).toBeUndefined();
-    // Active ASR model belonged to the removed provider → falls back to the
-    // offline models are unavailable unless explicitly confirmed downloaded.
     expect(rec(next.audio).provider).toBe("");
 
     const nextLlm = withoutProvider(config, "deepseek", PROVIDERS, MODELS);
@@ -533,19 +523,14 @@ describe("config patches", () => {
     expect(allVisibleLlmModels(nextLlm, PROVIDERS, MODELS).length).toBeGreaterThan(0);
   });
 
-  test("removing an asr provider respects downloaded local models", () => {
+  test("removing the selected ASR provider does not select Doubao", () => {
     const config = {
       audio: { provider: "elevenlabs-realtime" },
       model_providers: { added: ["bytedance", "local_asr", "elevenlabs"] },
     };
-    // local model not downloaded → fallback picks doubao, not sherpa
-    const next = withoutProvider(
-      config,
-      "elevenlabs",
-      PROVIDERS,
-      MODELS,
-      (m) => m.type === "online",
-    );
-    expect(rec(next.audio).provider).toBe("doubao-streaming");
+    const next = withoutProvider(config, "elevenlabs", PROVIDERS, MODELS);
+    expect(rec(next.audio).provider).toBe("");
+    const other = withoutProvider(config, "bytedance", PROVIDERS, MODELS);
+    expect(rec(other.audio).provider).toBe("elevenlabs-realtime");
   });
 });

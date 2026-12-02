@@ -60,6 +60,7 @@ import {
   resolveFieldMeta,
 } from "@/settings/lib/model";
 import {
+  activeAsrModelId,
   asRecord,
   asrCredentialDefault,
   asrCredentialValues,
@@ -202,8 +203,7 @@ export function ProviderDetailPage({
       configuredProvider === "openai_compatible" ? "custom_openai" : configuredProvider;
     return activeProvider === provider.id ? resolveDefaultLlmModel(llm, provider.id, models) : null;
   }, [config.llm, provider.id, models]);
-  const activeAsr = asRecord(config.audio).provider;
-  const activeAsrId = typeof activeAsr === "string" ? activeAsr : "doubao-streaming";
+  const activeAsrId = activeAsrModelId(config);
 
   const isModelDownloaded = (m: RegistryModel) => m.type === "online" || downloaded.includes(m.id);
   const isDownloading = (id: string) => downloadProgress[id]?.status === "downloading";
@@ -216,6 +216,7 @@ export function ProviderDetailPage({
     try {
       const result =
         capability === "llm" ? await listLlmModels(provider.id) : await listAsrModels(provider.id);
+      if ("selectionCleared" in result && result.selectionCleared) await refresh();
       if (sequence !== modelFetchSequence.current) return;
       setRemoteModels(
         Array.isArray(result.data) ? result.data.filter((m) => typeof m.id === "string") : [],
@@ -229,53 +230,22 @@ export function ProviderDetailPage({
 
   const removeProvider = async () => {
     setRemoveProviderOpen(false);
-    await save(
-      withoutProvider(
-        config,
-        provider.id,
-        providers,
-        models,
-        (m) => m.type === "online" || downloaded.includes(m.id),
-      ),
-    );
-    onBack();
+    if (await save(withoutProvider(config, provider.id, providers, models))) onBack();
   };
 
   const removeAsrModel = async (model: RegistryModel) => {
     setModelModal(null);
-    if (model.custom) {
-      // User-added entries are really deleted: keep config consistent first
-      // (the active default reselects a visible model), then drop the entry.
-      const saved = await save(
-        withAsrModelVisible(config, model.id, false, models, isModelDownloaded),
-      );
-      if (!saved) return;
-      try {
-        await removeAsrModelEntry(model.id);
-      } catch (error) {
-        showToast(errText(error), "error");
-        return;
-      }
-      await onRegistryChange();
+    if (!model.custom && model.type !== "offline") {
+      await save(withAsrModelVisible(config, model.id, false, models));
       return;
     }
-    if (model.type === "offline") {
-      // Local model removal deletes the downloaded files; the row stays.
-      if (activeAsrId === model.id) {
-        const next = clonePlain(config);
-        next.audio = { ...asRecord(next.audio), provider: "" };
-        if (!(await save(next))) return;
-      }
-      try {
-        await deleteModel(model.id);
-      } catch (error) {
-        showToast(errText(error), "error");
-        return;
-      }
-      await onDownloadedChange();
-      return;
+    try {
+      if (model.custom) await removeAsrModelEntry(model.id);
+      else await deleteModel(model.id);
+    } catch (error) {
+      showToast(errText(error), "error");
     }
-    await save(withAsrModelVisible(config, model.id, false, models, isModelDownloaded));
+    await Promise.all([refresh(), model.custom ? onRegistryChange() : onDownloadedChange()]);
   };
 
   const changeLlmModels = async (entries: LlmModelEntry[]) => {
@@ -953,12 +923,10 @@ export function ProviderDetailPage({
         }}
         onRestorePreset={(modelId) => {
           if (tab === "asr") {
-            void save(withAsrModelVisible(config, modelId, true, models, isModelDownloaded)).then(
-              (success) => {
-                const model = models.find((entry) => entry.id === modelId);
-                if (success && model) setModelModal({ kind: "asr", model });
-              },
-            );
+            void save(withAsrModelVisible(config, modelId, true, models)).then((success) => {
+              const model = models.find((entry) => entry.id === modelId);
+              if (success && model) setModelModal({ kind: "asr", model });
+            });
           } else {
             const entries: LlmModelEntry[] = llmModels.map((v) => ({
               id: v.id,

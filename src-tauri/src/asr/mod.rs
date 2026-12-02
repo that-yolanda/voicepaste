@@ -77,14 +77,18 @@ pub async fn create_engine_session(
 ) -> Result<(Box<dyn AsrSession>, mpsc::UnboundedReceiver<AsrEvent>, bool), AppError> {
     let engine_model_id = config.audio_provider();
     if engine_model_id.trim().is_empty() {
-        return Err(
-            AppError::new(AppErrorCode::AsrModelNotInRegistry).with_param("model", engine_model_id)
-        );
+        return Err(AppError::new(AppErrorCode::AsrModelNotSelected));
     }
-    let entry = registry.models.iter().find(|m| m.id == engine_model_id);
+    let entry = registry
+        .models
+        .iter()
+        .find(|m| m.id == engine_model_id && m.category == crate::model::ModelCategory::Asr)
+        .ok_or_else(|| {
+            AppError::new(AppErrorCode::AsrModelNotInRegistry).with_param("model", engine_model_id)
+        })?;
 
-    let (result, show_recording_hint) = match entry {
-        Some(entry) if entry.engine == "qwen-asr" => {
+    let (result, show_recording_hint) = match entry.engine.as_str() {
+        "qwen-asr" => {
             let merged = crate::config::AppConfig::resolve_model_config(
                 registry,
                 engine_model_id,
@@ -96,7 +100,7 @@ pub async fn create_engine_session(
             let engine = qwen::QwenEngine::new(params, engine_model_id)?;
             (engine.create_session(hotwords).await, hint)
         }
-        Some(entry) if entry.engine == "elevenlabs" => {
+        "elevenlabs" => {
             let merged = crate::config::AppConfig::resolve_model_config(
                 registry,
                 engine_model_id,
@@ -108,7 +112,7 @@ pub async fn create_engine_session(
             let engine = elevenlabs::ElevenLabsEngine::new(config);
             (engine.create_session(hotwords).await, false)
         }
-        Some(entry) if entry.engine == "openrouter" => {
+        "openrouter" => {
             let merged = crate::config::AppConfig::resolve_model_config(
                 registry,
                 engine_model_id,
@@ -120,7 +124,7 @@ pub async fn create_engine_session(
             // One-shot engine: no partials ever, always show the static hint.
             (engine.create_session(hotwords).await, true)
         }
-        Some(entry) if entry.engine == "sherpa-onnx" => {
+        "sherpa-onnx" => {
             let punctuation_config = registry
                 .models
                 .iter()
@@ -141,8 +145,7 @@ pub async fn create_engine_session(
                 !entry.capabilities.streaming && !config.stream_simulate(engine_model_id, registry);
             (engine.create_session(hotwords).await, show_hint)
         }
-        _ => {
-            // Default / volcengine: Doubao online engine
+        "volcengine" if engine_model_id == crate::config::DOUBAO_STREAMING_ID => {
             let doubao_config = config.doubao_streaming_config(registry);
             let engine = doubao::DoubaoEngine::new(
                 doubao_config.to_connection_config(),
@@ -151,6 +154,7 @@ pub async fn create_engine_session(
             );
             (engine.create_session(hotwords).await, false)
         }
+        _ => return Err(AppError::new(AppErrorCode::AsrConfigInvalid)),
     };
 
     result.map(|(session, event_rx)| (session, event_rx, show_recording_hint))
@@ -175,14 +179,26 @@ mod probe_tests {
     }
 
     #[tokio::test]
-    async fn empty_provider_reports_missing_model() {
-        let mut config = crate::config::AppConfig::default();
-        config.audio.insert(
-            "provider".into(),
-            serde_norway::Value::String(String::new()),
-        );
-        let result =
-            create_engine_session(&config, &registry(), PathBuf::new(), PathBuf::new(), &[]).await;
-        assert!(matches!(result, Err(error) if error.code == AppErrorCode::AsrModelNotInRegistry));
+    async fn missing_or_invalid_selection_does_not_open_another_model() {
+        let registry = registry();
+        for (model, expected) in [
+            (None, AppErrorCode::AsrModelNotSelected),
+            (Some(""), AppErrorCode::AsrModelNotSelected),
+            (Some("removed-model"), AppErrorCode::AsrModelNotInRegistry),
+            (Some("silero-vad"), AppErrorCode::AsrModelNotInRegistry),
+        ] {
+            let mut config = crate::config::AppConfig::default();
+            config.audio.remove("provider");
+            if let Some(model) = model {
+                config.audio.insert("provider".into(), model.into());
+            }
+            let result =
+                create_engine_session(&config, &registry, PathBuf::new(), PathBuf::new(), &[])
+                    .await;
+            assert!(
+                matches!(result, Err(error) if error.code == expected),
+                "{model:?}"
+            );
+        }
     }
 }

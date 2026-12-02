@@ -106,6 +106,7 @@ app_error_codes! {
     AsrNoFinalResult => "asr.no_final_result",
     AsrModelFileMissing => "asr.model_file_missing",
     AsrModelNotDownloaded => "asr.model_not_downloaded",
+    AsrModelNotSelected => "asr.model_not_selected",
     AsrModelNotInRegistry => "asr.model_not_in_registry",
     AsrVadMissing => "asr.vad_missing",
     AsrRecognizerCreateFailed => "asr.recognizer_create_failed",
@@ -303,8 +304,16 @@ impl AppErrorCode {
             (En, Self::AsrModelNotDownloaded) => {
                 "Model {{model}} is not downloaded yet. Download it in Settings first"
             }
-            (ZhCn, Self::AsrModelNotInRegistry) => "模型 {{model}} 未在注册表中找到",
-            (En, Self::AsrModelNotInRegistry) => "Model {{model}} was not found in the registry",
+            (ZhCn, Self::AsrModelNotSelected) => "请先在模型服务中选择语音识别模型",
+            (En, Self::AsrModelNotSelected) => {
+                "Select a speech recognition model in Model Services first"
+            }
+            (ZhCn, Self::AsrModelNotInRegistry) => {
+                "模型 {{model}} 已不可用，请在模型服务中重新选择"
+            }
+            (En, Self::AsrModelNotInRegistry) => {
+                "Model {{model}} is unavailable. Select a model in Model Services"
+            }
             (ZhCn, Self::AsrVadMissing) => "VAD 模型缺失或不可用",
             (En, Self::AsrVadMissing) => "The VAD model is missing or unusable",
             (ZhCn, Self::AsrRecognizerCreateFailed) => "创建识别器失败",

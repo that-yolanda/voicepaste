@@ -483,9 +483,9 @@ fn migrate_app_section(legacy_app: Option<&Mapping>, app: &mut Mapping) {
 }
 
 fn migrate_audio_section(legacy_conn: Option<&Mapping>, audio: &mut Mapping) {
-    // 1.x only shipped the Doubao streaming engine.
-    put_str(audio, "provider", "doubao-streaming");
     if let Some(conn) = legacy_conn {
+        // Preserve the model used by existing 1.x connection settings.
+        put_str(audio, "provider", "doubao-streaming");
         let ds = ensure_child(audio, "doubao-streaming");
         copy_str(Some(conn), ds, "url");
         copy_str(Some(conn), ds, "app_id");

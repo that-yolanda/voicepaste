@@ -26,7 +26,7 @@ export function localizedProviderFields(provider: RegistryProvider, locale: stri
 /** Default provider set for fresh installs (mirrors config.rs). */
 export const DEFAULT_ADDED_PROVIDERS = ["bytedance", "local_asr"] as const;
 
-export const DOUBAO_FALLBACK_MODEL_ID = "doubao-streaming";
+const DOUBAO_MODEL_ID = "doubao-streaming";
 
 type Rec = Record<string, unknown>;
 
@@ -177,7 +177,7 @@ export function selectableAsrModels(
 
 export function activeAsrModelId(config: Rec): string {
   const { provider } = asRecord(config.audio);
-  return typeof provider === "string" ? provider : DOUBAO_FALLBACK_MODEL_ID;
+  return typeof provider === "string" ? provider : "";
 }
 
 /** LLM model view: registry preset or user-defined custom entry. */
@@ -377,9 +377,8 @@ export function withAddedProvider(
 
 /**
  * Remove a provider: drop it from the visible list and clear everything it
- * owns (LLM section + both credential scopes). If it carried a default
- * model, fall back: ASR → the first selectable model of remaining visible
- * providers; LLM → bytedance when visible, else the first remaining LLM
+ * owns (LLM section + both credential scopes). Clear its ASR selection.
+ * LLM falls back to bytedance when visible, else the first remaining LLM
  * provider. Local providers keep downloaded model files on disk.
  */
 export function withoutProvider(
@@ -387,7 +386,6 @@ export function withoutProvider(
   providerId: string,
   providers: RegistryProvider[],
   models: RegistryModel[],
-  isAsrModelSelectable: (model: RegistryModel) => boolean = () => false,
 ): Rec {
   const next = cloneConfig(config);
   const added = new Set(addedProviderIds(config, models));
@@ -458,16 +456,8 @@ export function withoutProvider(
     }
   }
 
-  // ASR default fallback: the removed provider's active model reselects.
-  const audioNow = asRecord(next.audio);
-  const activeAsr =
-    typeof audioNow.provider === "string" ? audioNow.provider : DOUBAO_FALLBACK_MODEL_ID;
-  if (providerOfModel(models, activeAsr) === providerId) {
-    const candidates = remaining
-      .flatMap((p) => visibleAsrModels(audioNow, p.id, models))
-      .filter((m) => m.type === "online" || isAsrModelSelectable(m));
-    const fallback = candidates.find((m) => m.id === DOUBAO_FALLBACK_MODEL_ID) ?? candidates[0];
-    next.audio = { ...audioNow, provider: fallback?.id ?? "" };
+  if (providerOfModel(models, activeAsrModelId(config)) === providerId) {
+    next.audio = { ...audioAfterCredentials, provider: "" };
   }
   return next;
 }
@@ -509,7 +499,6 @@ export function withAsrModelVisible(
   modelId: string,
   visible: boolean,
   models: RegistryModel[],
-  isAsrModelSelectable: (model: RegistryModel) => boolean = () => false,
 ): Rec {
   const next = cloneConfig(config);
   const audio = asRecord(next.audio);
@@ -518,23 +507,8 @@ export function withAsrModelVisible(
   if (visible) current.add(modelId);
   else current.delete(modelId);
   const updatedAudio: Rec = { ...audio, models: [...current] };
-  // Removing the active default model reselects a visible one.
-  const activeAsr = typeof audio.provider === "string" ? audio.provider : DOUBAO_FALLBACK_MODEL_ID;
-  if (!visible && activeAsr === modelId) {
-    const added = new Set(addedProviderIds(config, models));
-    const candidates = models.filter(
-      (m) =>
-        m.category === "asr" &&
-        // Custom entries are always visible candidates; presets must be
-        // whitelisted.
-        m.id !== modelId &&
-        (m.custom === true || current.has(m.id)) &&
-        !!m.provider &&
-        added.has(m.provider) &&
-        (m.type === "online" || isAsrModelSelectable(m)),
-    );
-    const fallback = candidates.find((m) => m.id === DOUBAO_FALLBACK_MODEL_ID) ?? candidates[0];
-    updatedAudio.provider = fallback?.id ?? "";
+  if (!visible && activeAsrModelId(config) === modelId) {
+    updatedAudio.provider = "";
   }
   next.audio = updatedAudio;
   return next;
@@ -578,7 +552,7 @@ export function withDoubaoBaseUrl(config: Rec, value: string): Rec {
   const audio = asRecord(next.audio);
   const credentials = asRecord(audio.credentials);
   const bytedance = { ...asRecord(credentials.bytedance) };
-  const model = { ...asRecord(audio[DOUBAO_FALLBACK_MODEL_ID]) };
+  const model = { ...asRecord(audio[DOUBAO_MODEL_ID]) };
   const previous = String(
     bytedance.url_base ? model.url || bytedance.url || "" : bytedance.url || model.url || "",
   );
@@ -595,7 +569,7 @@ export function withDoubaoBaseUrl(config: Rec, value: string): Rec {
     .replace(/\/$/, "");
   next.audio = {
     ...audio,
-    [DOUBAO_FALLBACK_MODEL_ID]: model,
+    [DOUBAO_MODEL_ID]: model,
     credentials: { ...credentials, bytedance },
   };
   return next;

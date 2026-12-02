@@ -296,6 +296,23 @@ pub fn catalog_entries(catalog: &Value) -> Value {
     )
 }
 
+/// A malformed list cannot establish that a model disappeared.
+pub(crate) fn catalog_excludes_model(catalog: &Value, slug: &str) -> bool {
+    let slug = slug.trim();
+    let matches_slug =
+        |id: &str| id == slug || slug.split_once(':').is_some_and(|(base, _)| id == base);
+    !slug.is_empty()
+        && catalog["data"].as_array().is_some_and(|entries| {
+            entries.iter().all(|entry| {
+                entry["id"].as_str().is_some_and(|id| {
+                    !id.trim().is_empty()
+                        && !matches_slug(id)
+                        && !entry["canonical_slug"].as_str().is_some_and(matches_slug)
+                })
+            })
+        })
+}
+
 /// Derive a registry model id from an OpenRouter slug:
 /// "openai/whisper-large-v3" → "openrouter-openai-whisper-large-v3".
 /// Lowercase; anything outside [a-z0-9.-] collapses to '-'.
@@ -948,6 +965,23 @@ mod tests {
 
         let catalog = list_stt_models(&server.uri(), "test-key").await.unwrap();
         assert_eq!(catalog["data"][0]["id"], "openai/whisper-large-v3");
+        assert!(!catalog_excludes_model(&catalog, "openai/whisper-large-v3"));
+        assert!(catalog_excludes_model(&catalog, "openai/removed-model"));
+    }
+
+    #[test]
+    fn catalog_requires_valid_entries_and_recognizes_model_aliases() {
+        let catalog = json!({"data": [{
+            "id": "vendor/model",
+            "canonical_slug": "vendor/model-2026"
+        }]});
+        assert!(!catalog_excludes_model(&catalog, "vendor/model-2026"));
+        assert!(!catalog_excludes_model(&catalog, "vendor/model:variant"));
+        assert!(!catalog_excludes_model(
+            &json!({"data": [{"name": "Invalid entry"}]}),
+            "vendor/model"
+        ));
+        assert!(!catalog_excludes_model(&json!({}), "vendor/model"));
     }
 
     #[tokio::test]

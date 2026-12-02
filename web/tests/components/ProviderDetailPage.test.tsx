@@ -95,6 +95,14 @@ test("openrouter add-model auto-fetches the online ASR catalog", async () => {
   await waitFor(() => expect(mocks.listAsrModels).toHaveBeenCalledWith("openrouter"));
 });
 
+test("refreshes settings when the OpenRouter catalog clears the selected model", async () => {
+  mocks.listAsrModels.mockResolvedValueOnce({ data: [], selectionCleared: true });
+  const openrouter = providers.find((p) => p.id === "openrouter") as RegistryProvider;
+  detail(openrouter);
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledOnce());
+});
+
 test("model header sets both LLM provider and model without a close icon", () => {
   mocks.config.llm = { provider: "deepseek", bytedance: { models: [{ id: "chosen" }] } };
   detail(bytedance);
