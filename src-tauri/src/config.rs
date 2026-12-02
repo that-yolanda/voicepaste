@@ -1457,6 +1457,39 @@ impl ConfigManager {
         Ok(true)
     }
 
+    pub(crate) fn save_new_asr_model_options(
+        &self,
+        model_id: &str,
+        settings: serde_norway::Mapping,
+        use_model: bool,
+    ) -> Result<(), crate::errors::AppError> {
+        use crate::errors::{AppError, AppErrorCode};
+        let _guard = self.hotkey_updates.lock().unwrap();
+        let mut raw = self.get_editable_config()?;
+        if !raw.is_mapping() || raw.get("audio").is_some_and(|audio| !audio.is_mapping()) {
+            return Err(AppError::new(AppErrorCode::ConfigInvalid));
+        }
+        let selection = raw["audio"]["provider"].as_str();
+        let next_selection = if use_model {
+            Some(model_id)
+        } else if selection == Some(model_id) {
+            // A stale selection must not reactivate when its model is added again.
+            Some("")
+        } else {
+            None
+        };
+        if settings.is_empty() && next_selection.is_none() {
+            return Ok(());
+        }
+        if !settings.is_empty() {
+            raw["audio"][model_id] = serde_norway::Value::Mapping(settings);
+        }
+        if let Some(selected) = next_selection {
+            raw["audio"]["provider"] = selected.into();
+        }
+        self.write_config(&raw)
+    }
+
     fn write_config(&self, config: &serde_norway::Value) -> Result<(), crate::errors::AppError> {
         use crate::errors::{AppError, AppErrorCode};
         let yaml = serde_norway::to_string(config)
@@ -2293,6 +2326,41 @@ mod provider_layer_tests {
         let saved = restarted.get_editable_config().unwrap();
         assert_eq!(saved["audio"]["provider"].as_str(), Some(""));
         assert_eq!(saved["audio"]["models"], saved_models);
+    }
+
+    #[test]
+    fn new_asr_model_options_only_change_selection_when_requested() {
+        let (data, resources, manager) = manager_with_registry();
+        let mut config = manager.get_editable_config().unwrap();
+        config["audio"]["provider"] = DOUBAO_STREAMING_ID.into();
+        config["audio"]["credentials"] =
+            serde_norway::from_str("openrouter: {api_key: test-key}").unwrap();
+        manager.save_config(&config).unwrap();
+        let model_id = "openrouter-vendor-new";
+        let settings = serde_norway::from_str("{language: en, temperature: 0.4}").unwrap();
+        manager
+            .save_new_asr_model_options(model_id, settings, false)
+            .unwrap();
+        let saved = manager.load_config().unwrap();
+        assert_eq!(saved.audio_provider(), DOUBAO_STREAMING_ID);
+        assert_eq!(
+            saved.model_config_json(model_id).unwrap(),
+            serde_json::json!({"language": "en", "temperature": 0.4})
+        );
+
+        manager
+            .save_new_asr_model_options(model_id, serde_norway::Mapping::new(), true)
+            .unwrap();
+        let restarted = ConfigManager::new(data.path(), resources.path());
+        let raw = restarted.get_editable_config().unwrap();
+        assert_eq!(restarted.load_config().unwrap().audio_provider(), model_id);
+        assert_eq!(raw["audio"]["credentials"], config["audio"]["credentials"]);
+        assert_eq!(raw["audio"][model_id]["language"].as_str(), Some("en"));
+
+        restarted
+            .save_new_asr_model_options(model_id, serde_norway::Mapping::new(), false)
+            .unwrap();
+        assert_eq!(restarted.load_config().unwrap().audio_provider(), "");
     }
 
     #[test]

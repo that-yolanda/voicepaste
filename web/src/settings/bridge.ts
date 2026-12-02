@@ -410,8 +410,9 @@ export async function addAsrModel(
   providerId: string,
   slug: string,
   name?: string,
+  options?: { useModel: boolean; language?: string; temperature?: number },
 ): Promise<{ ok: boolean; id: string }> {
-  return invoke("add_asr_model", { providerId, slug, name });
+  return invoke("add_asr_model", { providerId, slug, name, options });
 }
 
 /** Remove a user-added ASR model entry from the registry. */

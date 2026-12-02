@@ -1366,6 +1366,20 @@ mod tests {
     }
 
     #[test]
+    fn no_active_provider_does_not_use_a_newly_added_model() {
+        let config: LlmConfig = serde_json::from_value(json!({
+            "provider": "",
+            "default_model": "",
+            "bytedance": {"models": [{"id": "new-model"}]}
+        }))
+        .unwrap();
+        assert!(matches!(
+            resolve_endpoint(&config, &bytedance_preset_registry()),
+            Err(error) if error.code == AppErrorCode::LlmConfigIncomplete
+        ));
+    }
+
+    #[test]
     fn old_model_fields_do_not_override_the_active_provider_selection() {
         let config: LlmConfig = serde_json::from_value(json!({
             "provider": "bytedance",

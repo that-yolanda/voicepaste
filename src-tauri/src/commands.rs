@@ -890,15 +890,23 @@ pub async fn list_asr_models(
     Ok(result)
 }
 
-/// Add an OpenRouter STT model from the online catalog (or a manual slug) to
-/// the user registry as a custom entry. Custom entries are always visible in
-/// the settings UI, so this single write completes the add flow.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NewAsrModelOptions {
+    use_model: bool,
+    language: Option<String>,
+    temperature: Option<f64>,
+}
+
+/// Register an OpenRouter model with optional overrides and selection.
 #[tauri::command]
 pub async fn add_asr_model(
     app: AppHandle,
+    state: State<'_, AppState>,
     provider_id: String,
     slug: String,
     name: Option<String>,
+    options: Option<NewAsrModelOptions>,
 ) -> Result<serde_json::Value, AppError> {
     if provider_id != "openrouter" {
         return Err(AppError::new(AppErrorCode::AsrRequestInvalid)
@@ -909,6 +917,19 @@ pub async fn add_asr_model(
         return Err(AppError::new(AppErrorCode::AsrRequestInvalid)
             .with_detail("model slug must be 1-200 characters"));
     }
+    let save_options = options.is_some();
+    let options = options.unwrap_or_default();
+    crate::asr::openrouter::validate_transcription_options(
+        options.language.as_deref().unwrap_or_default(),
+        options.temperature.unwrap_or_default(),
+    )?;
+    let mut settings = serde_norway::Mapping::new();
+    if let Some(language) = options.language {
+        settings.insert("language".into(), language.trim().into());
+    }
+    if let Some(temperature) = options.temperature {
+        settings.insert("temperature".into(), temperature.into());
+    }
     let display_name = name
         .as_deref()
         .map(str::trim)
@@ -918,6 +939,16 @@ pub async fn add_asr_model(
     let entry = crate::asr::openrouter::custom_entry(slug, &display_name);
     let dirs = model_dirs(&app)?;
     model::add_custom_model(&dirs.0, &dirs.1, &entry)?;
+    if save_options {
+        if let Err(error) =
+            state
+                .config_manager
+                .save_new_asr_model_options(&entry.id, settings, options.use_model)
+        {
+            model::remove_custom_model(&dirs.0, &dirs.1, &entry.id)?;
+            return Err(error);
+        }
+    }
     Ok(serde_json::json!({ "ok": true, "id": entry.id }))
 }
 

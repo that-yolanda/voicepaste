@@ -7,7 +7,7 @@
  * - LlmModelConfigModal: model id / display name + inference params
  *   (temperature / max_tokens / top_p, only user-set values are sent).
  *
- * Header: remove and select; footer: test, reset and done.
+ * Header: remove; footer: test, reset and model selection.
  */
 
 import { ChevronsUp, Info, RotateCcw, Trash2 } from "lucide-react";
@@ -41,6 +41,26 @@ function patchFromFlatKey(flatKey: string, value: unknown): Record<string, unkno
   const parent = flatKey.slice(0, idx);
   const child = flatKey.slice(idx + 1);
   return { [parent]: { [child]: value } };
+}
+
+export function ModelAddActions({
+  onAdd,
+  disabled,
+}: {
+  onAdd: (useModel: boolean) => void;
+  disabled: boolean;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="ml-auto flex flex-wrap justify-end gap-2">
+      <Button disabled={disabled} onClick={() => onAdd(false)}>
+        {t("ui.models.add_model")}
+      </Button>
+      <Button variant="accent" disabled={disabled} onClick={() => onAdd(true)}>
+        {t("ui.models.add_and_use_model")}
+      </Button>
+    </div>
+  );
 }
 
 /* ======================================================================
@@ -155,36 +175,34 @@ export function AsrModelConfigModal({
       onClose={onClose}
       title={t("ui.models.model_config")}
       headerAction={
-        <div className="flex items-center gap-2">
-          <Button
-            variant="ghost"
-            size="icon"
-            title={removeLabel}
-            disabled={test.testing}
-            onClick={() => onRemove(model)}
-          >
-            <Trash2 size={15} />
-          </Button>
-          {onSetDefault && (
-            <DefaultAction
-              current={isCurrent}
-              onSelect={onSetDefault}
-              disabled={defaultDisabled || test.testing}
-            />
-          )}
-        </div>
+        <Button
+          variant="ghost"
+          size="icon"
+          title={removeLabel}
+          disabled={test.testing}
+          onClick={() => onRemove(model)}
+        >
+          <Trash2 size={15} />
+        </Button>
       }
       footer={
         <>
           {test.button}
-          <span className="mr-auto" />
           <Button variant="ghost" disabled={test.testing} onClick={() => onReset(model.id)}>
             <RotateCcw size={15} />
             {t("ui.model.reset")}
           </Button>
-          <Button variant="accent" onClick={onClose}>
-            {t("ui.models.done")}
-          </Button>
+          {onSetDefault && (
+            <div className="ml-auto">
+              <DefaultAction
+                current={isCurrent}
+                onSelect={onSetDefault}
+                disabled={defaultDisabled || test.testing}
+                label={t("ui.models.use_model")}
+                variant="accent"
+              />
+            </div>
+          )}
         </>
       }
     >
@@ -256,7 +274,7 @@ interface LlmModelConfigModalProps {
   onClose: () => void;
   onChange: (entry: LlmModelEntry) => void;
   onRemove?: () => void;
-  onSave?: () => void;
+  onAdd?: (useModel: boolean) => void;
   onModelIdHelp?: () => void;
   isCurrent?: boolean;
   onSetDefault?: () => void;
@@ -274,7 +292,7 @@ export function LlmModelConfigModal({
   onClose,
   onChange,
   onRemove,
-  onSave,
+  onAdd,
   onModelIdHelp,
   isCurrent,
   onSetDefault,
@@ -300,33 +318,23 @@ export function LlmModelConfigModal({
     <Modal
       open
       onClose={onClose}
-      title={t("ui.models.model_config")}
+      title={t(isNew ? "ui.models.add_model_custom" : "ui.models.model_config")}
       headerAction={
-        <div className="flex items-center gap-2">
-          {onRemove && (
-            <Button
-              variant="ghost"
-              size="icon"
-              title={t("ui.models.remove_model")}
-              disabled={test.testing}
-              onClick={onRemove}
-            >
-              <Trash2 size={15} />
-            </Button>
-          )}
-          {onSetDefault && (
-            <DefaultAction
-              current={isCurrent}
-              onSelect={onSetDefault}
-              disabled={saving || test.testing}
-            />
-          )}
-        </div>
+        onRemove && (
+          <Button
+            variant="ghost"
+            size="icon"
+            title={t("ui.models.remove_model")}
+            disabled={test.testing}
+            onClick={onRemove}
+          >
+            <Trash2 size={15} />
+          </Button>
+        )
       }
       footer={
         <>
           {test.button}
-          <span className="mr-auto" />
           {!isNew && (
             <Button
               variant="ghost"
@@ -337,13 +345,23 @@ export function LlmModelConfigModal({
               {t("ui.model.reset")}
             </Button>
           )}
-          <Button
-            variant="accent"
-            onClick={isNew ? onSave : onClose}
-            disabled={saving || (isNew && (!entry.id.trim() || !entry.name?.trim()))}
-          >
-            {t(isNew ? "ui.models.save" : "ui.models.done")}
-          </Button>
+          {isNew && onAdd && (
+            <ModelAddActions
+              onAdd={onAdd}
+              disabled={saving || test.testing || !entry.id.trim() || !entry.name?.trim()}
+            />
+          )}
+          {!isNew && onSetDefault && (
+            <div className="ml-auto">
+              <DefaultAction
+                current={isCurrent}
+                onSelect={onSetDefault}
+                disabled={saving || test.testing}
+                label={t("ui.models.use_model")}
+                variant="accent"
+              />
+            </div>
+          )}
         </>
       }
     >

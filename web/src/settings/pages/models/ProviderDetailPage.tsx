@@ -35,6 +35,7 @@ import { renderControl } from "@/settings/components/models/FieldControl";
 import {
   AsrModelConfigModal,
   LlmModelConfigModal,
+  ModelAddActions,
 } from "@/settings/components/models/ModelConfigModal";
 import { SegmentedControl } from "@/settings/components/SegmentedControl";
 import { Toast, useToast } from "@/settings/components/Toast";
@@ -140,7 +141,12 @@ export function ProviderDetailPage({
   const [modelModal, setModelModal] = useState<ModelModalState>(null);
   const [addModelOpen, setAddModelOpen] = useState(false);
   const [newModel, setNewModel] = useState<LlmModelEntry | null>(null);
-  const [newAsrModel, setNewAsrModel] = useState<{ slug: string; name: string } | null>(null);
+  const [newAsrModel, setNewAsrModel] = useState<{
+    slug: string;
+    name: string;
+    language: string;
+    temperature: string;
+  } | null>(null);
   const [savingModel, setSavingModel] = useState(false);
   const [removeProviderOpen, setRemoveProviderOpen] = useState(false);
   const [remoteModels, setRemoteModels] = useState<Array<{ id: string; name?: string }>>([]);
@@ -252,8 +258,7 @@ export function ProviderDetailPage({
     return save(withLlmModels(config, provider.id, entries, models));
   };
 
-  /** Add an online-catalog ASR model (slug from the catalog or manual input),
-   * then reopen the config modal for the fresh registry entry. */
+  /** Catalog additions still open the saved model's configuration. */
   const addAsrModelFlow = async (slug: string, displayName?: string) => {
     const cleanName = displayName?.trim() || slug;
     try {
@@ -826,9 +831,11 @@ export function ProviderDetailPage({
               ),
             showToast,
           }}
-          onClose={() => setNewModel(null)}
+          onClose={() => {
+            if (!savingModel) setNewModel(null);
+          }}
           onChange={setNewModel}
-          onSave={() => {
+          onAdd={(useModel) => {
             const id = newModelId;
             const name = newModel.name?.trim();
             if (!id || !name || savingModel) return;
@@ -836,67 +843,111 @@ export function ProviderDetailPage({
               showToast(t("ui.models.duplicate_model"), "error");
               return;
             }
+            const next = withLlmModels(
+              config,
+              provider.id,
+              [...llmModels.map(toEntry), { ...newModel, id, name }],
+              models,
+            );
             setSavingModel(true);
-            void changeLlmModels([...llmModels.map(toEntry), { ...newModel, id, name }])
+            void save(useModel ? withDefaultLlmModel(next, provider.id, id) : next)
               .then((success) => {
-                if (success) {
-                  setNewModel(null);
-                  setModelModal({ kind: "llm", entryId: id });
-                }
+                if (success) setNewModel(null);
               })
               .finally(() => setSavingModel(false));
           }}
         />
       )}
 
-      {/* New custom ASR model (online catalog provider): slug + name */}
       {newAsrModel && (
-        <Modal open onClose={() => setNewAsrModel(null)} title={t("ui.models.add_model_custom")}>
-          <div className="space-y-3">
-            <div>
-              <label className="text-xs text-text-muted" htmlFor="new-asr-slug">
-                {t("ui.models.model_id")}
-              </label>
-              <Input
-                id="new-asr-slug"
-                className="mt-1 w-full"
-                placeholder="openai/whisper-large-v3"
-                value={newAsrModel.slug}
-                onChange={(v) => setNewAsrModel({ ...newAsrModel, slug: v })}
-              />
-            </div>
-            <div>
-              <label className="text-xs text-text-muted" htmlFor="new-asr-name">
-                {t("ui.models.model_name")}
-              </label>
-              <Input
-                id="new-asr-name"
-                className="mt-1 w-full"
-                value={newAsrModel.name}
-                onChange={(v) => setNewAsrModel({ ...newAsrModel, name: v })}
-              />
-            </div>
-            <div className="flex justify-end">
-              <Button
-                variant="accent"
-                disabled={savingModel || !newAsrModel.slug.trim()}
-                onClick={() => {
-                  const slug = newAsrModel.slug.trim();
-                  const name = newAsrModel.name.trim() || slug;
-                  if (asrModels.some((v) => asrModelSlug(v) === slug)) {
-                    showToast(t("ui.models.duplicate_model"), "error");
-                    return;
-                  }
-                  setSavingModel(true);
-                  void addAsrModelFlow(slug, name)
-                    .then(() => setNewAsrModel(null))
-                    .finally(() => setSavingModel(false));
-                }}
-              >
-                {t("ui.models.save")}
-              </Button>
-            </div>
-          </div>
+        <Modal
+          open
+          onClose={() => {
+            if (!savingModel) setNewAsrModel(null);
+          }}
+          title={t("ui.models.add_model_custom")}
+          footer={
+            <ModelAddActions
+              disabled={savingModel || !newAsrModel.slug.trim()}
+              onAdd={(useModel) => {
+                const slug = newAsrModel.slug.trim();
+                if (asrModels.some((model) => asrModelSlug(model) === slug)) {
+                  showToast(t("ui.models.duplicate_model"), "error");
+                  return;
+                }
+                const language = newAsrModel.language.trim() || undefined;
+                const temperature = newAsrModel.temperature.trim()
+                  ? Number(newAsrModel.temperature)
+                  : undefined;
+                setSavingModel(true);
+                void addAsrModel(provider.id, slug, newAsrModel.name.trim() || slug, {
+                  useModel,
+                  language,
+                  temperature,
+                })
+                  .then(async () => {
+                    await Promise.all([onRegistryChange(), refresh()]);
+                    setNewAsrModel(null);
+                  })
+                  .catch((error) => showToast(errText(error), "error"))
+                  .finally(() => setSavingModel(false));
+              }}
+            />
+          }
+        >
+          <SectionItemList>
+            <SectionItem
+              title={t("ui.models.model_id")}
+              action={
+                <Input
+                  aria-label={t("ui.models.model_id")}
+                  className="w-full"
+                  placeholder="openai/whisper-large-v3"
+                  value={newAsrModel.slug}
+                  onChange={(slug) => setNewAsrModel({ ...newAsrModel, slug })}
+                />
+              }
+            />
+            <SectionItem
+              title={t("ui.models.model_name")}
+              action={
+                <Input
+                  aria-label={t("ui.models.model_name")}
+                  className="w-full"
+                  value={newAsrModel.name}
+                  onChange={(name) => setNewAsrModel({ ...newAsrModel, name })}
+                />
+              }
+            />
+            <SectionItem
+              title={t("field.language")}
+              tooltip={t("ui.models.openrouter_language_hint")}
+              action={
+                <Input
+                  aria-label={t("field.language")}
+                  className="w-full"
+                  value={newAsrModel.language}
+                  onChange={(language) => setNewAsrModel({ ...newAsrModel, language })}
+                />
+              }
+            />
+            <SectionItem
+              title={t("field.temperature")}
+              action={
+                <Input
+                  aria-label={t("field.temperature")}
+                  className="w-full"
+                  type="number"
+                  min={0}
+                  max={1}
+                  step={0.1}
+                  placeholder="0"
+                  value={newAsrModel.temperature}
+                  onChange={(temperature) => setNewAsrModel({ ...newAsrModel, temperature })}
+                />
+              }
+            />
+          </SectionItemList>
         </Modal>
       )}
 
@@ -918,7 +969,7 @@ export function ProviderDetailPage({
             : undefined
         }
         onCreateCustom={() => {
-          if (tab === "asr") setNewAsrModel({ slug: "", name: "" });
+          if (tab === "asr") setNewAsrModel({ slug: "", name: "", language: "", temperature: "" });
           else setNewModel({ id: "", name: "" });
         }}
         onRestorePreset={(modelId) => {

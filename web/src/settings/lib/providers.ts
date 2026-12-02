@@ -478,8 +478,13 @@ export function withLlmModels(
   migrateCustomProvider(llm, providerId);
   const providerCfg = llmProviderConfig(llm, providerId);
   const updated: Rec = { ...llm, [providerId]: { ...providerCfg, models: entries } };
-  if (selected && entries.some((entry) => entry.id === selected.id))
+  if (active && !selected && entries.length > 0) {
+    // The first addition must not become the active provider's fallback.
+    updated.provider = "";
+    updated.default_model = "";
+  } else if (selected && entries.some((entry) => entry.id === selected.id)) {
     updated.default_model = selected.id;
+  }
   next.llm = updated;
   return next;
 }

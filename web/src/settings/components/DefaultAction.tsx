@@ -15,17 +15,21 @@ export function DefaultAction({
   current,
   onSelect,
   disabled,
+  label,
+  variant = "ghost",
 }: {
   current?: boolean;
   onSelect: () => void;
   disabled?: boolean;
+  label?: string;
+  variant?: "ghost" | "accent";
 }) {
   const { t } = useTranslation();
   return current ? (
     <CurrentUsageBadge />
   ) : (
-    <Button variant="ghost" disabled={disabled} onClick={onSelect}>
-      {t("ui.models.set_default")}
+    <Button variant={variant} disabled={disabled} onClick={onSelect}>
+      {label ?? t("ui.models.set_default")}
     </Button>
   );
 }

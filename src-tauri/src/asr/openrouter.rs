@@ -401,6 +401,19 @@ fn config_invalid(field: &str) -> AppError {
     AppError::new(AppErrorCode::AsrConfigFieldInvalid).with_param("field", field)
 }
 
+pub(crate) fn validate_transcription_options(
+    language: &str,
+    temperature: f64,
+) -> Result<(), AppError> {
+    if !language.trim().is_empty() && normalized_language(language).is_none() {
+        return Err(config_invalid("language"));
+    }
+    if !(0.0..=1.0).contains(&temperature) {
+        return Err(config_invalid("temperature"));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl AsrEngine for OpenRouterEngine {
     async fn create_session(
@@ -419,14 +432,7 @@ impl AsrEngine for OpenRouterEngine {
         if !(url.starts_with("http://") || url.starts_with("https://")) || url.contains("{}") {
             return Err(config_invalid("url"));
         }
-        if !self.config.language.trim().is_empty()
-            && normalized_language(&self.config.language).is_none()
-        {
-            return Err(config_invalid("language"));
-        }
-        if !(0.0..=1.0).contains(&self.config.temperature) || !self.config.temperature.is_finite() {
-            return Err(config_invalid("temperature"));
-        }
+        validate_transcription_options(&self.config.language, self.config.temperature)?;
 
         let (event_tx, event_rx) = mpsc::unbounded_channel::<AsrEvent>();
         let session = OpenRouterSession {

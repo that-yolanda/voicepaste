@@ -44,12 +44,12 @@ const defaults = {
   ...registry.defaults.asr,
   vad: { ...registry.defaults.vad, threshold: 0.7 },
 } as AsrDefaults;
-function detailNode(provider: RegistryProvider) {
+function detailNode(provider: RegistryProvider, registryModels = models) {
   return (
     <ProviderDetailPage
       provider={provider}
       providers={providers}
-      models={models}
+      models={registryModels}
       asrDefaults={defaults}
       downloaded={[vad.id]}
       downloadProgress={{}}
@@ -80,6 +80,8 @@ beforeEach(() => {
   mocks.refresh.mockResolvedValue(undefined);
   mocks.listModels.mockReset();
   mocks.listModels.mockResolvedValue({ data: [{ id: "model-a" }] });
+  mocks.addAsrModel.mockReset();
+  mocks.registryChange.mockReset();
   mocks.testModel.mockResolvedValue({ output: "Hello", elapsed_ms: 1000 });
   mocks.cancelTest.mockResolvedValue(undefined);
 });
@@ -103,24 +105,82 @@ test("refreshes settings when the OpenRouter catalog clears the selected model",
   await waitFor(() => expect(mocks.refresh).toHaveBeenCalledOnce());
 });
 
-test("model header sets both LLM provider and model without a close icon", () => {
+test.each([
+  { button: "添加模型", useModel: false },
+  { button: "添加并使用模型", useModel: true },
+])("manual ASR $button saves the draft and returns to the list", async ({ button, useModel }) => {
+  const openrouter = providers.find((p) => p.id === "openrouter") as RegistryProvider;
+  const added: RegistryModel = {
+    id: "openrouter-vendor-new",
+    category: "asr",
+    provider: "openrouter",
+    type: "online",
+    name: "New ASR",
+    custom: true,
+    default_config: { model: "vendor/new" },
+  };
+  mocks.config.audio = { provider: "doubao-streaming" };
+  mocks.listAsrModels.mockResolvedValue({ data: [] });
+  const view = detail(openrouter);
+  mocks.addAsrModel.mockImplementation(async () => {
+    if (useModel) mocks.config.audio = { provider: added.id };
+    return { ok: true, id: added.id };
+  });
+  mocks.registryChange.mockImplementation(async () => {
+    view.rerender(detailNode(openrouter, [...models, added]));
+    return [...models, added];
+  });
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  fireEvent.click(screen.getByRole("button", { name: "添加自定义模型" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Model ID" }), {
+    target: { value: "vendor/new" },
+  });
+  fireEvent.change(screen.getByRole("textbox", { name: "显示名称" }), {
+    target: { value: "New ASR" },
+  });
+  fireEvent.change(screen.getByRole("textbox", { name: "语言" }), { target: { value: "en" } });
+  fireEvent.change(screen.getByRole("spinbutton", { name: "采样温度" }), {
+    target: { value: "0.4" },
+  });
+  const action = within(screen.getByRole("dialog")).getByRole("button", { name: button });
+  if (!useModel) {
+    mocks.addAsrModel.mockRejectedValueOnce("Cannot add model");
+    fireEvent.click(action);
+    expect(await screen.findByText("Cannot add model")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Model ID" })).toHaveValue("vendor/new");
+    expect(mocks.registryChange).not.toHaveBeenCalled();
+  }
+  fireEvent.click(action);
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(mocks.addAsrModel).toHaveBeenCalledWith("openrouter", "vendor/new", "New ASR", {
+    useModel,
+    language: "en",
+    temperature: 0.4,
+  });
+  expect(screen.getByRole("button", { name: "配置 New ASR" })).toBeInTheDocument();
+  expect(!!screen.queryByText("当前使用")).toBe(useModel);
+});
+
+test("the model footer can set the LLM provider and model without another save", () => {
   mocks.config.llm = { provider: "deepseek", bytedance: { models: [{ id: "chosen" }] } };
   detail(bytedance);
   fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
   fireEvent.click(screen.getByRole("button", { name: "配置 chosen" }));
   const dialog = within(screen.getByRole("dialog"));
-  expect(dialog.queryByRole("button", { name: "Close modal" })).not.toBeInTheDocument();
-  expect(
-    dialog
-      .getByRole("button", { name: "移除" })
-      .compareDocumentPosition(dialog.getByRole("button", { name: "设为默认" })) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
-  fireEvent.click(dialog.getByRole("button", { name: "设为默认" }));
+  expect(dialog.queryByRole("button", { name: /关闭|close/i })).not.toBeInTheDocument();
+  const reset = dialog.getByRole("button", { name: "恢复默认" });
+  const useModel = dialog.getByRole("button", { name: "使用模型" });
+  expect(reset.previousElementSibling).toBe(dialog.getByRole("button", { name: "测试" }));
+  expect(reset.parentElement).toContainElement(useModel);
+  expect(dialog.queryByRole("button", { name: "保存" })).not.toBeInTheDocument();
+  fireEvent.click(useModel);
   expect(mocks.save.mock.calls.at(-1)?.[0].llm).toMatchObject({
     provider: "bytedance",
     default_model: "chosen",
   });
+  fireEvent.click(screen.getByRole("button", { name: "Close modal" }));
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(mocks.save).toHaveBeenCalledOnce();
 });
 
 test("model ID help opens a toast and redundant model hints are absent", () => {
@@ -157,7 +217,7 @@ test("ASR can be selected in its dialog while undownloaded models cannot be sele
   mocks.config.audio = { provider: "elevenlabs-realtime", models: ["doubao-streaming"] };
   detail(bytedance);
   fireEvent.click(screen.getByRole("button", { name: /配置 豆包/ }));
-  fireEvent.click(screen.getByRole("button", { name: "设为默认" }));
+  fireEvent.click(screen.getByRole("button", { name: "使用模型" }));
   expect(mocks.save.mock.calls.at(-1)?.[0].audio.provider).toBe("doubao-streaming");
   cleanup();
   const model = models.find(
@@ -185,7 +245,7 @@ test("ASR can be selected in its dialog while undownloaded models cannot be sele
       }}
     />,
   );
-  expect(screen.getByRole("button", { name: "设为默认" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "使用模型" })).toBeDisabled();
   expect(screen.getByRole("button", { name: "测试" })).toBeDisabled();
 });
 
@@ -251,7 +311,7 @@ test("closing a model dialog cancels its pending test and ignores late results",
   expect(dialog.getByText("当前使用")).toHaveClass("text-accent");
   fireEvent.click(screen.getByRole("button", { name: "测试" }));
   expect(screen.getByRole("button", { name: "测试中…" })).toBeDisabled();
-  fireEvent.click(screen.getByRole("button", { name: "保存" }));
+  fireEvent.keyDown(window, { key: "Escape" });
   expect(mocks.cancelTest).toHaveBeenCalledWith(mocks.testModel.mock.calls.at(-1)?.[4]);
   finish({ output: "late", elapsed_ms: 1000 });
   await waitFor(() => expect(screen.queryByText("late")).not.toBeInTheDocument());
@@ -332,14 +392,15 @@ test("custom model is saved only after configuration and duplicate IDs are rejec
   expect(
     within(screen.getByRole("dialog")).queryByRole("button", { name: "移除" }),
   ).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "保存" })).toBeDisabled();
+  const add = within(screen.getByRole("dialog")).getByRole("button", { name: "添加模型" });
+  expect(add).toBeDisabled();
   fireEvent.change(screen.getByRole("textbox", { name: "显示名称" }), {
     target: { value: "Test model" },
   });
   fireEvent.change(screen.getByRole("textbox", { name: "Model ID" }), {
     target: { value: "existing" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "保存" }));
+  fireEvent.click(add);
   expect(await screen.findByText("该模型 ID 已添加")).toBeInTheDocument();
   expect(mocks.save).not.toHaveBeenCalled();
   fireEvent.change(screen.getByRole("textbox", { name: "Model ID" }), {
@@ -377,8 +438,10 @@ test("custom model is saved only after configuration and duplicate IDs are rejec
     expect.any(String),
   );
   expect(mocks.save).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: "保存" }));
-  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(1));
+  fireEvent.click(add);
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(mocks.save).toHaveBeenCalledOnce();
+  expect(mocks.save.mock.calls[0][0].llm.default_model).toBe("existing");
   expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
     { id: "existing" },
     {
@@ -387,6 +450,50 @@ test("custom model is saved only after configuration and duplicate IDs are rejec
       params: { temperature: 0.5, reasoning_enabled: true },
     },
   ]);
+});
+
+test.each([
+  { button: "添加模型", provider: "", selected: "" },
+  { button: "添加并使用模型", provider: "bytedance", selected: "new-model" },
+])("manual LLM $button applies only the requested selection", async ({
+  button,
+  provider,
+  selected,
+}) => {
+  mocks.config.llm = { provider: "bytedance", bytedance: { models: [] } };
+  const view = detail(bytedance);
+  mocks.save.mockImplementation(async (next) => {
+    mocks.config = next;
+  });
+  mocks.refresh.mockImplementation(async () => view.rerender(detailNode(bytedance)));
+  fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  fireEvent.click(screen.getByRole("button", { name: "添加自定义模型" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Model ID" }), {
+    target: { value: "new-model" },
+  });
+  fireEvent.change(screen.getByRole("textbox", { name: "显示名称" }), {
+    target: { value: "New LLM" },
+  });
+  const form = within(screen.getByRole("dialog"));
+  if (!selected) {
+    mocks.save.mockRejectedValueOnce("Cannot save model");
+    fireEvent.click(form.getByRole("button", { name: "添加并使用模型" }));
+    expect(await screen.findByText("Cannot save model")).toBeInTheDocument();
+  }
+  fireEvent.click(form.getByRole("button", { name: button }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(mocks.save).toHaveBeenCalledTimes(selected ? 1 : 2);
+  expect(mocks.save.mock.calls.at(-1)?.[0].llm).toMatchObject({
+    provider,
+    default_model: selected,
+    bytedance: { models: [{ id: "new-model", name: "New LLM" }] },
+  });
+  expect(!!screen.queryByText("当前使用")).toBe(!!selected);
+  fireEvent.click(screen.getByRole("button", { name: "配置 New LLM" }));
+  const edit = within(screen.getByRole("dialog"));
+  expect(edit.queryByRole("button", { name: button })).not.toBeInTheDocument();
+  expect(!!edit.queryByRole("button", { name: "使用模型" })).toBe(!selected);
 });
 
 test("closing a new custom model discards its draft", async () => {
@@ -661,8 +768,7 @@ test("provider help follows the selected capability", () => {
 test.each([
   "speech",
   "language",
-  "custom",
-])("adding a %s model opens its saved configuration for testing", async (kind) => {
+])("adding a %s catalog model opens its saved configuration for testing", async (kind) => {
   mocks.config.llm = { provider: "deepseek", bytedance: { models: [] } };
   const view = detail(bytedance);
   mocks.save.mockImplementation(async (next) => {
@@ -676,21 +782,11 @@ test.each([
   const speechModel = models.find(
     (model) => model.provider === "bytedance" && model.category === "asr",
   ) as RegistryModel;
-  const expectedId =
-    kind === "speech" ? speechModel.id : kind === "language" ? "model-a" : "my-model";
+  const expectedId = kind === "speech" ? speechModel.id : "model-a";
   if (kind === "speech") {
     fireEvent.click(screen.getByRole("button", { name: new RegExp(speechModel.name) }));
-  } else if (kind === "language") {
-    fireEvent.click(await screen.findByRole("button", { name: "model-a" }));
   } else {
-    fireEvent.click(screen.getByRole("button", { name: "添加自定义模型" }));
-    fireEvent.change(screen.getByRole("textbox", { name: "显示名称" }), {
-      target: { value: "My model" },
-    });
-    fireEvent.change(screen.getByRole("textbox", { name: "Model ID" }), {
-      target: { value: expectedId },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    fireEvent.click(await screen.findByRole("button", { name: "model-a" }));
   }
   await waitFor(() => expect(screen.getByRole("button", { name: "测试" })).toBeInTheDocument());
   expect(screen.getByRole("heading", { name: "模型配置" })).toBeInTheDocument();
@@ -704,8 +800,8 @@ test.each([
       expect.any(String),
     ),
   );
-  const select = screen.getByRole("button", { name: "设为默认" });
+  const select = screen.getByRole("button", { name: "使用模型" });
   fireEvent.click(select);
-  await waitFor(() => expect(screen.queryByRole("button", { name: "设为默认" })).toBeNull());
+  await waitFor(() => expect(screen.queryByRole("button", { name: "使用模型" })).toBeNull());
   expect(within(screen.getByRole("dialog")).getByText("当前使用")).toBeInTheDocument();
 });
