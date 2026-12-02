@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/settings/components/Button";
-import type { HomeSetupTarget } from "@/settings/components/HomeSetupCard";
+import type { HomeSetupTarget } from "@/settings/components/HomeSetupCheck";
 import { HomeSkeleton } from "@/settings/components/Skeleton";
 import { Toast } from "@/settings/components/Toast";
 import { useFeedback } from "@/settings/hooks/useFeedback";
@@ -56,7 +56,7 @@ function SettingsShell() {
     const page = pageScroll.current;
     if (!page) return;
     page.scrollTop = 0;
-    if (!setupTarget) return;
+    if (setupTarget !== "microphone" && setupTarget !== "accessibility") return;
     const target = page.querySelector<HTMLElement>(`[data-tour="${setupTarget}"]`);
     target?.scrollIntoView?.({ block: "nearest" });
     target?.focus({ preventScroll: true });
@@ -112,7 +112,6 @@ function SettingsShell() {
                         );
                         setSetupTarget(target);
                       }}
-                      onOpenGuide={() => void onboarding.start()}
                     />
                   )}
                   {section === "app" && <AppSettingsPage />}
@@ -122,7 +121,15 @@ function SettingsShell() {
                     </div>
                   )}
                   {section === "hotkey" && <HotkeyPage />}
-                  {section === "models" && <ModelServicesPage />}
+                  {section === "models" && (
+                    <ModelServicesPage
+                      setupTarget={
+                        setupTarget !== "microphone" && setupTarget !== "accessibility"
+                          ? setupTarget
+                          : null
+                      }
+                    />
+                  )}
                   {visited.includes("hotwords") && (
                     <div hidden={section !== "hotwords"}>
                       <HotwordsPage />

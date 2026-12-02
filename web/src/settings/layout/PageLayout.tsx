@@ -19,13 +19,23 @@
  */
 
 import { ChevronRight, Info } from "lucide-react";
-import { type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode, useId } from "react";
+import {
+  type ButtonHTMLAttributes,
+  type HTMLAttributes,
+  type ReactNode,
+  type Ref,
+  useId,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { Collapse } from "@/settings/components/Collapse";
 import { Tooltip } from "@/settings/components/Tooltip";
 
-export function PageLayout({ children }: { children: ReactNode }) {
-  return <div className="space-y-4">{children}</div>;
+export function PageLayout({ children, ref }: { children: ReactNode; ref?: Ref<HTMLDivElement> }) {
+  return (
+    <div ref={ref} className="space-y-4">
+      {children}
+    </div>
+  );
 }
 
 /* ---------- PageContent — free-form content area ---------- */

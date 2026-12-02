@@ -400,26 +400,30 @@
     },
     "home": {
       "setup": {
-        "title": "完成语音输入配置",
+        "title": "配置检查",
+        "progress_label_known": "配置检查，已完成 {{complete}} 项，共 {{total}} 项",
+        "progress_label_unknown": "配置检查",
+        "remaining": "还有 {{count}} 项未配置",
+        "optional_only": "还有 1 项可选配置",
         "microphone": {
-          "title": "麦克风权限待开启",
-          "description": "开启麦克风权限后，即可录制语音。",
-          "action": "设置麦克风权限"
+          "title": "麦克风权限未开启",
+          "action": "去授权"
         },
         "accessibility": {
-          "title": "辅助功能权限待开启",
-          "description": "开启辅助功能权限后，即可将文字粘贴到其他应用。",
-          "action": "设置辅助功能权限"
+          "title": "辅助功能权限未开启",
+          "action": "去授权"
         },
         "asr": {
-          "title": "待配置语音识别模型",
-          "description": "选择在线模型，或下载并选择本地模型，即可将语音转为文字。",
-          "action": "配置语音识别模型"
+          "title": "未选择语音识别模型",
+          "action": "选模型"
+        },
+        "download": {
+          "title": "{{model}} 未下载",
+          "action": "去下载"
         },
         "llm": {
-          "title": "启用润色和翻译",
-          "description": "按需选择大语言模型，即可使用润色和翻译。",
-          "action": "选择大语言模型"
+          "title": "文本润色模型未配置 · 可选",
+          "action": "去配置"
         }
       },
       "greeting": {

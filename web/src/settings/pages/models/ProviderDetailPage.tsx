@@ -501,10 +501,11 @@ export function ProviderDetailPage({
             className="pointer-events-none relative shrink-0 text-text-muted"
           />
         ) : (
-          <span className="relative">
+          <span className="relative" data-download-model={model.id}>
             <Button
               variant="accent"
               disabled={isDownloading(model.id)}
+              className="focus:ring-2 focus:ring-accent"
               onClick={() => void downloadModel(model.id)}
             >
               {isDownloading(model.id) ? (

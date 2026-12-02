@@ -1,7 +1,7 @@
 /** Default model pickers, inline provider editors and expandable provider catalog. */
 
 import { ChevronDown, ChevronRight, Globe, Laptop, Plus, Settings } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { errText } from "@/i18n/errText";
 import {
@@ -15,6 +15,7 @@ import {
 import { Badge } from "@/settings/components/Badge";
 import { Button } from "@/settings/components/Button";
 import { Collapse } from "@/settings/components/Collapse";
+import type { ModelSetupTarget } from "@/settings/components/HomeSetupCheck";
 import { ProviderIcon } from "@/settings/components/models/ProviderIcon";
 import { Select } from "@/settings/components/Select";
 import { Skeleton } from "@/settings/components/Skeleton";
@@ -52,7 +53,7 @@ type Config = Record<string, unknown>;
 
 const ASR_DEFAULTS_ID = "asr_defaults";
 
-export function ModelServicesPage() {
+export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTarget | null }) {
   const { t, i18n } = useTranslation();
   const { settings, refresh } = useSettings();
   const { toast, showToast } = useToast();
@@ -69,7 +70,9 @@ export function ModelServicesPage() {
   const [downloadProgress, setDownloadProgress] = useState<Record<string, ModelDownloadProgress>>(
     {},
   );
-  const [detailProviderId, setDetailProviderId] = useState<string | null>(null);
+  const [detailProviderId, setDetailProviderId] = useState<string | null>(
+    typeof setupTarget === "object" ? (setupTarget?.providerId ?? null) : null,
+  );
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [addingProvider, setAddingProvider] = useState<string | null>(null);
   const [customConfigOpen, setCustomConfigOpen] = useState(false);
@@ -180,6 +183,31 @@ export function ModelServicesPage() {
   const activeAsrId = activeAsrModelId(config);
   const defaultLlm = activeLlmSelection(asRecord(config.llm), llmCandidates, models);
 
+  const pageRef = useRef<HTMLDivElement>(null);
+  const focusedSetupTarget = useRef<ModelSetupTarget | null>(null);
+  const modelsLoading = registryLoading || downloadsLoading || defaultsLoading;
+  const setupModelId = typeof setupTarget === "object" ? setupTarget?.modelId : undefined;
+  const setupPicker =
+    setupTarget === "models-default-llm" ? "models-default-llm" : "models-default-asr";
+
+  useLayoutEffect(() => {
+    const page = pageRef.current;
+    if (!page || !setupTarget || modelsLoading || focusedSetupTarget.current === setupTarget)
+      return;
+    const downloadRow = setupModelId
+      ? Array.from(page.querySelectorAll<HTMLElement>("[data-download-model]")).find(
+          (row) => row.dataset.downloadModel === setupModelId,
+        )
+      : undefined;
+    const download = downloadRow?.querySelector<HTMLButtonElement>("button:not(:disabled)");
+    const picker = page.querySelector<HTMLSelectElement>(`[data-tour="${setupPicker}"] select`);
+    const control = download ?? picker;
+    if (!control) return;
+    focusedSetupTarget.current = setupTarget;
+    control.scrollIntoView?.({ block: "nearest" });
+    control.focus({ preventScroll: true });
+  }, [setupTarget, modelsLoading, setupModelId, setupPicker]);
+
   /* ---------- asr_defaults writers (CustomConfigModal) ---------- */
 
   const saveAsrDefaults = useCallback(
@@ -202,13 +230,13 @@ export function ModelServicesPage() {
   );
 
   return (
-    <PageLayout>
+    <PageLayout ref={pageRef}>
       {/* 当前使用 */}
       <Section aria-label={t("ui.models.current_models")} data-tour="models-defaults">
         <SectionContent>
           <SectionItemList>
             <DefaultsRow
-              disabled={registryLoading || downloadsLoading || defaultsLoading}
+              disabled={modelsLoading}
               tourTarget="models-default-asr"
               label={t("ui.models.tab_asr")}
               value={activeAsrId}
@@ -222,7 +250,7 @@ export function ModelServicesPage() {
             />
             <DefaultsRow
               last
-              disabled={registryLoading || downloadsLoading || defaultsLoading}
+              disabled={modelsLoading}
               tourTarget="models-default-llm"
               label={t("ui.models.tab_llm")}
               value={defaultLlm ? `${defaultLlm.provider.id}::${defaultLlm.model.id}` : ""}
@@ -379,7 +407,7 @@ export function ModelServicesPage() {
                       type="button"
                       aria-expanded={catalogOpen}
                       aria-controls="provider-catalog"
-                      className="flex min-h-9 w-full items-center justify-center gap-1 border-t border-border-subtle text-xs text-text-muted hover:bg-fill-hover"
+                      className="flex min-h-9 w-full items-center justify-center gap-1 border-t border-border-subtle text-xs text-text-muted hover:bg-fill-hover focus:ring-2 focus:ring-inset focus:ring-accent"
                       onClick={() => {
                         setCatalogOpen(!catalogOpen);
                         setDetailProviderId(null);
@@ -441,7 +469,11 @@ function DefaultsRow({
       title={label}
       last={last}
       action={
-        <div data-tour={tourTarget} tabIndex={-1} className="w-full">
+        <div
+          data-tour={tourTarget}
+          tabIndex={-1}
+          className="w-full rounded-md focus-within:ring-2 focus-within:ring-accent"
+        >
           <Select
             disabled={disabled}
             aria-label={label}

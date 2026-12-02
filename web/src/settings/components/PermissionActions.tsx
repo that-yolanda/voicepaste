@@ -92,7 +92,7 @@ export function PermissionActions({ microphone }: { microphone: boolean }) {
     <div
       data-tour={microphone ? "microphone" : "accessibility"}
       tabIndex={-1}
-      className="flex flex-wrap items-center justify-end gap-2"
+      className="flex flex-wrap items-center justify-end gap-2 rounded-md focus:ring-2 focus:ring-accent"
     >
       <div
         role="status"

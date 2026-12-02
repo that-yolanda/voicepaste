@@ -322,3 +322,50 @@ test("replaces a failed initial registry read with retry instead of empty model 
   fireEvent.click(within(alert).getByRole("button", { name: "重试" }));
   expect(await screen.findByRole("combobox", { name: "语音识别" })).toBeVisible();
 });
+
+test("opens the provider and focuses the requested download after model data loads", async () => {
+  mocks.downloaded = [];
+  render(<ModelServicesPage setupTarget={{ providerId: "local_asr", modelId: localModel.id }} />);
+  const download = await waitFor(() => {
+    const button = screen
+      .getAllByRole("button", { name: "下载" })
+      .find(
+        (control) =>
+          control.closest<HTMLElement>("[data-download-model]")?.dataset.downloadModel ===
+          localModel.id,
+      );
+    expect(button).toHaveFocus();
+    return button as HTMLElement;
+  });
+  fireEvent.click(download);
+  expect(mocks.downloadModel).toHaveBeenCalledWith(localModel.id);
+});
+
+test.each([
+  ["models-default-asr", "语音识别"],
+  ["models-default-llm", "大语言"],
+] as const)("focuses %s when there are no selectable models", async (setupTarget, label) => {
+  mocks.config = {
+    audio: { provider: "", models: [] },
+    llm: { provider: "" },
+    model_providers: { added: [] },
+  };
+  render(<ModelServicesPage setupTarget={setupTarget} />);
+  const picker = screen.getByRole("combobox", { name: label });
+  await screen.findByRole("button", { name: "添加供应商" });
+  expect(within(picker).getAllByRole("option")).toHaveLength(1);
+  await waitFor(() => expect(picker).toHaveFocus());
+});
+
+test.each([
+  ["models-default-asr", "语音识别"],
+  ["models-default-llm", "大语言"],
+] as const)("waits for %s to be enabled before focusing it", async (setupTarget, label) => {
+  mocks.config = {
+    ...mocks.config,
+    llm: { provider: "bytedance", bytedance: { models: [{ id: "llm-test" }] } },
+  };
+  render(<ModelServicesPage setupTarget={setupTarget} />);
+  const picker = screen.getByRole("combobox", { name: label });
+  await waitFor(() => expect(picker).toHaveFocus());
+});

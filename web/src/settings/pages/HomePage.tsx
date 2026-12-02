@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { getStats } from "@/settings/bridge";
 import { Button } from "@/settings/components/Button";
 import { Heatmap } from "@/settings/components/Heatmap";
-import { HomeSetupCard, type HomeSetupTarget } from "@/settings/components/HomeSetupCard";
+import { HomeSetupCheck, type HomeSetupTarget } from "@/settings/components/HomeSetupCheck";
 import { HistoryList } from "@/settings/components/history/HistoryList";
 import { Skeleton } from "@/settings/components/Skeleton";
 import { PageLayout } from "@/settings/layout/PageLayout";
@@ -44,13 +44,7 @@ interface Stats {
 
 /* ---------- component ---------- */
 
-export function HomePage({
-  onOpenTarget,
-  onOpenGuide,
-}: {
-  onOpenTarget: (target: HomeSetupTarget) => void;
-  onOpenGuide: () => void;
-}) {
+export function HomePage({ onOpenTarget }: { onOpenTarget: (target: HomeSetupTarget) => void }) {
   const { t } = useTranslation();
   const [statsLoading, setStatsLoading] = useState(true);
   const [statsError, setStatsError] = useState(false);
@@ -92,10 +86,10 @@ export function HomePage({
   /* ====== render ====== */
   return (
     <PageLayout>
-      <h1 className="mb-6 text-xl font-semibold tracking-[-0.01em] text-text">
-        {t(greetingKey())}
-      </h1>
-      <HomeSetupCard onOpenTarget={onOpenTarget} onOpenGuide={onOpenGuide} />
+      <header className="relative flex min-h-9 flex-wrap items-center justify-between gap-2">
+        <h1 className="text-xl font-semibold tracking-[-0.01em] text-text">{t(greetingKey())}</h1>
+        <HomeSetupCheck onOpenTarget={onOpenTarget} />
+      </header>
       {/* Achievements */}
       {statsError ? (
         <div role="alert" className="flex items-center justify-between gap-3">

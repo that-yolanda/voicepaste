@@ -400,26 +400,31 @@
     },
     "home": {
       "setup": {
-        "title": "Finish setting up voice input",
+        "title": "Setup check",
+        "progress_label_known": "Setup check, {{complete}} of {{total}} complete",
+        "progress_label_unknown": "Setup check",
+        "remaining_one": "{{count}} item to set up",
+        "remaining_other": "{{count}} items to set up",
+        "optional_only": "1 optional item to set up",
         "microphone": {
           "title": "Microphone access is off",
-          "description": "Allow microphone access to record your voice.",
-          "action": "Microphone settings"
+          "action": "Allow access"
         },
         "accessibility": {
           "title": "Accessibility access is off",
-          "description": "Allow Accessibility access to paste text into other apps.",
-          "action": "Accessibility settings"
+          "action": "Allow access"
         },
         "asr": {
-          "title": "Speech recognition model needed",
-          "description": "Choose a cloud model or download a local model for transcription.",
-          "action": "Set up speech recognition"
+          "title": "No speech recognition model selected",
+          "action": "Choose model"
+        },
+        "download": {
+          "title": "{{model}} isn’t downloaded",
+          "action": "Download"
         },
         "llm": {
-          "title": "Add polishing and translation",
-          "description": "Choose a language model to use these optional features.",
-          "action": "Choose a language model"
+          "title": "No text polishing model · Optional",
+          "action": "Set up"
         }
       },
       "greeting": {
