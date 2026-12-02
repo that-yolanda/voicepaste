@@ -1,12 +1,28 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { Heatmap } from "@/settings/components/Heatmap";
 import { SectionItem } from "@/settings/layout/PageLayout";
 
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+it("updates the heatmap tooltip when moving between cells and closes it on blur", () => {
+  render(<Heatmap dailyCounts={{}} />);
+  const [first, second] = screen.getAllByRole("button", { name: /输入 0 字/ });
+
+  fireEvent.mouseEnter(first);
+  expect(screen.getByRole("tooltip").textContent).toBe(first.getAttribute("aria-label"));
+  fireEvent.mouseLeave(first);
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+  fireEvent.focus(second);
+  expect(screen.getByRole("tooltip").textContent).toBe(second.getAttribute("aria-label"));
+  fireEvent.blur(second);
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
 });
 
 function renderItem() {

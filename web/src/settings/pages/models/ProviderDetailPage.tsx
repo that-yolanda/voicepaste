@@ -46,6 +46,7 @@ import {
   SectionHeader,
   SectionItem,
   SectionItemList,
+  SectionRow,
   SectionRows,
 } from "@/settings/layout/PageLayout";
 import { clonePlain } from "@/settings/lib/clone";
@@ -509,11 +510,11 @@ export function ProviderDetailPage({
       ).name;
     const isCurrent = currentLlm?.id === view.id;
     return (
-      <button
+      <SectionRow
         key={view.id}
-        type="button"
+        variant="compact"
         aria-label={t("ui.models.configure_model", { model: displayName })}
-        className="flex min-h-11 w-full items-center gap-3 border-b border-border-subtle px-3 py-2 text-left last:border-b-0 hover:bg-fill-hover/40"
+        className="border-b border-border-subtle last:border-b-0"
         onClick={() => setModelModal({ kind: "llm", entryId: view.id })}
       >
         <span className="min-w-0 flex-1">
@@ -527,7 +528,7 @@ export function ProviderDetailPage({
           </Badge>
         )}
         <ChevronRight size={15} className="shrink-0 text-text-muted" />
-      </button>
+      </SectionRow>
     );
   };
 

@@ -2,17 +2,15 @@ import { Lightbulb, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { loadBuiltinPrompts, loadPrompts, savePrompts } from "@/settings/bridge";
+import { BuiltinLibraryModal } from "@/settings/components/BuiltinLibraryModal";
 import { Button } from "@/settings/components/Button";
 import { Input } from "@/settings/components/Input";
-import { Modal } from "@/settings/components/Modal";
 import { LibrarySkeleton } from "@/settings/components/Skeleton";
 import { Textarea } from "@/settings/components/Textarea";
 import {
   PageLayout,
-  Section,
   SectionAccordionItem,
   SectionContent,
-  SectionHeader,
   SectionItem,
   SectionRows,
 } from "@/settings/layout/PageLayout";
@@ -228,40 +226,24 @@ function BuiltinPromptsModal({ open, onClose, onAdd }: BuiltinPromptsModalProps)
   }, [open]);
 
   return (
-    <Modal open={open} onClose={onClose} title={t("ui.library.templates")}>
-      <div className="space-y-3 overscroll-y-auto">
-        {items.length === 0 ? (
-          <p className="text-text-muted">{t("ui.llm.no_builtin")}</p>
-        ) : (
-          items.map((item) => {
-            const preview = item.prompt || t("ui.llm.empty_content");
-            return (
-              <Section key={item.id}>
-                <SectionHeader
-                  title={item.title || t("ui.llm.untitled")}
-                  action={
-                    <Button
-                      variant="accent"
-                      onClick={() => {
-                        onAdd(cloneBuiltinPrompt(item));
-                        onClose();
-                      }}
-                    >
-                      {t("ui.library.add")}
-                    </Button>
-                  }
-                />
-                <SectionContent>
-                  <p className="text-xs text-text-muted whitespace-pre-wrap">
-                    {preview.slice(0, 80)}
-                    {preview.length > 80 ? "…" : ""}
-                  </p>
-                </SectionContent>
-              </Section>
-            );
-          })
-        )}
-      </div>
-    </Modal>
+    <BuiltinLibraryModal
+      open={open}
+      onClose={onClose}
+      emptyMessage={t("ui.llm.no_builtin")}
+      entries={items.map((item) => {
+        const preview = item.prompt || t("ui.llm.empty_content");
+        return {
+          id: item.id,
+          title: item.title || t("ui.llm.untitled"),
+          preview: (
+            <p className="text-xs text-text-muted whitespace-pre-wrap">
+              {preview.slice(0, 80)}
+              {preview.length > 80 ? "…" : ""}
+            </p>
+          ),
+          onAdd: () => onAdd(cloneBuiltinPrompt(item)),
+        };
+      })}
+    />
   );
 }

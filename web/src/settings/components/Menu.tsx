@@ -125,7 +125,7 @@ export function Menu({ anchor, label, sections, onClose }: MenuProps) {
       onBlur={(event) => {
         if (!inside(ref.current, anchor, event.relatedTarget)) onClose();
       }}
-      className="fixed z-50 max-h-[calc(100vh-16px)] min-w-40 max-w-64 overflow-y-auto rounded-lg border border-border bg-surface-card p-1 shadow-lg"
+      className="fixed z-50 max-h-[calc(100vh-16px)] min-w-40 max-w-64 overflow-y-auto rounded-lg border border-border bg-surface-solid p-1 shadow-lg"
       style={pos ? { top: pos.top, left: pos.left } : { visibility: "hidden" }}
     >
       {sections.map((items, index) => {

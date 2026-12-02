@@ -1,6 +1,6 @@
-import { useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { TooltipPanel } from "@/settings/components/Tooltip";
 import { Section, SectionContent, SectionHeader } from "@/settings/layout/PageLayout";
 
 /* ---------- constants ---------- */
@@ -47,28 +47,7 @@ export function Heatmap({ dailyCounts, loading = false }: HeatmapProps) {
   const monthFormat = new Intl.DateTimeFormat(locale, { month: "short" });
   const weekdayFormat = new Intl.DateTimeFormat(locale, { weekday: "narrow" });
   const dateFormat = new Intl.DateTimeFormat(locale, { dateStyle: "long" });
-  const tooltipRef = useRef<HTMLDivElement>(null);
-  const [hovered, setHovered] = useState<{ text: string; rect: DOMRect } | null>(null);
-  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
-
-  useLayoutEffect(() => {
-    if (!hovered || !tooltipRef.current) return;
-    const tooltip = tooltipRef.current.getBoundingClientRect();
-    const margin = 8;
-    const below = hovered.rect.bottom + margin;
-    setPosition({
-      left: Math.max(
-        margin,
-        Math.min(hovered.rect.left, window.innerWidth - tooltip.width - margin),
-      ),
-      top: Math.max(
-        margin,
-        below + tooltip.height <= window.innerHeight - margin
-          ? below
-          : hovered.rect.top - tooltip.height - margin,
-      ),
-    });
-  }, [hovered]);
+  const [hovered, setHovered] = useState<{ text: string; anchor: HTMLElement } | null>(null);
 
   const now = new Date();
   const start = new Date(now);
@@ -162,10 +141,7 @@ export function Heatmap({ dailyCounts, loading = false }: HeatmapProps) {
                   date: dateFormat.format(c.date),
                   count: c.count.toLocaleString(locale),
                 });
-                const show = (element: HTMLElement) => {
-                  setPosition(null);
-                  setHovered({ text, rect: element.getBoundingClientRect() });
-                };
+                const show = (anchor: HTMLElement) => setHovered({ text, anchor });
                 return (
                   <button
                     key={c.key}
@@ -184,22 +160,11 @@ export function Heatmap({ dailyCounts, loading = false }: HeatmapProps) {
           </div>
         </div>
       </SectionContent>
-      {hovered &&
-        createPortal(
-          <div
-            ref={tooltipRef}
-            role="tooltip"
-            className="pointer-events-none fixed z-50 whitespace-pre rounded-lg border border-border bg-surface-card px-3 py-2 text-xs text-text shadow-lg"
-            style={{
-              left: position?.left ?? 0,
-              top: position?.top ?? 0,
-              visibility: position ? "visible" : "hidden",
-            }}
-          >
-            {hovered.text}
-          </div>,
-          document.body,
-        )}
+      {hovered && (
+        <TooltipPanel anchor={hovered.anchor} className="pointer-events-none whitespace-pre">
+          {hovered.text}
+        </TooltipPanel>
+      )}
     </Section>
   );
 }

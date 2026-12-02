@@ -3,17 +3,16 @@ import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { loadBuiltinHotwords, loadHotwords, saveHotwords } from "@/settings/bridge";
 import { Badge } from "@/settings/components/Badge";
+import { BuiltinLibraryModal } from "@/settings/components/BuiltinLibraryModal";
 import { Button } from "@/settings/components/Button";
 import { CurrentUsageBadge, DefaultAction } from "@/settings/components/DefaultAction";
 import { Input } from "@/settings/components/Input";
-import { Modal } from "@/settings/components/Modal";
 import { LibrarySkeleton } from "@/settings/components/Skeleton";
 import {
   PageLayout,
   Section,
   SectionAccordionItem,
   SectionContent,
-  SectionHeader,
   SectionItem,
   SectionItemList,
   SectionRows,
@@ -239,46 +238,29 @@ function BuiltinHotwordsModal({ open, onClose, onAdd }: BuiltinHotwordsModalProp
   }, [open]);
 
   return (
-    <Modal open={open} onClose={onClose} title={t("ui.library.templates")}>
-      <div className="space-y-3 overscroll-y-auto">
-        {groups.length === 0 ? (
-          <p className="text-text-muted">{t("ui.hotwords.no_builtin")}</p>
-        ) : (
-          groups.map((group) => {
-            const preview = group.words.slice(0, PREVIEW_WORDS);
-            const rest = group.words.length - preview.length;
-            return (
-              <Section key={group.id}>
-                <SectionHeader
-                  title={group.name}
-                  action={
-                    <Button
-                      variant="accent"
-                      onClick={() => {
-                        onAdd(cloneBuiltinGroup(group));
-                        onClose();
-                      }}
-                    >
-                      {t("ui.library.add")}
-                    </Button>
-                  }
-                />
-
-                <SectionContent>
-                  <div className="flex flex-wrap gap-2">
-                    {preview.map((word) => (
-                      <Badge key={word} variant="muted">
-                        {word}
-                      </Badge>
-                    ))}
-                    {rest > 0 && <Badge variant="muted">+{rest}</Badge>}
-                  </div>
-                </SectionContent>
-              </Section>
-            );
-          })
-        )}
-      </div>
-    </Modal>
+    <BuiltinLibraryModal
+      open={open}
+      onClose={onClose}
+      emptyMessage={t("ui.hotwords.no_builtin")}
+      entries={groups.map((group) => {
+        const preview = group.words.slice(0, PREVIEW_WORDS);
+        const rest = group.words.length - preview.length;
+        return {
+          id: group.id,
+          title: group.name,
+          preview: (
+            <div className="flex flex-wrap gap-2">
+              {preview.map((word) => (
+                <Badge key={word} variant="muted">
+                  {word}
+                </Badge>
+              ))}
+              {rest > 0 && <Badge variant="muted">+{rest}</Badge>}
+            </div>
+          ),
+          onAdd: () => onAdd(cloneBuiltinGroup(group)),
+        };
+      })}
+    />
   );
 }

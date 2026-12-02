@@ -190,13 +190,19 @@ export function SectionItem({
 export function SectionRow({
   children,
   className = "",
+  variant = "default",
   ...props
-}: ButtonHTMLAttributes<HTMLButtonElement>) {
+}: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "default" | "compact" | "card" }) {
+  const variants = {
+    default: "min-h-12 gap-2.5 hover:bg-fill-hover/40",
+    compact: "min-h-11 gap-3 hover:bg-fill-hover/40",
+    card: "gap-3 rounded-lg bg-fill hover:bg-fill-hover",
+  };
   return (
     <button
       type="button"
       {...props}
-      className={`flex min-h-12 w-full items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-fill-hover/40 disabled:opacity-50 ${className}`}
+      className={`flex w-full items-center px-3 py-2 text-left transition-colors disabled:opacity-50 ${variants[variant]} ${className}`}
     >
       {children}
     </button>

@@ -239,7 +239,7 @@ export function HomeSetupCheck({
         <section
           id={panelId}
           aria-labelledby={`${panelId}-title`}
-          className="absolute top-full right-0 z-30 mt-1.5 max-h-[50vh] w-80 max-w-full overflow-y-auto rounded-xl border border-border bg-surface-card p-1.5 shadow-lg"
+          className="absolute top-full right-0 z-30 mt-1.5 max-h-[50vh] w-80 max-w-full overflow-y-auto rounded-xl border border-border bg-surface-solid p-1.5 shadow-lg"
         >
           <h2
             id={`${panelId}-title`}
