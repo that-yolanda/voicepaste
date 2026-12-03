@@ -7,6 +7,7 @@ import { Toast } from "@/settings/components/Toast";
 import { useFeedback } from "@/settings/hooks/useFeedback";
 import { type SectionId, Sidebar } from "@/settings/layout/Sidebar";
 import { applyTheme, initialTheme, isThemePref } from "@/settings/lib/theme";
+import { PermissionsProvider } from "@/settings/PermissionsProvider";
 import { AboutPage } from "@/settings/pages/AboutPage";
 import { AppSettingsPage } from "@/settings/pages/AppSettingsPage";
 import { FeedbackPage } from "@/settings/pages/FeedbackPage";
@@ -20,7 +21,9 @@ import { SettingsProvider, useSettings } from "@/settings/SettingsProvider";
 export function SettingsApp() {
   return (
     <SettingsProvider>
-      <SettingsShell />
+      <PermissionsProvider>
+        <SettingsShell />
+      </PermissionsProvider>
     </SettingsProvider>
   );
 }
@@ -57,10 +60,6 @@ function SettingsShell() {
     const page = pageScroll.current;
     if (!page) return;
     page.scrollTop = 0;
-    if (setupTarget !== "microphone" && setupTarget !== "accessibility") return;
-    const target = page.querySelector<HTMLElement>(`[data-setup-target="${setupTarget}"]`);
-    target?.scrollIntoView?.({ block: "nearest" });
-    target?.focus({ preventScroll: true });
   }, [section, setupTarget]);
   const feedback = useFeedback(section === "feedback");
 
@@ -106,7 +105,15 @@ function SettingsShell() {
                     }}
                   />
                 )}
-                {section === "app" && <AppSettingsPage />}
+                {section === "app" && (
+                  <AppSettingsPage
+                    permissionTarget={
+                      setupTarget === "microphone" || setupTarget === "accessibility"
+                        ? setupTarget
+                        : undefined
+                    }
+                  />
+                )}
                 {visited.includes("templates") && (
                   <div hidden={section !== "templates"}>
                     <TemplatesPage />

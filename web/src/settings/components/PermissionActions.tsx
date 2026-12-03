@@ -1,62 +1,73 @@
 import { CircleCheck, LoaderCircle } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  getAccessibilityStatus,
-  getMicrophoneStatus,
-  openAccessibilitySettings,
-  openMicrophoneSettings,
-  reinitHotkey,
-  requestMicrophoneAccess,
-} from "@/settings/bridge";
+import { openAccessibilitySettings, openMicrophoneSettings } from "@/settings/bridge";
 import { Button } from "@/settings/components/Button";
 import { Skeleton } from "@/settings/components/Skeleton";
-export function PermissionActions({ microphone }: { microphone: boolean }) {
+import { usePermissions } from "@/settings/PermissionsProvider";
+
+const actionClass = "whitespace-nowrap focus:ring-1 focus:ring-accent-dim";
+
+export function PermissionActions({
+  microphone,
+  focusOnEntry,
+}: {
+  microphone: boolean;
+  focusOnEntry: boolean;
+}) {
   const { t } = useTranslation();
-  const [status, setStatus] = useState("unknown");
-  const [busy, setBusy] = useState<"check" | "settings" | null>("check");
+  const { statuses, refreshPermission } = usePermissions();
+  const permission = microphone ? "microphone" : "accessibility";
+  const status = statuses[permission];
+  const [busy, setBusy] = useState<"check" | "settings" | null>(null);
+  const [entryReady, setEntryReady] = useState(false);
   const [settingsError, setSettingsError] = useState(false);
   const running = useRef(false);
   const mounted = useRef(false);
-  const previous = useRef("unknown");
-
-  const check = useCallback(
-    async (request = false) => {
-      if (running.current) return;
-      running.current = true;
-      setBusy("check");
-      setSettingsError(false);
-      try {
-        const result = microphone
-          ? await (request ? requestMicrophoneAccess() : getMicrophoneStatus())
-          : await getAccessibilityStatus();
-        if (!mounted.current) return;
-        setStatus(result.status);
-        if (!microphone && result.status === "granted" && previous.current !== "granted") {
-          // Failure to restart a listener does not revoke an OS permission.
-          void reinitHotkey().catch(() => {});
-        }
-        previous.current = result.status;
-      } catch {
-        if (mounted.current) setStatus("unknown");
-      } finally {
-        running.current = false;
-        if (mounted.current) setBusy(null);
-      }
-    },
-    [microphone],
-  );
+  const entryAction = useRef<HTMLButtonElement>(null);
+  const didFocusOnEntry = useRef(false);
+  const allow = microphone && status === "prompt";
 
   useEffect(() => {
     mounted.current = true;
-    void check();
-    const onFocus = () => void check();
-    window.addEventListener("focus", onFocus);
     return () => {
       mounted.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void refreshPermission(permission).then(() => {
+      if (active && focusOnEntry) setEntryReady(true);
+    });
+    const onFocus = () => void refreshPermission(permission);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      active = false;
       window.removeEventListener("focus", onFocus);
     };
-  }, [check]);
+  }, [focusOnEntry, permission, refreshPermission]);
+
+  useEffect(() => {
+    const button = entryAction.current;
+    if (!focusOnEntry || !entryReady || busy !== null || !button || didFocusOnEntry.current) return;
+    didFocusOnEntry.current = true;
+    button.scrollIntoView?.({ block: "nearest" });
+    button.focus({ preventScroll: true });
+  }, [focusOnEntry, entryReady, busy]);
+
+  const check = async () => {
+    if (running.current) return;
+    running.current = true;
+    setBusy("check");
+    setSettingsError(false);
+    try {
+      await refreshPermission(permission, true);
+    } finally {
+      running.current = false;
+      if (mounted.current) setBusy(null);
+    }
+  };
 
   const openSettings = async () => {
     if (running.current) return;
@@ -86,14 +97,9 @@ export function PermissionActions({ microphone }: { microphone: boolean }) {
             : status === "unknown"
               ? "unknown"
               : null;
-  const allow = microphone && status === "prompt";
 
   return (
-    <div
-      data-setup-target={microphone ? "microphone" : "accessibility"}
-      tabIndex={-1}
-      className="flex flex-wrap items-center justify-end gap-2 rounded-md focus:ring-2 focus:ring-accent"
-    >
+    <div className="flex flex-wrap items-center justify-end gap-2">
       <div
         role="status"
         aria-live="polite"
@@ -112,9 +118,10 @@ export function PermissionActions({ microphone }: { microphone: boolean }) {
         ) : null}
       </div>
       <Button
+        ref={allow ? entryAction : undefined}
         disabled={busy !== null}
-        onClick={() => void check(true)}
-        className="whitespace-nowrap"
+        onClick={() => void check()}
+        className={actionClass}
       >
         {busy === "check" && (
           <LoaderCircle size={14} className="shrink-0 animate-spin" aria-hidden="true" />
@@ -122,9 +129,10 @@ export function PermissionActions({ microphone }: { microphone: boolean }) {
         {t(`ui.permissions.${allow ? "allow" : "check"}`)}
       </Button>
       <Button
+        ref={allow ? undefined : entryAction}
         disabled={busy !== null}
         onClick={() => void openSettings()}
-        className="whitespace-nowrap"
+        className={actionClass}
       >
         {busy === "settings" && (
           <LoaderCircle size={14} className="shrink-0 animate-spin" aria-hidden="true" />

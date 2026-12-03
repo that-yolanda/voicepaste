@@ -1,7 +1,8 @@
-import type { MouseEvent, ReactNode } from "react";
+import type { MouseEvent, ReactNode, Ref } from "react";
 
 interface ButtonProps {
   children: ReactNode;
+  ref?: Ref<HTMLButtonElement>;
   onClick?: (event: MouseEvent<HTMLButtonElement>) => void;
   variant?: "default" | "accent" | "danger" | "ghost";
   size?: "sm" | "md" | "icon";
@@ -17,6 +18,7 @@ interface ButtonProps {
 
 export function Button({
   children,
+  ref,
   onClick,
   variant = "default",
   size = "md",
@@ -41,6 +43,7 @@ export function Button({
 
   return (
     <button
+      ref={ref}
       type={type}
       className={`${base} ${sizes} ${variants[variant]} ${disabled ? "opacity-50 pointer-events-none" : ""} ${className}`}
       onClick={onClick}

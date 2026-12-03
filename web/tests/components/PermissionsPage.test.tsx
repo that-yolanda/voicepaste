@@ -17,6 +17,7 @@ vi.mock("@/settings/SettingsProvider", () => ({
 }));
 vi.mock("@/settings/bridge", () => mocks);
 
+import { PermissionsProvider } from "@/settings/PermissionsProvider";
 import { AppSettingsPage } from "@/settings/pages/AppSettingsPage";
 
 beforeEach(() => {
@@ -28,9 +29,13 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+function renderPermissions() {
+  return render(<AppSettingsPage />, { wrapper: PermissionsProvider });
+}
+
 async function mount() {
-  render(<AppSettingsPage />);
-  await waitFor(() => expect(screen.getByRole("button", { name: "检测" })).toBeEnabled());
+  renderPermissions();
+  await screen.findByText("已授权");
 }
 
 describe("native permission controls", () => {
@@ -46,7 +51,7 @@ describe("native permission controls", () => {
 
   it("only offers Allow for a confirmed first request, without an extra hint", async () => {
     mocks.getMicrophoneStatus.mockResolvedValue({ status: "prompt" });
-    render(<AppSettingsPage />);
+    renderPermissions();
     const allow = await screen.findByRole("button", { name: "授权" });
     expect(screen.getByRole("status")).toHaveAttribute("aria-busy", "false");
     expect(screen.getByRole("status").textContent).toBe("");
@@ -85,8 +90,8 @@ describe("native permission controls", () => {
     ["unavailable", "麦克风不可用。请检查设备。"],
   ])("keeps %s distinct from a refusal", async (status, hint) => {
     mocks.getMicrophoneStatus.mockResolvedValue({ status });
-    await mount();
-    expect(screen.getByRole("status")).toHaveTextContent(hint);
+    renderPermissions();
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(hint));
   });
 
   it("handles unexpected errors and allows another check", async () => {
@@ -101,13 +106,26 @@ describe("native permission controls", () => {
 
   it("refreshes both permissions on focus and restores the hotkey after granting accessibility", async () => {
     mocks.platform = "macos";
-    render(<AppSettingsPage />);
+    renderPermissions();
     await screen.findByText("权限已禁用。请在设置中开启。");
     expect(mocks.reinitHotkey).not.toHaveBeenCalled();
-    mocks.getAccessibilityStatus.mockResolvedValue({ status: "granted" });
+    let finishAccessibilityRead: (value: { status: string }) => void = () => {};
+    mocks.getAccessibilityStatus.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishAccessibilityRead = resolve;
+        }),
+    );
     mocks.getMicrophoneStatus.mockResolvedValue({ status: "denied" });
     fireEvent.focus(window);
-    await waitFor(() => expect(mocks.reinitHotkey).toHaveBeenCalledTimes(1));
+    const accessibility = screen.getAllByRole("status")[0];
+    expect(accessibility).toHaveTextContent("权限已禁用。请在设置中开启。");
+    expect(accessibility).toHaveAttribute("aria-busy", "false");
+    for (const button of screen.getAllByRole("button", { name: "前往设置" })) {
+      expect(button).toBeEnabled();
+    }
+    await act(async () => finishAccessibilityRead({ status: "granted" }));
+    expect(mocks.reinitHotkey).toHaveBeenCalledTimes(1);
     expect(mocks.getMicrophoneStatus).toHaveBeenCalledTimes(2);
     expect(screen.getAllByRole("status")[1]).toHaveTextContent("权限已禁用。请在设置中开启。");
     expect(within(screen.getAllByRole("status")[0]).getByText("已授权")).toBeInTheDocument();
@@ -123,7 +141,7 @@ describe("native permission controls", () => {
 
   it("routes accessibility settings through its native prompt/settings command", async () => {
     mocks.platform = "macos";
-    render(<AppSettingsPage />);
+    renderPermissions();
     await screen.findByText("权限已禁用。请在设置中开启。");
     fireEvent.click(screen.getAllByRole("button", { name: "前往设置" })[0]);
     await waitFor(() => expect(mocks.openAccessibilitySettings).toHaveBeenCalledTimes(1));

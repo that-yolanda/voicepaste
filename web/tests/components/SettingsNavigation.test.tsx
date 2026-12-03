@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   getAudioConfigDefaults: vi.fn(),
   getMicrophoneStatus: vi.fn(),
   getAccessibilityStatus: vi.fn(),
+  reinitHotkey: vi.fn(),
+  requestMicrophoneAccess: vi.fn(),
   loadPrompts: vi.fn(),
   settings: {
     parsedConfig: { app: { theme: "light", hotkey: "F13" } },
@@ -39,7 +41,7 @@ vi.mock("@/settings/pages/HomePage", () => ({
 vi.mock("@/settings/layout/Sidebar", () => ({
   Sidebar: ({ onNavigate }: { onNavigate: (id: string) => void }) => (
     <nav>
-      {["home", "models", "hotkey"].map((id) => (
+      {["home", "app", "models", "hotkey"].map((id) => (
         <button key={id} type="button" onClick={() => onNavigate(id)}>
           {id}
         </button>
@@ -57,6 +59,7 @@ beforeEach(() => {
   mocks.getDownloadedModels.mockResolvedValue([]);
   mocks.getMicrophoneStatus.mockResolvedValue({ status: "granted" });
   mocks.getAccessibilityStatus.mockResolvedValue({ status: "granted" });
+  mocks.reinitHotkey.mockResolvedValue({ active: true });
   mocks.loadPrompts.mockImplementation(
     () => new Promise((resolve) => setTimeout(() => resolve([]), 25)),
   );
@@ -111,6 +114,73 @@ it("does not navigate back when an unmounted page finishes reading", async () =>
     "false",
   );
   expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+});
+
+it.each([
+  ["麦克风权限", "prompt", "granted", "授权", 1],
+  ["麦克风权限", "denied", "granted", "前往设置", 1],
+  ["辅助功能权限", "granted", "denied", "前往设置", 0],
+])("focuses the action for %s after reading permissions", async (item, mic, accessibility, action, settingsIndex) => {
+  modelsAfter(25);
+  mocks.getMicrophoneStatus.mockImplementation(
+    () => new Promise((resolve) => setTimeout(() => resolve({ status: mic }), 25)),
+  );
+  mocks.getAccessibilityStatus.mockImplementation(
+    () => new Promise((resolve) => setTimeout(() => resolve({ status: accessibility }), 25)),
+  );
+  render(<SettingsApp />);
+  await advance(25);
+  fireEvent.click(screen.getByRole("button", { name: /配置检查/ }));
+  fireEvent.click(screen.getByRole("button", { name: new RegExp(item) }));
+
+  const settings = screen.getAllByRole("button", { name: "前往设置" })[settingsIndex];
+  expect(settings).toBeEnabled();
+  expect(screen.getByRole("main").querySelector(".lucide-loader-circle")).toBeNull();
+  expect(settings.parentElement).not.toHaveAttribute("tabindex");
+  await advance(25);
+
+  const target = action === "授权" ? screen.getByRole("button", { name: action }) : settings;
+  expect(target).toHaveFocus();
+  expect(target).toHaveClass("focus:ring-accent-dim");
+
+  const home = screen.getByRole("button", { name: "home" });
+  home.focus();
+  fireEvent.focus(window);
+  await advance(25);
+  expect(home).toHaveFocus();
+});
+
+it("keeps cached permissions visible during refresh and shares a manual result with Home", async () => {
+  modelsAfter(25);
+  mocks.getMicrophoneStatus.mockResolvedValueOnce({ status: "prompt" });
+  let finishBackgroundRead: (value: { status: string }) => void = () => {};
+  mocks.getMicrophoneStatus.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finishBackgroundRead = resolve;
+      }),
+  );
+  mocks.getMicrophoneStatus.mockImplementation(
+    () => new Promise((resolve) => setTimeout(() => resolve({ status: "granted" }), 25)),
+  );
+  mocks.requestMicrophoneAccess.mockResolvedValue({ status: "granted", granted: true });
+  render(<SettingsApp />);
+  await advance(25);
+  fireEvent.click(screen.getByRole("button", { name: "app" }));
+
+  const allow = screen.getByRole("button", { name: "授权" });
+  expect(allow).toBeEnabled();
+  expect(screen.getByText("已授权")).toBeInTheDocument();
+  expect(screen.getByRole("main").querySelector(".lucide-loader-circle")).toBeNull();
+  fireEvent.click(allow);
+  await advance(0);
+  expect(screen.getAllByText("已授权")).toHaveLength(2);
+  await act(async () => finishBackgroundRead({ status: "prompt" }));
+  expect(screen.queryByRole("button", { name: "授权" })).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "home" }));
+  fireEvent.click(screen.getByRole("button", { name: /配置检查/ }));
+  expect(screen.getByText("麦克风权限").closest("li")).toHaveTextContent("已完成");
 });
 
 it.each([

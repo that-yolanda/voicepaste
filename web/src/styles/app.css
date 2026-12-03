@@ -5,7 +5,7 @@
   --color-accent-hover: #e8896a;
   --color-accent-active: #c46640;
   --color-accent-soft: rgba(217, 119, 87, 0.1);
-  --color-accent-dim: rgba(217, 119, 87, 0.25);
+  --color-accent-dim: rgba(217, 119, 87, 0.55);
   --color-accent-glow: rgba(217, 119, 87, 0.35);
   --color-text-on-accent: #fff;
 
@@ -85,7 +85,7 @@ body {
   --color-accent-hover: #b85838;
   --color-accent-active: #a84d2e;
   --color-accent-soft: rgba(201, 100, 66, 0.1);
-  --color-accent-dim: rgba(201, 100, 66, 0.2);
+  --color-accent-dim: rgba(201, 100, 66, 0.5);
   --color-accent-glow: rgba(201, 100, 66, 0.3);
 
   --color-surface: rgba(250, 249, 246, 0.62);

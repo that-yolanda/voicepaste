@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   getHistoryPage: vi.fn(),
   getMicrophoneStatus: vi.fn(),
   getAccessibilityStatus: vi.fn(),
+  reinitHotkey: vi.fn(),
   getModelRegistry: vi.fn(),
   getDownloadedModels: vi.fn(),
   useSettings: vi.fn(),
@@ -19,6 +20,7 @@ vi.mock("@/settings/SettingsProvider", () => ({
   useSettings: mocks.useSettings,
 }));
 
+import { PermissionsProvider } from "@/settings/PermissionsProvider";
 import { HomePage } from "@/settings/pages/HomePage";
 
 const config = {
@@ -32,7 +34,7 @@ function mockSettings(parsedConfig = config, platform = "windows") {
 
 function renderHome() {
   const props = { onOpenTarget: vi.fn() };
-  return { ...render(<HomePage {...props} />), ...props };
+  return { ...render(<HomePage {...props} />, { wrapper: PermissionsProvider }), ...props };
 }
 
 beforeEach(() => {
@@ -41,6 +43,7 @@ beforeEach(() => {
   mocks.getHistoryPage.mockResolvedValue({ items: [], hasMore: false });
   mocks.getMicrophoneStatus.mockResolvedValue({ status: "granted" });
   mocks.getAccessibilityStatus.mockResolvedValue({ status: "granted" });
+  mocks.reinitHotkey.mockResolvedValue({ active: true });
   mocks.getDownloadedModels.mockResolvedValue(["local-test"]);
   mocks.getModelRegistry.mockResolvedValue({
     providers: [{ id: "local_asr" }, { id: "bytedance" }],

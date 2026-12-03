@@ -19,7 +19,11 @@ import {
 import { soundFileName } from "@/settings/lib/sound";
 import { useSettings } from "@/settings/SettingsProvider";
 
-export function AppSettingsPage() {
+export function AppSettingsPage({
+  permissionTarget,
+}: {
+  permissionTarget?: "microphone" | "accessibility";
+}) {
   const { t } = useTranslation();
   const { settings, scheduleSave } = useSettings();
   const cfg = settings?.parsedConfig || ({} as Record<string, unknown>);
@@ -227,12 +231,19 @@ export function AppSettingsPage() {
               <SectionItem
                 title={t("ui.permissions.accessibility")}
                 tooltip={t("ui.permissions.accessibility_tooltip")}
-                action={<PermissionActions microphone={false} />}
+                action={
+                  <PermissionActions
+                    microphone={false}
+                    focusOnEntry={permissionTarget === "accessibility"}
+                  />
+                }
               />
             )}
             <SectionItem
               title={t("ui.permissions.microphone")}
-              action={<PermissionActions microphone />}
+              action={
+                <PermissionActions microphone focusOnEntry={permissionTarget === "microphone"} />
+              }
             />
             <SectionItem last title={t("ui.app_settings.config_path")} description={configPath} />
           </SectionItemList>

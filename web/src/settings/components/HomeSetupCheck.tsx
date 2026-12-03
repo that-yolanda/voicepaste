@@ -1,12 +1,7 @@
 import { ChevronDown, ChevronRight, CircleCheck, CircleDashed } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  getAccessibilityStatus,
-  getDownloadedModels,
-  getMicrophoneStatus,
-  getModelRegistry,
-} from "@/settings/bridge";
+import { getDownloadedModels, getModelRegistry } from "@/settings/bridge";
 import { localizedModelFields } from "@/settings/lib/model";
 import {
   activeAsrModelId,
@@ -15,6 +10,7 @@ import {
   allVisibleLlmModels,
   asRecord,
 } from "@/settings/lib/providers";
+import { usePermissions } from "@/settings/PermissionsProvider";
 import { useSettings } from "@/settings/SettingsProvider";
 import type { RegistryModel, RegistryProvider } from "@/settings/types/models";
 
@@ -32,7 +28,8 @@ type SetupItem = {
   modelName?: string;
 };
 
-function permissionMissing(status: string): boolean | null {
+function permissionMissing(status: string | undefined): boolean | null {
+  if (status === undefined) return null;
   if (status === "granted") return false;
   return ["denied", "prompt", "restricted"].includes(status) ? true : null;
 }
@@ -48,10 +45,7 @@ export function HomeSetupCheck({
   const { settings } = useSettings();
   const config = settings?.parsedConfig;
   const platform = settings?.runtime?.platform;
-  const [permissions, setPermissions] = useState<{
-    microphone: boolean | null;
-    accessibility: boolean | null;
-  }>();
+  const { statuses, refreshPermissions } = usePermissions();
   const [registry, setRegistry] = useState<{
     providers: RegistryProvider[];
     models: RegistryModel[];
@@ -64,30 +58,10 @@ export function HomeSetupCheck({
   const focusOnReturn = useRef(initiallyOpen);
 
   useEffect(() => {
-    let active = true;
-    let request = 0;
-    const checkPermissions = async () => {
-      const current = ++request;
-      const [mic, accessibility] = await Promise.allSettled([
-        getMicrophoneStatus(),
-        platform === "macos" ? getAccessibilityStatus() : Promise.resolve({ status: "granted" }),
-      ]);
-      if (!active || current !== request) return;
-      setPermissions({
-        microphone: mic.status === "fulfilled" ? permissionMissing(mic.value.status) : null,
-        accessibility:
-          accessibility.status === "fulfilled"
-            ? permissionMissing(accessibility.value.status)
-            : null,
-      });
-    };
-    void checkPermissions();
-    window.addEventListener("focus", checkPermissions);
-    return () => {
-      active = false;
-      window.removeEventListener("focus", checkPermissions);
-    };
-  }, [platform]);
+    refreshPermissions();
+    window.addEventListener("focus", refreshPermissions);
+    return () => window.removeEventListener("focus", refreshPermissions);
+  }, [refreshPermissions]);
 
   useEffect(() => {
     let active = true;
@@ -137,13 +111,13 @@ export function HomeSetupCheck({
       : null;
 
   const items: SetupItem[] = [
-    { key: "microphone", target: "microphone", missing: permissions?.microphone ?? null },
+    { key: "microphone", target: "microphone", missing: permissionMissing(statuses.microphone) },
   ];
   if (platform === "macos") {
     items.push({
       key: "accessibility",
       target: "accessibility",
-      missing: permissions?.accessibility ?? null,
+      missing: permissionMissing(statuses.accessibility),
     });
   }
   items.push(
