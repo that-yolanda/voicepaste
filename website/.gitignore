@@ -39,6 +39,5 @@ pnpm-debug.log*
 next-env.d.ts
 
 .source/
-.taste-skill/
 
 !.env.example

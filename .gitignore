@@ -1,6 +1,7 @@
 node_modules
 dist
-build
+.pnpm-store/
+.next
 .DS_Store
 
 .claude/*
@@ -10,6 +11,7 @@ build
 # local configuration
 .env
 config.yaml
+
 
 # Tauri build output (Cargo.lock is committed — it pins dependency versions
 # across build hosts so Windows/macOS builds stay on the same tauri line)

@@ -38,7 +38,7 @@ Pause offscreen animations, honor reduced motion, and require explicit opt-in fo
 
 Name tests `tests/*.test.ts`; cover changed logic and regressions. No numeric coverage threshold is configured. For UI changes, check both languages, themes, mobile layout, and keyboard interaction. Include screenshots and validation results in PRs.
 
-Use English Conventional Commits, such as `fix(website): preserve download language`. Never commit secrets, `.next/`, `.source/`, or `node_modules/`. Configure the deployment domain through `NEXT_PUBLIC_SITE_URL`. Follow root guidelines for safe deletion and publication authorization.
+Use English Conventional Commits, such as `fix(website): preserve download language`. Never commit secrets, `.next/`, `.source/`, or `node_modules/`. Configure the deployment domain through `NEXT_PUBLIC_SITE_URL`. Follow root guidelines for publication authorization.
 
 <!-- BEGIN:nextjs-agent-rules -->
 
