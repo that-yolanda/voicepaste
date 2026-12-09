@@ -115,6 +115,9 @@ atomically; a failed write never withholds the polished text. The settings test
   old step until the provider refuses it.
 - Only `qwen`, `openrouter` field mappings are verified against live APIs; the
   others follow provider documentation.
+- Any reply with `finish_reason: "length"` is discarded, complete or not. A
+  gateway that reports `length` on finished replies therefore fails every
+  polish; such a reply used to be pasted as it was.
 
 ### Where to change what
 
