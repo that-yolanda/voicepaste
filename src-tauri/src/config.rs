@@ -399,13 +399,112 @@ pub struct ProviderConfig {
     pub models: Option<Vec<LlmModelEntry>>,
 }
 
+/// Manual reasoning tier a user can pick for a polishing model. The `none`
+/// tier turns reasoning off; the other values are ordered from weakest to
+/// strongest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+/// Tier name as written in config.yaml and sent to providers.
+impl ReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+impl std::str::FromStr for ReasoningEffort {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s.trim() {
+            "none" => Self::None,
+            "minimal" => Self::Minimal,
+            "low" => Self::Low,
+            "medium" => Self::Medium,
+            "high" => Self::High,
+            "xhigh" => Self::XHigh,
+            "max" => Self::Max,
+            _ => return Err(()),
+        })
+    }
+}
+
+/// Step of the automatic reasoning chain that a request fell back to. These
+/// are internal to `auto_reasoning_effort`: `On` asks the provider to enable
+/// reasoning without a tier, `Default` omits the reasoning parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoReasoningStep {
+    Low,
+    On,
+    Default,
+}
+
+impl std::str::FromStr for AutoReasoningStep {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s.trim() {
+            "low" => Self::Low,
+            "on" => Self::On,
+            "default" => Self::Default,
+            _ => return Err(()),
+        })
+    }
+}
+
+/// Read a reasoning value without failing the whole config: an unknown or
+/// mistyped value behaves like "not set". A strict parse would make
+/// `read_config_from_disk` fall back to `AppConfig::default()` for every field.
+fn lenient_reasoning<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: std::str::FromStr,
+{
+    let raw = serde_json::Value::deserialize(deserializer).ok();
+    Ok(raw
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| s.parse::<T>().ok()))
+}
+
 /// Per-model inference parameter overrides. Only fields the user explicitly
 /// set are carried into the request body; absent fields fall back to the
 /// request-building defaults in llm.rs.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct LlmModelParams {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_enabled: Option<bool>,
+    /// Manual reasoning tier. Absent means automatic.
+    #[serde(
+        default,
+        deserialize_with = "lenient_reasoning",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Step the automatic chain last succeeded on. Written by the backend only;
+    /// the settings UI reads it for display and never sends it back.
+    #[serde(
+        default,
+        deserialize_with = "lenient_reasoning",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auto_reasoning_effort: Option<AutoReasoningStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -428,6 +527,118 @@ pub struct LlmModelEntry {
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<LlmModelParams>,
+}
+
+/// The `llm.<provider>` section of a raw config.
+fn llm_provider_section<'a>(
+    config: &'a serde_norway::Value,
+    provider: &str,
+) -> Option<&'a serde_norway::Value> {
+    config.get("llm").and_then(|llm| llm.get(provider))
+}
+
+/// The model list under `llm.<provider>.models`.
+fn llm_model_entries<'a>(
+    config: &'a serde_norway::Value,
+    provider: &str,
+) -> Option<&'a serde_norway::Sequence> {
+    llm_provider_section(config, provider)?
+        .get("models")?
+        .as_sequence()
+}
+
+/// Index of the LLM model entry `entry_id` under `llm.<provider>.models`.
+/// `provider` must be a known key: `llm.provider` is user-editable and is
+/// never used to build a path.
+fn llm_entry_index(config: &serde_norway::Value, provider: &str, entry_id: &str) -> Option<usize> {
+    if !crate::llm::LLM_PROVIDERS.contains(&provider) {
+        return None;
+    }
+    llm_model_entries(config, provider)?
+        .iter()
+        .position(|entry| entry.get("id").and_then(serde_norway::Value::as_str) == Some(entry_id))
+}
+
+fn auto_step_of(value: &serde_norway::Value) -> Option<AutoReasoningStep> {
+    value.as_str().and_then(|step| step.parse().ok())
+}
+
+fn param<'a>(entry: &'a serde_norway::Value, key: &str) -> Option<&'a serde_norway::Value> {
+    entry.get("params").and_then(|params| params.get(key))
+}
+
+/// `auto_reasoning_effort` is backend-owned, so the settings UI never sends it
+/// back. When the UI saves the whole config from a snapshot taken before the
+/// backend recorded a result, restore the stored result from disk.
+///
+/// The result is only reused while nothing that could invalidate it changed:
+/// the entry's manual tier (in either direction, so picking a tier, returning
+/// to automatic and resetting all drop it) and the provider's base URL.
+fn preserve_auto_reasoning(incoming: &mut serde_norway::Value, on_disk: &serde_norway::Value) {
+    for provider in crate::llm::LLM_PROVIDERS {
+        let base_url = |config: &serde_norway::Value| {
+            crate::llm::provider_base_url(
+                provider,
+                llm_provider_section(config, provider)
+                    .and_then(|section| section.get("url"))
+                    .and_then(serde_norway::Value::as_str)
+                    .unwrap_or_default(),
+            )
+        };
+        if base_url(incoming) != base_url(on_disk) {
+            continue;
+        }
+        let Some(stored) = llm_model_entries(on_disk, provider) else {
+            continue;
+        };
+        let Some(entries) = incoming
+            .get_mut("llm")
+            .and_then(|llm| llm.get_mut(provider))
+            .and_then(|section| section.get_mut("models"))
+            .and_then(serde_norway::Value::as_sequence_mut)
+        else {
+            continue;
+        };
+        for entry in entries {
+            let Some(id) = entry.get("id").and_then(serde_norway::Value::as_str) else {
+                continue;
+            };
+            let stored_entry = stored.iter().find(|candidate| {
+                candidate.get("id").and_then(serde_norway::Value::as_str) == Some(id)
+            });
+            let Some(stored_entry) = stored_entry else {
+                continue;
+            };
+            let Some(step) = param(stored_entry, "auto_reasoning_effort") else {
+                continue;
+            };
+            let manual_changed =
+                param(entry, "reasoning_effort") != param(stored_entry, "reasoning_effort");
+            if manual_changed || param(entry, "auto_reasoning_effort").is_some() {
+                continue;
+            }
+            set_param(entry, "auto_reasoning_effort", step.clone());
+        }
+    }
+}
+
+/// Set `params.<key>` on a model entry, creating `params` when absent. Does
+/// nothing when the entry cannot hold it.
+fn set_param(entry: &mut serde_norway::Value, key: &str, value: serde_norway::Value) -> Option<()> {
+    if !entry
+        .get("params")
+        .is_some_and(serde_norway::Value::is_mapping)
+    {
+        entry.as_mapping_mut()?.insert(
+            "params".into(),
+            serde_norway::Value::Mapping(serde_norway::Mapping::new()),
+        );
+    }
+    entry
+        .get_mut("params")?
+        .as_mapping_mut()?
+        .insert(key.into(), value);
+    Some(())
 }
 
 /// Shared (provider-wide) credentials stored under
@@ -1349,12 +1560,17 @@ impl ConfigManager {
     pub fn save_config(&self, config: &serde_norway::Value) -> Result<(), crate::errors::AppError> {
         use crate::errors::{AppError, AppErrorCode};
         let _guard = self.hotkey_updates.lock().unwrap();
+        let mut config = config.clone();
+        // `auto_reasoning_effort` is backend-owned and absent from what the
+        // settings UI sends back; keep the stored result unless the entry changed.
+        if let Ok(on_disk) = self.get_editable_config() {
+            preserve_auto_reasoning(&mut config, &on_disk);
+        }
         let mut candidate: AppConfig = serde_norway::from_value(config.clone())
             .map_err(|e| AppError::new(AppErrorCode::ConfigInvalid).with_detail(e.to_string()))?;
         // Canonicalize app.language (auto | zh-CN | en) so hand-edited YAML
         // variants round-trip to a value the settings UI can display.
         candidate.app.language = normalize_language(&candidate.app.language);
-        let mut config = config.clone();
         config["app"]["language"] = serde_norway::Value::String(candidate.app.language.clone());
         let prompts = self.load_prompts();
         crate::hotkey::validate_change(
@@ -1486,12 +1702,70 @@ impl ConfigManager {
         self.write_config(&raw)
     }
 
+    /// Record the step the automatic reasoning chain succeeded on, so the next
+    /// polish starts there instead of repeating a rejected request.
+    ///
+    /// Returns `false` without writing when there is nothing to record: the
+    /// entry is gone, the user has picked a manual tier since, or the stored
+    /// step no longer equals `expected` (the value seen when the request
+    /// began). The comparison happens under the config lock, so an in-flight
+    /// request cannot restore a result the user has just cleared.
+    pub(crate) fn remember_auto_reasoning(
+        &self,
+        provider: &str,
+        entry_id: &str,
+        expected: Option<AutoReasoningStep>,
+        step: AutoReasoningStep,
+    ) -> Result<bool, crate::errors::AppError> {
+        use crate::errors::{AppError, AppErrorCode};
+        let _guard = self.hotkey_updates.lock().unwrap();
+        let mut raw = self.get_editable_config()?;
+        let Some(index) = llm_entry_index(&raw, provider, entry_id) else {
+            return Ok(false);
+        };
+        let Some(entry) = raw
+            .get_mut("llm")
+            .and_then(|llm| llm.get_mut(provider))
+            .and_then(|section| section.get_mut("models"))
+            .and_then(serde_norway::Value::as_sequence_mut)
+            .and_then(|models| models.get_mut(index))
+            .filter(|entry| entry.is_mapping())
+        else {
+            return Ok(false);
+        };
+        if param(entry, "reasoning_effort").is_some() {
+            return Ok(false);
+        }
+        if param(entry, "auto_reasoning_effort").and_then(auto_step_of) != expected {
+            return Ok(false);
+        }
+        let value = serde_norway::to_value(step)
+            .map_err(|e| AppError::new(AppErrorCode::ConfigInvalid).with_detail(e.to_string()))?;
+        if set_param(entry, "auto_reasoning_effort", value).is_none() {
+            return Ok(false);
+        }
+        // This path runs unattended: never let a value the typed config cannot
+        // read reach the file, or `read_config_from_disk` would fall back to
+        // defaults for every field.
+        serde_norway::from_value::<AppConfig>(raw.clone())
+            .map_err(|e| AppError::new(AppErrorCode::ConfigInvalid).with_detail(e.to_string()))?;
+        self.write_config(&raw)?;
+        Ok(true)
+    }
+
     fn write_config(&self, config: &serde_norway::Value) -> Result<(), crate::errors::AppError> {
         use crate::errors::{AppError, AppErrorCode};
         let yaml = serde_norway::to_string(config)
             .map_err(|e| AppError::new(AppErrorCode::ConfigIoWrite).with_detail(e.to_string()))?;
-        fs::write(&self.config_path, yaml)
+        // Replace the file atomically: write a sibling and rename it over
+        // config.yaml, so a crash mid-write cannot leave a truncated config.
+        let staging = self.config_path.with_extension("yaml.tmp");
+        fs::write(&staging, yaml)
             .map_err(|e| AppError::new(AppErrorCode::ConfigIoWrite).with_detail(e.to_string()))?;
+        if let Err(error) = fs::rename(&staging, &self.config_path) {
+            let _ = fs::remove_file(&staging);
+            return Err(AppError::new(AppErrorCode::ConfigIoWrite).with_detail(error.to_string()));
+        }
         // Re-read from disk to populate cache, avoiding JSON→YAML value round-trip
         // deserialization issues that can cause silent fallback to defaults.
         *self.cached_config.write().unwrap() = Self::read_config_from_disk(&self.config_path);
@@ -2683,5 +2957,415 @@ mod qwen_tests {
                 Ok(_) => panic!("unexpected success"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+    use AutoReasoningStep::{Low, On};
+    use ReasoningEffort::{High, Low as LowTier, None as Off};
+
+    const QWEN_DEFAULT_URL: &str = "https://maas.qianwenaiapi.com/compatible-mode/v1";
+
+    /// A config manager over a temp dir whose config.yaml holds one Qwen
+    /// model, `m1`, with the given parameters.
+    fn manager_with_model(
+        params: Option<LlmModelParams>,
+    ) -> (tempfile::TempDir, tempfile::TempDir, ConfigManager) {
+        let data = tempfile::tempdir().unwrap();
+        let resources = tempfile::tempdir().unwrap();
+        let config = AppConfig {
+            llm: serde_json::from_value(serde_json::json!({
+                "provider": "qwen",
+                "qwen": {
+                    "url": QWEN_DEFAULT_URL,
+                    "api_key": "k",
+                    "models": [{"id": "m1", "params": params}]
+                }
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
+        fs::write(
+            data.path().join("config.yaml"),
+            serde_norway::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        let manager = ConfigManager::new(data.path(), resources.path());
+        (data, resources, manager)
+    }
+
+    /// The parameters of `m1` as the config manager currently reads them.
+    fn stored_params(manager: &ConfigManager) -> LlmModelParams {
+        params_of(&manager.load_config().unwrap())
+    }
+
+    /// The parameters of `m1` as they are on disk.
+    fn params_on_disk(data: &tempfile::TempDir) -> LlmModelParams {
+        let config: AppConfig =
+            serde_norway::from_str(&fs::read_to_string(data.path().join("config.yaml")).unwrap())
+                .unwrap();
+        params_of(&config)
+    }
+
+    fn params_of(config: &AppConfig) -> LlmModelParams {
+        config
+            .llm
+            .qwen
+            .as_ref()
+            .and_then(|section| section.models.as_ref())
+            .and_then(|models| models.first())
+            .and_then(|model| model.params.clone())
+            .unwrap_or_default()
+    }
+
+    // ── lenient parsing ────────────────────────────────────────────────────
+
+    #[test]
+    fn recorded_steps_round_trip_through_yaml() {
+        // `on` is a boolean in YAML 1.1: it must come back as the step, not as
+        // something the lenient reader has to discard.
+        for step in [Low, On, AutoReasoningStep::Default] {
+            let params = LlmModelParams {
+                reasoning_effort: Some(High),
+                auto_reasoning_effort: Some(step),
+                ..Default::default()
+            };
+            let yaml = serde_norway::to_string(&params).unwrap();
+            let back: LlmModelParams = serde_norway::from_str(&yaml).unwrap();
+            assert_eq!(back, params, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn every_manual_tier_round_trips_through_yaml() {
+        for tier in [
+            ReasoningEffort::None,
+            ReasoningEffort::Minimal,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::XHigh,
+            ReasoningEffort::Max,
+        ] {
+            let yaml = serde_norway::to_string(&LlmModelParams {
+                reasoning_effort: Some(tier),
+                ..Default::default()
+            })
+            .unwrap();
+            let back: LlmModelParams = serde_norway::from_str(&yaml).unwrap();
+            assert_eq!(back.reasoning_effort, Some(tier), "{yaml}");
+        }
+    }
+
+    #[test]
+    fn unknown_or_mistyped_reasoning_values_read_as_unset() {
+        for yaml in [
+            "reasoning_effort: ultra",
+            "reasoning_effort: true",
+            "reasoning_effort: 3",
+            "auto_reasoning_effort: high",
+            "auto_reasoning_effort: false",
+        ] {
+            let params: LlmModelParams = serde_norway::from_str(yaml).unwrap();
+            assert_eq!(params.reasoning_effort, None, "{yaml}");
+            assert_eq!(params.auto_reasoning_effort, None, "{yaml}");
+        }
+        let params: LlmModelParams = serde_norway::from_str("reasoning_effort: low").unwrap();
+        assert_eq!(params.reasoning_effort, Some(LowTier));
+        let params: LlmModelParams = serde_norway::from_str("auto_reasoning_effort: on").unwrap();
+        assert_eq!(params.auto_reasoning_effort, Some(On));
+    }
+
+    #[test]
+    fn a_bad_reasoning_value_does_not_reset_the_whole_config() {
+        // `read_config_from_disk` falls back to `AppConfig::default()` on any
+        // parse failure; a typo in one model must not cost the user every setting.
+        let data = tempfile::tempdir().unwrap();
+        let mut raw = serde_norway::to_value(AppConfig::default()).unwrap();
+        raw["config_version"] = 7.into();
+        raw["llm"] = serde_norway::from_str(
+            "provider: qwen\n\
+             qwen:\n\
+             \x20 api_key: k\n\
+             \x20 models:\n\
+             \x20   - id: m1\n\
+             \x20     params:\n\
+             \x20       reasoning_effort: ultra\n\
+             \x20       auto_reasoning_effort: true\n\
+             \x20       temperature: 0.5\n",
+        )
+        .unwrap();
+        let file = data.path().join("config.yaml");
+        fs::write(&file, serde_norway::to_string(&raw).unwrap()).unwrap();
+
+        let parsed: AppConfig =
+            serde_norway::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+
+        assert_eq!(parsed.config_version, 7);
+        assert_eq!(parsed.llm.provider, "qwen");
+        let params = params_of(&parsed);
+        assert_eq!(params.reasoning_effort, None);
+        assert_eq!(params.auto_reasoning_effort, None);
+        assert_eq!(params.temperature, Some(0.5));
+    }
+
+    // ── recording the settled step ─────────────────────────────────────────
+
+    #[test]
+    fn recording_the_settled_step_creates_the_parameters_and_replaces_the_file_atomically() {
+        let (data, resources, manager) = manager_with_model(None);
+
+        let recorded = manager
+            .remember_auto_reasoning("qwen", "m1", None, Low)
+            .unwrap();
+
+        assert!(recorded);
+        assert_eq!(stored_params(&manager).auto_reasoning_effort, Some(Low));
+        assert_eq!(params_on_disk(&data).auto_reasoning_effort, Some(Low));
+        assert!(fs::read_to_string(data.path().join("config.yaml"))
+            .unwrap()
+            .contains("auto_reasoning_effort: low"));
+        // The staging file never outlives the write, and a restart sees the step.
+        assert!(!data.path().join("config.yaml.tmp").exists());
+        let restarted = ConfigManager::new(data.path(), resources.path());
+        assert_eq!(stored_params(&restarted).auto_reasoning_effort, Some(Low));
+    }
+
+    #[test]
+    fn recording_is_skipped_when_the_entry_cannot_be_found() {
+        let (_data, _resources, manager) = manager_with_model(None);
+
+        for (provider, entry) in [
+            ("qwen", "removed-model"),
+            ("not-a-provider", "m1"),
+            ("../qwen", "m1"),
+        ] {
+            assert!(!manager
+                .remember_auto_reasoning(provider, entry, None, Low)
+                .unwrap());
+        }
+        assert_eq!(stored_params(&manager).auto_reasoning_effort, None);
+    }
+
+    #[test]
+    fn recording_is_skipped_once_a_manual_tier_is_set() {
+        let (data, _resources, manager) = manager_with_model(Some(LlmModelParams {
+            reasoning_effort: Some(High),
+            ..Default::default()
+        }));
+
+        let recorded = manager
+            .remember_auto_reasoning("qwen", "m1", None, Low)
+            .unwrap();
+
+        assert!(!recorded);
+        assert_eq!(
+            params_on_disk(&data),
+            LlmModelParams {
+                reasoning_effort: Some(High),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn recording_is_skipped_when_the_stored_step_changed_meanwhile() {
+        // A request began seeing no stored step; meanwhile another one settled on "low".
+        let (data, _resources, manager) = manager_with_model(None);
+        manager
+            .remember_auto_reasoning("qwen", "m1", None, Low)
+            .unwrap();
+
+        // The first request must not overwrite that newer result...
+        assert!(!manager
+            .remember_auto_reasoning("qwen", "m1", None, AutoReasoningStep::Default)
+            .unwrap());
+        assert_eq!(params_on_disk(&data).auto_reasoning_effort, Some(Low));
+        // ...but a request that began from the stored step may move on from it.
+        assert!(manager
+            .remember_auto_reasoning("qwen", "m1", Some(Low), AutoReasoningStep::Default)
+            .unwrap());
+        assert_eq!(
+            params_on_disk(&data).auto_reasoning_effort,
+            Some(AutoReasoningStep::Default)
+        );
+    }
+
+    #[test]
+    fn saving_the_whole_config_replaces_the_file_without_leaving_a_staging_file() {
+        let (data, _resources, manager) = manager_with_model(None);
+        let mut config = manager.get_editable_config().unwrap();
+        config["app"]["language"] = "en".into();
+
+        manager.save_config(&config).unwrap();
+
+        assert_eq!(manager.load_config().unwrap().app.language, "en");
+        assert!(!data.path().join("config.yaml.tmp").exists());
+    }
+
+    // ── keeping the recorded step when the settings page saves ─────────────
+
+    /// A raw config with the single Qwen model `m1`.
+    fn config_with(params: &str, url: &str) -> serde_norway::Value {
+        serde_norway::from_str(&format!(
+            "llm:\n  provider: qwen\n  qwen:\n    url: {url}\n    api_key: k\n    models:\n      - id: m1\n        params: {params}\n"
+        ))
+        .unwrap()
+    }
+
+    fn first_entry<'a>(
+        config: &'a serde_norway::Value,
+        provider: &str,
+    ) -> Option<&'a serde_norway::Value> {
+        config
+            .get("llm")
+            .and_then(|llm| llm.get(provider))
+            .and_then(|section| section.get("models"))
+            .and_then(serde_norway::Value::as_sequence)
+            .and_then(|models| models.first())
+    }
+
+    fn recorded_auto_step(config: &serde_norway::Value) -> Option<String> {
+        first_entry(config, "qwen")
+            .and_then(|model| param(model, "auto_reasoning_effort"))
+            .and_then(serde_norway::Value::as_str)
+            .map(str::to_string)
+    }
+
+    fn manual_tier(config: &serde_norway::Value) -> Option<String> {
+        first_entry(config, "qwen")
+            .and_then(|model| param(model, "reasoning_effort"))
+            .and_then(serde_norway::Value::as_str)
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn an_untouched_entry_keeps_its_recorded_step() {
+        // What the settings UI sends back: the entry without the backend's field.
+        let on_disk = config_with("{auto_reasoning_effort: low}", "");
+        let mut incoming = config_with("{}", "");
+
+        preserve_auto_reasoning(&mut incoming, &on_disk);
+
+        assert_eq!(recorded_auto_step(&incoming).as_deref(), Some("low"));
+        assert_eq!(recorded_auto_step(&on_disk).as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn a_blank_url_and_the_spelled_out_default_are_the_same_endpoint() {
+        let on_disk = config_with("{auto_reasoning_effort: default}", QWEN_DEFAULT_URL);
+        let mut incoming = config_with("{}", "");
+
+        preserve_auto_reasoning(&mut incoming, &on_disk);
+
+        assert_eq!(recorded_auto_step(&incoming).as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn a_changed_provider_url_drops_the_recorded_step() {
+        let on_disk = config_with("{auto_reasoning_effort: on}", "");
+        let mut incoming = config_with("{}", "https://relay.example/compatible-mode/v1");
+
+        preserve_auto_reasoning(&mut incoming, &on_disk);
+
+        assert_eq!(recorded_auto_step(&incoming), None);
+    }
+
+    #[test]
+    fn a_changed_manual_tier_drops_the_recorded_step_in_either_direction() {
+        // Picking a tier: the tier stays, the recorded step goes...
+        let on_disk = config_with("{auto_reasoning_effort: low}", "");
+        let mut picked = config_with("{reasoning_effort: high}", "");
+        preserve_auto_reasoning(&mut picked, &on_disk);
+        assert_eq!(manual_tier(&picked).as_deref(), Some("high"));
+        assert_eq!(recorded_auto_step(&picked), None);
+
+        // ...and so does returning to automatic or resetting, where the tier is removed.
+        let on_disk_with_tier =
+            config_with("{reasoning_effort: high, auto_reasoning_effort: low}", "");
+        let mut back_to_auto = config_with("{}", "");
+        preserve_auto_reasoning(&mut back_to_auto, &on_disk_with_tier);
+        assert_eq!(manual_tier(&back_to_auto), None);
+        assert_eq!(recorded_auto_step(&back_to_auto), None);
+    }
+
+    #[test]
+    fn an_entry_that_already_carries_a_step_is_left_alone() {
+        let on_disk = config_with("{auto_reasoning_effort: low}", "");
+        let mut incoming = config_with("{auto_reasoning_effort: default}", "");
+
+        preserve_auto_reasoning(&mut incoming, &on_disk);
+
+        assert_eq!(recorded_auto_step(&incoming).as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn other_entries_and_custom_gateways_are_never_touched() {
+        let on_disk = config_with("{auto_reasoning_effort: low}", "");
+        for yaml in [
+            // Another model of the same provider.
+            "llm:\n  provider: qwen\n  qwen:\n    api_key: k\n    models:\n      - id: m2\n",
+            // The custom gateway is not among the providers with a request dialect.
+            "llm:\n  provider: custom_openai\n  custom_openai:\n    url: https://gateway.example/v1\n    api_key: k\n    models:\n      - id: m1\n",
+        ] {
+            let mut incoming: serde_norway::Value = serde_norway::from_str(yaml).unwrap();
+            let before = incoming.clone();
+
+            preserve_auto_reasoning(&mut incoming, &on_disk);
+
+            assert_eq!(incoming, before);
+        }
+    }
+
+    #[test]
+    fn saving_settings_through_the_manager_keeps_the_recorded_step() {
+        let (data, _resources, manager) = manager_with_model(None);
+        manager
+            .remember_auto_reasoning("qwen", "m1", None, Low)
+            .unwrap();
+        // The UI rebuilds the model list from what it displays: the tier and the
+        // other parameters, not the backend's field.
+        let mut config = manager.load_config().unwrap();
+        let models = config.llm.qwen.as_mut().unwrap().models.as_mut().unwrap();
+        models[0].params = Some(LlmModelParams {
+            temperature: Some(0.2),
+            ..Default::default()
+        });
+
+        manager
+            .save_config(&serde_norway::to_value(config).unwrap())
+            .unwrap();
+
+        assert_eq!(
+            params_on_disk(&data),
+            LlmModelParams {
+                auto_reasoning_effort: Some(Low),
+                temperature: Some(0.2),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn saving_a_manually_picked_tier_clears_the_recorded_step() {
+        let (data, _resources, manager) = manager_with_model(None);
+        manager
+            .remember_auto_reasoning("qwen", "m1", None, Low)
+            .unwrap();
+        let mut config = manager.load_config().unwrap();
+        let models = config.llm.qwen.as_mut().unwrap().models.as_mut().unwrap();
+        models[0].params = Some(LlmModelParams {
+            reasoning_effort: Some(Off),
+            ..Default::default()
+        });
+
+        manager
+            .save_config(&serde_norway::to_value(config).unwrap())
+            .unwrap();
+
+        assert_eq!(params_on_disk(&data).auto_reasoning_effort, None);
+        assert_eq!(params_on_disk(&data).reasoning_effort, Some(Off));
     }
 }

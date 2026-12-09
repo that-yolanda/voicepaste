@@ -2,7 +2,7 @@
 
 ## Overview
 
-The LLM module (`llm.rs`) provides AI-powered text polishing after ASR recognition. The recording pipeline calls `polish_transcript`, which resolves the active prompt template (and optional hotword hint) and returns a `PolishOutcome` (`NotPolished` / `Polished(text)` / `Failed(error)`); it internally calls the lower-level `call_llm_api`. All providers are accessed via OpenAI-compatible `/chat/completions` endpoints.
+The LLM module (`llm.rs`) provides AI-powered text polishing after ASR recognition. The recording pipeline calls `polish_transcript`, which resolves the active prompt template (and optional hotword hint) and returns a `PolishOutcome` (`NotPolished` / `Polished(text)` / `Failed(error)`); it internally calls the lower-level `call_llm`. All providers are accessed via OpenAI-compatible `/chat/completions` endpoints.
 
 ## Provider System
 
@@ -23,20 +23,136 @@ Defaults favor low-cost translation and transcript polishing. Saved model names 
 priority and are not automatically migrated. Ollama users must first download the
 default model with `ollama pull qwen3.5:4b`.
 
-`build_request_body` handles the new defaults' API requirements:
-
-- OpenAI Luna uses `reasoning_effort: "none"` and `max_completion_tokens`.
-- OpenRouter Luna uses `reasoning.effort: "none"`.
-- Anthropic Haiku 5.5 uses `thinking: { "type": "disabled" }`.
-- SiliconFlow Qwen3.5 uses `enable_thinking: false`.
-- Gemini 3.5 Flash-Lite keeps its default minimal thinking level.
-- Luna, Haiku 5.5, and Gemini 3.5 Flash-Lite requests omit `temperature`.
+Sampling parameters that a few models reject are still special-cased in
+`build_request_body`: GPT-6 Luna (OpenAI and OpenRouter), Claude Haiku 5.5, and
+Gemini 3.5 Flash-Lite omit `temperature`, and OpenAI's Luna uses
+`max_completion_tokens`.
 
 References: [OpenAI](https://developers.openai.com/api/docs/models/gpt-6-luna),
 [OpenRouter](https://openrouter.ai/openai/gpt-6-luna),
 [Claude thinking](https://platform.claude.com/docs/en/build-with-claude/thinking),
 [SiliconFlow](https://api-docs.siliconflow.cn/docs/api/chat-completions-post),
 [Gemini](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite).
+
+## Reasoning Strategy
+
+Polishing wants the least reasoning a model allows: reasoning slows the reply
+and can spend the whole output budget. The app keeps no table of what each
+model supports. It asks for "off" and steps down only when the provider
+refuses, then remembers the answer per model. Only the request dialect is
+provider-specific, so a new model from a known provider needs no change.
+
+### Per-model settings (`llm.<provider>.models[].params`)
+
+| Field | Values | Written by | Meaning |
+|-------|--------|------------|---------|
+| `reasoning_effort` | `none` `minimal` `low` `medium` `high` `xhigh` `max` | The user, with the slider | Manual tier. Absent means automatic |
+| `auto_reasoning_effort` | `low` `on` `default` | The backend only | Step the automatic chain last succeeded on after "off" was refused |
+
+- An unknown value reads as unset; it never stops the config from parsing.
+- `auto_reasoning_effort` lives on the model entry, so it disappears with the model.
+- The settings UI never sends `auto_reasoning_effort` back. `save_config`
+  restores it from disk unless the entry's manual tier or the provider's base
+  URL changed, so picking a tier, returning to automatic, and resetting all
+  make the next polish probe again.
+
+### Request dialect (`apply_reasoning`)
+
+| Provider | Off | A tier above off | On |
+|----------|-----|------------------|----|
+| `openai`, `gemini`, `ollama` | `reasoning_effort: "none"` | `reasoning_effort: "<tier>"` | not expressible |
+| `deepseek`, `bytedance` | `thinking: {type: "disabled"}` | `reasoning_effort: "<tier>"` | not expressible |
+| `qwen` | `enable_thinking: false` | `enable_thinking: true` + `reasoning_effort: "<tier>"` | not expressible |
+| `openrouter` | `reasoning: {effort: "none"}` | `reasoning: {effort: "<tier>"}` | not expressible |
+| `siliconflow` | `enable_thinking: false` | `enable_thinking: true` | `enable_thinking: true` |
+| `anthropic` | `thinking: {type: "disabled"}` | not expressible | not expressible |
+| `custom_openai` | nothing is sent | nothing is sent | nothing is sent |
+
+`default` sends no reasoning parameter on every provider. A step a provider
+cannot express sends nothing (`ReasoningStep::is_sent`).
+
+### Automatic chain (`automatic_chain`)
+
+| Provider | Steps, in order |
+|----------|-----------------|
+| `openai`, `gemini`, `ollama`, `deepseek`, `bytedance`, `qwen`, `openrouter` | off → low → default |
+| `siliconflow` | off → on → default |
+| `anthropic` | off → default |
+| `custom_openai` | default |
+
+### Request rules (`call_llm`)
+
+- A manual tier is sent as chosen. If the provider refuses it with HTTP 400 or
+  422, the refusal is reported: `llm.model_not_found` when the provider names
+  the model, otherwise `llm.reasoning_effort_rejected` with the tier.
+- In automatic mode a 400/422 moves to the next step at once. The decision
+  looks at the status code only, never at the error text.
+- A transient failure (429, 5xx, network, timeout, empty reply) repeats the
+  same request after a short backoff.
+- Every request counts against the same limit: at most 3 per call, 45 seconds
+  each, 90 seconds per polish and 45 seconds per settings test.
+- The automatic mode starts at the recorded step, and only moves forward from it.
+- `finish_reason: "length"` is a failure (`llm.output_truncated`, or
+  `llm.reasoning_truncated` when nothing was written), so a half-finished
+  polish is never pasted.
+
+### Recording the settled step
+
+Only a real polish records the step (`LlmPurpose::Polish`), and only when the
+reply that succeeded is complete and asked for something other than "off".
+`ConfigManager::remember_auto_reasoning` re-reads the file under the config
+lock and writes nothing when the entry is gone, a manual tier has been set, or
+the stored step changed since the request began. The file is replaced
+atomically; a failed write never withholds the polished text. The settings test
+(`LlmPurpose::Test`) sends the same requests but records nothing.
+
+### Known limits
+
+- In automatic mode any 400/422 steps down, so an unrelated 400 followed by a
+  lucky "low" is remembered until the user picks a tier and returns to automatic.
+- A model that accepts "off" and keeps thinking is not detected.
+- The recorded step does not know the endpoint. A URL edited by hand keeps the
+  old step until the provider refuses it.
+- Only `qwen`, `openrouter` field mappings are verified against live APIs; the
+  others follow provider documentation.
+
+### Where to change what
+
+| The change | Where |
+|------------|-------|
+| A provider renames its reasoning parameter | `apply_reasoning` and the table-driven test `every_provider_spells_every_step_in_its_own_dialect` |
+| A provider gains or loses a tier or an "on" form | `automatic_chain`, `ReasoningStep::is_sent`, `automatic_chain_only_offers_what_the_provider_can_express` |
+| Another provider gets a built-in dialect | `LLM_PROVIDERS`, `provider_config`, the two rows above |
+| The limits | `LLM_REQUEST_TIMEOUT`, `LLM_TOTAL_BUDGET`, `LLM_TEST_BUDGET`, `LLM_MAX_REQUESTS` |
+
+## Verifying the Reasoning Fallback
+
+The `live_` tests in `src-tauri/src/tests/llm_integration.rs` call one real
+model from a temporary data dir, so the user's `config.yaml` is never touched:
+
+```bash
+LLM_PROVIDER=qwen LLM_API_KEY=… LLM_MODEL=glm-5.3 \
+LLM_BASE_URL=https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1 \
+LLM_EXPECT_AUTO_STEP=low LLM_EXPECT_TEST_STEP=low \
+LLM_MANUAL_EFFORT=none LLM_MANUAL_EFFORT_REFUSED=1 \
+  cargo test --manifest-path src-tauri/Cargo.toml --features llm-integration live_
+```
+
+Leave `LLM_EXPECT_*` out for a model that accepts "off": the tests then check
+that nothing is recorded. In `voicepaste.log` a stepped-down polish shows
+`LLM request refused (llm.request_rejected); asking for reasoning "low" instead`
+followed by `LLM automatic reasoning settled on "low" for <model>; recorded`,
+and `auto_reasoning_effort: low` appears under the model in `config.yaml`.
+
+Release retests cover the recommended models and the known odd cases only:
+
+| Where | Model | Expect |
+|-------|-------|--------|
+| Qwen | `deepseek-v4.1-flash-1017` | Off accepted, nothing recorded |
+| Qwen | `glm-5.3` | Settles on low; manual off is refused |
+| OpenRouter | `openai/gpt-6-luna` | Off accepted, nothing recorded |
+| OpenRouter | `openai/gpt-5-nano` | Settles on low; manual off is refused |
+| OpenRouter | `mistralai/mistral-large-4-0` | Catalog says off works, the provider refuses it; settles on low |
 
 ## Configuration Layering
 
@@ -70,15 +186,15 @@ sequenceDiagram
 
     SM->>SM: stop_recording()
     SM->>SM: session.commit_and_await_final()
-    SM->>LLM: polish_transcript(config, prompts, active_prompt_id, hotwords, raw_text)
+    SM->>LLM: polish_transcript(config, prompts, active_prompt_id, hotwords, raw_text, config_manager)
 
     alt Main hotkey (active_prompt_id is None)
         LLM-->>SM: NotPolished → paste raw text
     else Prompt-specific hotkey
         LLM->>LLM: Resolve prompt template (or DEFAULT_STRUCTURE_PROMPT)
         LLM->>LLM: If hotword_llm_mode != "disabled" → append hotword hint
-        LLM->>LLM: call_llm_api → resolve provider config + prepend guard prompt
-        LLM->>API: POST {url}/chat/completions (30s timeout)
+        LLM->>LLM: call_llm → resolve provider config + prepend guard prompt
+        LLM->>API: POST {url}/chat/completions (≤ 45s, ≤ 3 requests, ≤ 90s per call)
         API-->>LLM: JSON response
         LLM->>LLM: Extract choices[0].message.content
         LLM-->>SM: Polished(text)
@@ -131,14 +247,19 @@ Controls whether hotwords are appended to the LLM system prompt (useful when the
    },
    ```
 
-3. **Add config resolution** in `get_active_provider_config()`:
+3. **Add config resolution** in `provider_config()`:
    ```rust
    "new_provider" => config.new_provider.as_ref(),
    ```
 
-4. **Add auth logic** in `call_llm_api()` if the provider uses non-standard authentication.
+4. **Add the provider to `LLM_PROVIDERS`** and give it a reasoning dialect:
+   a row in `apply_reasoning` (how it spells "off" and a tier), its steps in
+   `automatic_chain`, and what it cannot express in `ReasoningStep::is_sent`.
+   The table-driven tests fail until the rows agree.
 
-5. **Registry data**: add a provider entry (`credentials.llm` field declarations +
+5. **Add auth logic** in `send_request()` if the provider uses non-standard authentication.
+
+6. **Registry data**: add a provider entry (`credentials.llm` field declarations +
    `default_llm_url`) and its preset LLM models to `registry.json` — the settings
    UI (Model Services) picks them up without frontend code changes. Only a
-   provider with non-standard auth needs code (step 4).
+   provider with non-standard auth needs code (step 5).

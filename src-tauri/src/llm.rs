@@ -1,6 +1,10 @@
 use serde_json::json;
+use std::time::{Duration, Instant};
 
-use crate::config::{AppConfig, LlmConfig, LlmModelParams, PromptItem, ProviderConfig};
+use crate::config::{
+    AppConfig, AutoReasoningStep, ConfigManager, LlmConfig, LlmModelParams, PromptItem,
+    ProviderConfig, ReasoningEffort,
+};
 use crate::errors::{AppError, AppErrorCode};
 use crate::model::{ModelCategory, ModelRegistry};
 
@@ -45,6 +49,32 @@ fn get_provider_defaults(provider: &str) -> ProviderDefaults {
             default_url: "https://maas.qianwenaiapi.com/compatible-mode/v1",
         },
         _ => ProviderDefaults { default_url: "" },
+    }
+}
+
+/// LLM providers with a built-in request dialect, i.e. every section of `llm:`
+/// except the custom OpenAI-compatible gateway.
+pub(crate) const LLM_PROVIDERS: [&str; 9] = [
+    "deepseek",
+    "openai",
+    "anthropic",
+    "gemini",
+    "openrouter",
+    "siliconflow",
+    "ollama",
+    "bytedance",
+    "qwen",
+];
+
+/// Base URL a provider is called at: the configured one, else its default.
+/// Tells whether two configs point at the same endpoint even when one leaves
+/// the URL blank and the other spells out the default.
+pub(crate) fn provider_base_url(provider: &str, configured: &str) -> String {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        get_provider_defaults(provider).default_url.to_string()
+    } else {
+        trimmed.trim_end_matches('/').to_string()
     }
 }
 
@@ -197,6 +227,16 @@ struct VisibleModel {
     params: Option<LlmModelParams>,
 }
 
+impl From<&VisibleModel> for ResolvedModel {
+    fn from(model: &VisibleModel) -> Self {
+        Self {
+            entry_id: model.id.clone(),
+            request_id: model.request_id.clone(),
+            params: model.params.clone(),
+        }
+    }
+}
+
 /// Request model string for a registry preset (registry id → vendor string,
 /// e.g. doubao-seed-1-6 → doubao-seed-1-6-250615).
 fn preset_request_id(registry: &ModelRegistry, provider: &str, model_id: &str) -> Option<String> {
@@ -276,6 +316,14 @@ fn canonical_provider(provider: &str) -> &str {
     }
 }
 
+/// The active model of a provider: which config entry it is, the string sent
+/// as `model`, and the entry's parameter overrides.
+struct ResolvedModel {
+    entry_id: String,
+    request_id: String,
+    params: Option<LlmModelParams>,
+}
+
 /// Resolve the active model for a provider into its request string and
 /// per-model parameter overrides.
 ///
@@ -285,17 +333,17 @@ fn resolve_active_model(
     config: &LlmConfig,
     registry: &ModelRegistry,
     provider: &str,
-) -> Result<(String, Option<LlmModelParams>), AppError> {
+) -> Result<ResolvedModel, AppError> {
     let visible = visible_models(config, registry, provider);
     if let Some(id) = config.default_model.as_deref() {
         if let Some(found) = visible.iter().find(|v| v.id == id) {
-            return Ok((found.request_id.clone(), found.params.clone()));
+            return Ok(found.into());
         }
     }
-    if let Some(first) = visible.first() {
-        return Ok((first.request_id.clone(), first.params.clone()));
-    }
-    Err(llm_config_error(provider, "model"))
+    visible
+        .first()
+        .map(Into::into)
+        .ok_or_else(|| llm_config_error(provider, "model"))
 }
 
 /// Validate that LLM configuration has the minimum required fields. The error
@@ -355,6 +403,7 @@ pub async fn polish_transcript(
     hotwords: &[String],
     registry: &ModelRegistry,
     raw_text: &str,
+    config_manager: &ConfigManager,
 ) -> PolishOutcome {
     // Main hotkey (no prompt): paste raw text without polishing.
     let Some(pid) = active_prompt_id else {
@@ -388,21 +437,40 @@ pub async fn polish_transcript(
         }
     }
 
-    match call_llm_api(&config.llm, registry, raw_text, &system_prompt).await {
-        Ok(result) => PolishOutcome::Polished(result),
+    let reply = call_llm(
+        &config.llm,
+        registry,
+        raw_text,
+        &system_prompt,
+        LlmPurpose::Polish {
+            persist_to: config_manager,
+        },
+    )
+    .await;
+    match reply {
+        Ok(reply) => PolishOutcome::Polished(reply.text),
         Err(e) => PolishOutcome::Failed(e),
     }
 }
 
-/// Wall-clock budget for a single LLM attempt. Generous enough to ride out a
+/// Text and system prompt for the settings "test" button: a short built-in
+/// transcript run through the real polishing request.
+pub(crate) const TEST_TRANSCRIPT: &str = "那个我们明天再开会讨论一下这个方案吧";
+pub(crate) const TEST_PROMPT: &str = "整理这段语音转写内容，仅输出最终文本。";
+
+/// Wall-clock budget for a single LLM request. Generous enough to ride out a
 /// briefly degraded provider; with reasoning disabled a healthy response takes
 /// a few seconds, so hitting this means the service itself is struggling.
-const LLM_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
-/// Budget across all attempts. Caps how long the user can be left watching
-/// "润色中…" before the failure — and its retry offer — reaches them.
-const LLM_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
-/// How many attempts a single polishing call may spend, including the first.
-const LLM_MAX_ATTEMPTS: u32 = 3;
+const LLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+/// Budget across all requests of one polishing call. Caps how long the user
+/// can be left watching "润色中…" before the failure — and its retry offer —
+/// reaches them.
+const LLM_TOTAL_BUDGET: Duration = Duration::from_secs(90);
+/// The same budget for the settings "test" button, which has no retry offer.
+const LLM_TEST_BUDGET: Duration = Duration::from_secs(45);
+/// Requests one call may send in total. Reasoning fallbacks and transient
+/// retries share this count.
+const LLM_MAX_REQUESTS: u32 = 3;
 /// Default output budget, including reasoning where the provider counts it.
 const LLM_MAX_TOKENS: u32 = 8_000;
 
@@ -438,6 +506,11 @@ fn classify_transport_error(error: &reqwest::Error) -> AppErrorCode {
 
 /// Endpoint, credentials, model and per-model parameters for one LLM call.
 struct ResolvedLlm {
+    /// Canonical provider id: decides the request dialect and the config
+    /// section the entry lives in.
+    provider: String,
+    /// Id of the model entry in `llm.<provider>.models`.
+    entry_id: String,
     url: String,
     api_key: String,
     model: String,
@@ -450,7 +523,11 @@ fn resolve_endpoint(config: &LlmConfig, registry: &ModelRegistry) -> Result<Reso
     let provider_id = canonical_provider(&config.provider);
     let defaults = get_provider_defaults(provider_id);
 
-    let (model, params) = resolve_active_model(config, registry, provider_id)?;
+    let ResolvedModel {
+        entry_id,
+        request_id: model,
+        params,
+    } = resolve_active_model(config, registry, provider_id)?;
 
     let provider_cfg = provider_config(config, provider_id);
     let custom_section_present = provider_id == "custom_openai" && config.custom_openai.is_some();
@@ -478,6 +555,8 @@ fn resolve_endpoint(config: &LlmConfig, registry: &ModelRegistry) -> Result<Reso
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
 
     Ok(ResolvedLlm {
+        provider: provider_id.to_string(),
+        entry_id,
         url,
         api_key,
         model,
@@ -485,14 +564,155 @@ fn resolve_endpoint(config: &LlmConfig, registry: &ModelRegistry) -> Result<Reso
     })
 }
 
-/// Build the OpenAI-compatible payload. By default translations and polishing
-/// request no reasoning. Opting in leaves reasoning to the provider's default.
+/// What a request asks the provider about reasoning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReasoningStep {
+    /// A named tier; `ReasoningEffort::None` asks for no reasoning.
+    Tier(ReasoningEffort),
+    /// Enable reasoning without naming a tier (switch-only interfaces).
+    On,
+    /// Send no reasoning parameter and let the provider decide.
+    Default,
+}
+
+impl ReasoningStep {
+    /// Name reported in logs and in the settings test result: a tier name,
+    /// `on` or `default`.
+    fn label(self) -> String {
+        match self {
+            Self::Tier(tier) => tier.as_str().to_string(),
+            Self::On => "on".to_string(),
+            Self::Default => "default".to_string(),
+        }
+    }
+
+    fn from_auto(step: AutoReasoningStep) -> Self {
+        match step {
+            AutoReasoningStep::Low => Self::Tier(ReasoningEffort::Low),
+            AutoReasoningStep::On => Self::On,
+            AutoReasoningStep::Default => Self::Default,
+        }
+    }
+
+    fn auto_step(self) -> Option<AutoReasoningStep> {
+        match self {
+            Self::Tier(ReasoningEffort::Low) => Some(AutoReasoningStep::Low),
+            Self::On => Some(AutoReasoningStep::On),
+            Self::Default => Some(AutoReasoningStep::Default),
+            Self::Tier(_) => None,
+        }
+    }
+
+    /// Whether a request with this step carries a reasoning parameter at all.
+    /// The custom gateway's dialect is unknown, and the Anthropic compatibility
+    /// layer ignores tiers, so both send nothing beyond "off".
+    fn is_sent(self, provider_id: &str) -> bool {
+        match (provider_id, self) {
+            (_, Self::Default) => false,
+            ("custom_openai", _) => false,
+            ("anthropic", Self::Tier(tier)) => tier == ReasoningEffort::None,
+            ("siliconflow", _) => true,
+            (_, Self::On) => false,
+            _ => true,
+        }
+    }
+}
+
+/// Steps the automatic mode tries, in order, when the provider rejects the
+/// request. Interfaces differ only in what they can express once "off" is
+/// refused: tiered ones ask for `low`, switch-only ones can only turn
+/// reasoning on, and the rest leave it to the provider.
+fn automatic_chain(provider_id: &str) -> Vec<ReasoningStep> {
+    use ReasoningStep::{Default, On, Tier};
+    let off = Tier(ReasoningEffort::None);
+    match provider_id {
+        "openai" | "gemini" | "ollama" | "deepseek" | "bytedance" | "qwen" | "openrouter" => {
+            vec![off, Tier(ReasoningEffort::Low), Default]
+        }
+        "siliconflow" => vec![off, On, Default],
+        "anthropic" => vec![off, Default],
+        _ => vec![Default],
+    }
+}
+
+/// Write the provider's own spelling of a reasoning step into the request
+/// body. `Default` writes nothing.
+///
+/// This is the only place that knows a provider's request dialect; new models
+/// from a known provider need no change here. `is_sent` has already ruled out
+/// the steps a provider cannot express.
+fn apply_reasoning(body: &mut serde_json::Value, provider_id: &str, step: ReasoningStep) {
+    if !step.is_sent(provider_id) {
+        return;
+    }
+    match step {
+        ReasoningStep::Default => {}
+        // Switch-only interface: any tier above "off" just turns reasoning on.
+        ReasoningStep::On => body["enable_thinking"] = json!(true),
+        ReasoningStep::Tier(ReasoningEffort::None) => match provider_id {
+            "qwen" | "siliconflow" => body["enable_thinking"] = json!(false),
+            "deepseek" | "bytedance" | "anthropic" => {
+                body["thinking"] = json!({ "type": "disabled" });
+            }
+            "openrouter" => body["reasoning"] = json!({ "effort": "none" }),
+            _ => body["reasoning_effort"] = json!("none"),
+        },
+        ReasoningStep::Tier(tier) => match provider_id {
+            "qwen" => {
+                body["enable_thinking"] = json!(true);
+                body["reasoning_effort"] = json!(tier.as_str());
+            }
+            "openrouter" => body["reasoning"] = json!({ "effort": tier.as_str() }),
+            "siliconflow" => body["enable_thinking"] = json!(true),
+            _ => body["reasoning_effort"] = json!(tier.as_str()),
+        },
+    }
+}
+
+/// Why an LLM request is made: picks the request budget and whether the
+/// automatic reasoning result is persisted.
+pub(crate) enum LlmPurpose<'a> {
+    /// A real polish. Records the step the automatic chain settled on.
+    Polish { persist_to: &'a ConfigManager },
+    /// The settings "test" button. Sends the same requests but leaves the
+    /// stored result alone.
+    Test,
+}
+
+impl LlmPurpose<'_> {
+    fn budget(&self) -> Duration {
+        match self {
+            Self::Polish { .. } => LLM_TOTAL_BUDGET,
+            Self::Test => LLM_TEST_BUDGET,
+        }
+    }
+}
+
+/// A successful LLM reply and the reasoning step that produced it.
+pub(crate) struct LlmReply {
+    pub text: String,
+    /// What the accepted request asked for: a tier name, `on` or `default`.
+    pub reasoning_step: String,
+}
+
+impl std::fmt::Debug for LlmReply {
+    /// The polished text is user content: only its length is ever shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmReply")
+            .field("text_chars", &self.text.chars().count())
+            .field("reasoning_step", &self.reasoning_step)
+            .finish()
+    }
+}
+
+/// Build the OpenAI-compatible payload for one reasoning step.
 fn build_request_body(
     provider_id: &str,
     model: &str,
     guarded_system: &str,
     text: &str,
     params: Option<&LlmModelParams>,
+    step: ReasoningStep,
 ) -> serde_json::Value {
     let mut body = json!({
         "model": model,
@@ -517,17 +737,7 @@ fn build_request_body(
         body.as_object_mut().unwrap().remove("temperature");
     }
 
-    if !params.and_then(|p| p.reasoning_enabled).unwrap_or_default() {
-        match provider_id {
-            "qwen" | "siliconflow" => body["enable_thinking"] = json!(false),
-            "deepseek" | "bytedance" | "anthropic" => {
-                body["thinking"] = json!({ "type": "disabled" });
-            }
-            "openrouter" => body["reasoning"] = json!({ "effort": "none" }),
-            "openai" | "gemini" | "ollama" => body["reasoning_effort"] = json!("none"),
-            _ => {}
-        }
-    }
+    apply_reasoning(&mut body, provider_id, step);
 
     // User-set per-model inference parameters win last — an explicit choice in
     // the model drawer overrides the provider-level defaults above. Luna keeps
@@ -649,10 +859,6 @@ fn parse_completion(
 
     let message = choice.get("message").unwrap_or(&serde_json::Value::Null);
     let content = extract_message_content(message);
-    if !content.is_empty() {
-        return Ok(content);
-    }
-
     let finish_reason = choice
         .get("finish_reason")
         .and_then(|r| r.as_str())
@@ -663,10 +869,20 @@ fn parse_completion(
         .map(|r| r.chars().count())
         .unwrap_or(0);
 
-    // Budget exhausted by reasoning: the model thought until it was cut off.
     if finish_reason == "length" {
-        return Err(AppError::new(AppErrorCode::LlmReasoningTruncated)
-            .with_detail(format!("reasoning_content: {reasoning_chars} chars")));
+        // Budget exhausted by reasoning: the model thought until it was cut off.
+        if content.is_empty() {
+            return Err(AppError::new(AppErrorCode::LlmReasoningTruncated)
+                .with_detail(format!("reasoning_content: {reasoning_chars} chars")));
+        }
+        // A reply cut off by the output limit is never delivered, even when part
+        // of it was written: pasting half of a long dictation is worse than
+        // pasting none. Only the length is reported, never the text itself.
+        return Err(AppError::new(AppErrorCode::LlmOutputTruncated)
+            .with_detail(format!("content: {} chars", content.chars().count())));
+    }
+    if !content.is_empty() {
+        return Ok(content);
     }
     if reasoning_chars > 0 {
         return Err(
@@ -684,79 +900,204 @@ fn parse_completion(
     }
 }
 
-/// Call the LLM, retrying transient failures with a short backoff.
+/// Call the LLM once, with the shared reasoning fallback and request budget.
 ///
-/// Only retryable codes are retried: a wrong model name or a rejected key
-/// fails immediately rather than burning the user's time on three identical
-/// rejections.
-pub async fn call_llm_api(
+/// A manual tier is sent as configured; when the provider refuses it outright
+/// (HTTP 400 or 422) the refusal is reported as is. In automatic mode such a
+/// refusal moves to the next step of the provider's chain instead of being
+/// retried. Transient failures repeat the same request after a short backoff.
+/// Every request counts against the same limit, and none may outlive the
+/// budget of the call.
+pub(crate) async fn call_llm(
     config: &LlmConfig,
     registry: &ModelRegistry,
     text: &str,
     system_prompt: &str,
-) -> Result<String, AppError> {
-    let started = std::time::Instant::now();
-    let mut attempt = 1;
-    loop {
-        match call_llm_once(config, registry, text, system_prompt).await {
-            Ok(content) => return Ok(content),
-            Err(error) => {
-                if attempt >= LLM_MAX_ATTEMPTS || !error.code.is_retryable() {
-                    return Err(error);
+    purpose: LlmPurpose<'_>,
+) -> Result<LlmReply, AppError> {
+    let started = Instant::now();
+    let budget = purpose.budget();
+    let resolved = resolve_endpoint(config, registry)?;
+    let params = resolved.params.as_ref();
+
+    // Which steps this call may try, where to start, and whether the tier is
+    // the user's (manual) or probed (automatic).
+    let (steps, mut at, saved, automatic) = match params.and_then(|p| p.reasoning_effort) {
+        Some(tier) => (vec![ReasoningStep::Tier(tier)], 0, None, false),
+        None => {
+            let steps = automatic_chain(&resolved.provider);
+            let saved = params.and_then(|p| p.auto_reasoning_effort);
+            // A stored step this provider's chain cannot express counts as unset.
+            let at = saved
+                .and_then(|step| {
+                    steps
+                        .iter()
+                        .position(|candidate| *candidate == ReasoningStep::from_auto(step))
+                })
+                .unwrap_or(0);
+            (steps, at, saved, true)
+        }
+    };
+
+    let mut sent = 0;
+    let mut last_error: Option<AppError> = None;
+    while sent < LLM_MAX_REQUESTS {
+        let remaining = budget.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        let step = steps[at];
+        sent += 1;
+        // A request gets at most the per-request timeout, and never more than
+        // the budget has left, so a slow attempt cannot overrun the call.
+        let limit = LLM_REQUEST_TIMEOUT.min(remaining);
+        let failure =
+            match tokio::time::timeout(limit, send_request(&resolved, text, system_prompt, step))
+                .await
+            {
+                Ok(Ok(text)) => {
+                    if let (true, LlmPurpose::Polish { persist_to }) =
+                        (automatic && at > 0, &purpose)
+                    {
+                        record_auto_reasoning(persist_to, &resolved, saved, step);
+                    }
+                    return Ok(LlmReply {
+                        text,
+                        reasoning_step: step.label(),
+                    });
                 }
-                // Another attempt could outlast the budget: fail now so the user
-                // gets the reason and the retry offer instead of a longer wait.
-                if started.elapsed() + LLM_REQUEST_TIMEOUT > LLM_TOTAL_BUDGET {
-                    crate::log_rec!(
-                        warn,
-                        "LLM budget spent after {}s, not retrying: {}",
-                        started.elapsed().as_secs(),
-                        error
-                    );
-                    return Err(error);
-                }
-                let backoff = std::time::Duration::from_millis(400 * u64::from(attempt));
+                Ok(Err(failure)) => failure,
+                Err(_) => AttemptFailure::Failed(
+                    AppError::new(AppErrorCode::LlmTimeout)
+                        .with_detail(format!("no reply within {}s", limit.as_secs())),
+                ),
+            };
+        match failure {
+            // Automatic mode: the provider refused this exact request, so ask
+            // for less reasoning rather than repeat what was just refused.
+            AttemptFailure::Rejected(error) if automatic && at + 1 < steps.len() => {
                 crate::log_rec!(
                     warn,
-                    "LLM attempt {}/{} failed ({}), retrying in {}ms",
-                    attempt,
-                    LLM_MAX_ATTEMPTS,
+                    "LLM request refused ({}); asking for reasoning \"{}\" instead",
+                    error,
+                    steps[at + 1].label()
+                );
+                at += 1;
+                last_error = Some(error);
+            }
+            AttemptFailure::Rejected(error) => {
+                return Err(manual_rejection(automatic, &resolved, step, error))
+            }
+            AttemptFailure::Failed(error) if error.code.is_retryable() => {
+                if sent >= LLM_MAX_REQUESTS {
+                    return Err(error);
+                }
+                let backoff = Duration::from_millis(400 * u64::from(sent));
+                crate::log_rec!(
+                    warn,
+                    "LLM request {} of {} failed ({}), retrying in {}ms",
+                    sent,
+                    LLM_MAX_REQUESTS,
                     error,
                     backoff.as_millis()
                 );
                 tokio::time::sleep(backoff).await;
-                attempt += 1;
+                last_error = Some(error);
             }
+            AttemptFailure::Failed(error) => return Err(error),
         }
+    }
+    Err(last_error.unwrap_or_else(|| AppError::new(AppErrorCode::LlmTimeout)))
+}
+
+/// How a refusal (HTTP 400/422) is reported once no fallback is left. In
+/// automatic mode it is simply the provider's error. A manual tier that was
+/// actually sent and refused names the tier, unless the error already points
+/// elsewhere, such as a missing model.
+fn manual_rejection(
+    automatic: bool,
+    resolved: &ResolvedLlm,
+    step: ReasoningStep,
+    error: AppError,
+) -> AppError {
+    let tier_refused = !automatic
+        && step.is_sent(&resolved.provider)
+        && error.code == AppErrorCode::LlmRequestRejected;
+    if !tier_refused {
+        return error;
+    }
+    AppError::new(AppErrorCode::LlmReasoningEffortRejected)
+        .with_param("effort", step.label())
+        .with_detail(error.detail.unwrap_or_default())
+}
+
+/// Store the step the automatic chain succeeded on, so the next polish starts
+/// there instead of repeating the refused request.
+fn record_auto_reasoning(
+    persist_to: &ConfigManager,
+    resolved: &ResolvedLlm,
+    expected: Option<AutoReasoningStep>,
+    step: ReasoningStep,
+) {
+    let Some(settled) = step.auto_step() else {
+        return;
+    };
+    match persist_to.remember_auto_reasoning(&resolved.provider, &resolved.entry_id, expected, settled)
+    {
+        Ok(true) => crate::log_rec!(
+            info,
+            "LLM automatic reasoning settled on \"{}\" for {}; recorded",
+            step.label(),
+            resolved.model
+        ),
+        Ok(false) => crate::log_rec!(
+            debug,
+            "LLM automatic reasoning settled on \"{}\"; not recorded because the model's settings changed",
+            step.label()
+        ),
+        Err(error) => crate::log_rec!(
+            warn,
+            "Could not record the automatic reasoning step: {}",
+            error
+        ),
     }
 }
 
-/// One LLM attempt against the OpenAI-compatible chat-completions endpoint.
-pub(crate) async fn call_llm_once(
-    config: &LlmConfig,
-    registry: &ModelRegistry,
+/// Why a single request did not produce a reply.
+enum AttemptFailure {
+    /// HTTP 400 or 422: the provider refused this exact request.
+    Rejected(AppError),
+    /// Any other failure. `error.code.is_retryable()` says whether repeating
+    /// the same request could help.
+    Failed(AppError),
+}
+
+/// Send one request to the OpenAI-compatible chat-completions endpoint.
+async fn send_request(
+    resolved: &ResolvedLlm,
     text: &str,
     system_prompt: &str,
-) -> Result<String, AppError> {
-    let provider_id = config.provider.clone();
-    let resolved = resolve_endpoint(config, registry)?;
-
+    step: ReasoningStep,
+) -> Result<String, AttemptFailure> {
+    use AttemptFailure::Failed;
     let guarded_system = format!("{}\n\n{}", VOICE_TRANSCRIPT_GUARD_PROMPT, system_prompt);
     let body = build_request_body(
-        &provider_id,
+        &resolved.provider,
         &resolved.model,
         &guarded_system,
         text,
         resolved.params.as_ref(),
+        step,
     );
 
     // Verbose request logging so the exact payload can be replayed in Postman
     // to distinguish model-capability issues from wiring bugs.
     crate::log_rec!(
         debug,
-        "LLM request → provider={}, model={}",
-        provider_id,
-        resolved.model
+        "LLM request → provider={}, model={}, reasoning={}",
+        resolved.provider,
+        resolved.model,
+        step.label()
     );
     crate::log_rec!(
         debug,
@@ -771,45 +1112,51 @@ pub(crate) async fn call_llm_once(
         text.chars().take(500).collect::<String>()
     );
 
-    let url = resolved.url;
-    let api_key = resolved.api_key;
-    let mut request = http_client().post(&url).json(&body);
+    let api_key = &resolved.api_key;
+    let transport = |error: reqwest::Error| -> AppError {
+        let code = classify_transport_error(&error);
+        let detail =
+            crate::logger::redact_credentials(&error.without_url().to_string(), &[api_key]);
+        AppError::new(code).with_detail(clamp_detail(detail))
+    };
+    let mut request = http_client().post(&resolved.url).json(&body);
     if !api_key.is_empty() {
-        if provider_id == "anthropic" {
+        if resolved.provider == "anthropic" {
             request = request
-                .header("x-api-key", &api_key)
+                .header("x-api-key", api_key.as_str())
                 .header("anthropic-version", "2023-06-01");
-        } else if provider_id == "gemini" {
-            request = request.query(&[("key", &api_key)]);
+        } else if resolved.provider == "gemini" {
+            request = request.query(&[("key", api_key.as_str())]);
         } else {
             request = request.header("Authorization", format!("Bearer {}", api_key));
         }
     }
-
-    let response = request.send().await.map_err(|e| {
-        let code = classify_transport_error(&e);
-        let detail = crate::logger::redact_credentials(&e.without_url().to_string(), &[&api_key]);
-        AppError::new(code).with_detail(clamp_detail(detail))
-    })?;
+    let response = request
+        .send()
+        .await
+        .map_err(|error| Failed(transport(error)))?;
 
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
-        let body = crate::logger::redact_credentials(&body, &[&api_key, &url]);
+        let body = crate::logger::redact_credentials(&body, &[api_key, &resolved.url]);
         let error = classify_http_error(status.as_u16(), &body);
         crate::log_rec!(warn, "LLM HTTP {} → {}", status.as_u16(), error);
-        return Err(error);
+        return Err(match status.as_u16() {
+            400 | 422 => AttemptFailure::Rejected(error),
+            _ => Failed(error),
+        });
     }
 
-    let raw = response.text().await.map_err(|e| {
-        let code = classify_transport_error(&e);
-        let detail = crate::logger::redact_credentials(&e.without_url().to_string(), &[&api_key]);
-        AppError::new(code).with_detail(clamp_detail(detail))
+    let raw = response
+        .text()
+        .await
+        .map_err(|error| Failed(transport(error)))?;
+    let response_json: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+        Failed(AppError::new(AppErrorCode::LlmParseFailed).with_detail(error.to_string()))
     })?;
-    let response_json: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| AppError::new(AppErrorCode::LlmParseFailed).with_detail(e.to_string()))?;
 
-    parse_completion(&response_json, &[&api_key, &url])
+    parse_completion(&response_json, &[api_key, &resolved.url]).map_err(Failed)
 }
 
 /// `llm.test_failed` with the provider name for the toast interpolation.
@@ -1203,9 +1550,15 @@ mod tests {
         });
         config.url = Some(server.uri());
         config.api_key = Some(api_key.into());
-        let error = call_llm_once(&config, &empty_registry(), "text", "prompt")
-            .await
-            .unwrap_err();
+        let error = call_llm(
+            &config,
+            &empty_registry(),
+            "text",
+            "prompt",
+            LlmPurpose::Test,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.code, AppErrorCode::LlmAuthInvalid);
         assert_eq!(error.detail.as_deref(), Some("Invalid API key: [REDACTED]"));
         assert!(!error.to_string().contains(api_key));
@@ -1227,9 +1580,15 @@ mod tests {
         });
         config.url = Some(endpoint);
         config.api_key = Some("private-gemini-credential".into());
-        let error = call_llm_once(&config, &empty_registry(), "text", "prompt")
-            .await
-            .unwrap_err();
+        let error = call_llm(
+            &config,
+            &empty_registry(),
+            "text",
+            "prompt",
+            LlmPurpose::Test,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.code, AppErrorCode::LlmNetwork);
         let detail = error.detail.as_deref().unwrap_or_default();
         assert!(!detail.contains("private-"));
@@ -1247,15 +1606,44 @@ mod tests {
 
     // ── request body tests ─────────────────────────────────────────────────
 
+    /// The "off" step as the automatic chain spells it.
+    fn off() -> ReasoningStep {
+        ReasoningStep::Tier(ReasoningEffort::None)
+    }
+
+    /// Parameters that pin a model to a manually chosen tier.
+    fn manual(tier: ReasoningEffort) -> Option<LlmModelParams> {
+        Some(LlmModelParams {
+            reasoning_effort: Some(tier),
+            ..Default::default()
+        })
+    }
+
+    /// Only the reasoning-related fields of a request body.
+    fn reasoning_fields(body: &serde_json::Value) -> serde_json::Value {
+        let mut fields = serde_json::Map::new();
+        for key in [
+            "enable_thinking",
+            "thinking",
+            "reasoning",
+            "reasoning_effort",
+        ] {
+            if let Some(value) = body.get(key) {
+                fields.insert(key.to_string(), value.clone());
+            }
+        }
+        serde_json::Value::Object(fields)
+    }
+
     #[test]
     fn luna_requests_disable_thinking_without_legacy_parameters() {
-        let body = build_request_body("openai", "gpt-6-luna", "sys", "hi", None);
+        let body = build_request_body("openai", "gpt-6-luna", "sys", "hi", None, off());
         assert_eq!(body["reasoning_effort"], json!("none"));
         assert_eq!(body["max_completion_tokens"], json!(LLM_MAX_TOKENS));
         assert!(body.get("max_tokens").is_none());
         assert!(body.get("temperature").is_none());
 
-        let body = build_request_body("openrouter", "openai/gpt-6-luna", "sys", "hi", None);
+        let body = build_request_body("openrouter", "openai/gpt-6-luna", "sys", "hi", None, off());
         assert_eq!(body["reasoning"]["effort"], json!("none"));
         assert_eq!(body["max_tokens"], json!(LLM_MAX_TOKENS));
         assert!(body.get("temperature").is_none());
@@ -1263,73 +1651,153 @@ mod tests {
 
     #[test]
     fn haiku_requests_disable_thinking_and_omit_rejected_temperature() {
-        let body = build_request_body("anthropic", "claude-haiku-5-5", "sys", "hi", None);
+        let body = build_request_body("anthropic", "claude-haiku-5-5", "sys", "hi", None, off());
         assert_eq!(body["thinking"]["type"], json!("disabled"));
         assert!(body.get("temperature").is_none());
         assert_eq!(body["messages"][0]["content"], json!("sys"));
     }
 
     #[test]
-    fn blank_reasoning_settings_disable_thinking_by_provider() {
-        for (provider, field, expected) in [
-            ("qwen", "enable_thinking", json!(false)),
-            ("siliconflow", "enable_thinking", json!(false)),
-            ("deepseek", "thinking", json!({ "type": "disabled" })),
-            ("bytedance", "thinking", json!({ "type": "disabled" })),
-            ("anthropic", "thinking", json!({ "type": "disabled" })),
-            ("openrouter", "reasoning", json!({ "effort": "none" })),
-            ("openai", "reasoning_effort", json!("none")),
-            ("gemini", "reasoning_effort", json!("none")),
-            ("ollama", "reasoning_effort", json!("none")),
-        ] {
-            let body = build_request_body(provider, "new-model", "sys", "hi", None);
-            assert_eq!(body[field], expected, "{provider}");
-            assert_eq!(body["max_tokens"], json!(8_000), "{provider}");
-        }
-    }
-
-    #[test]
-    fn enabled_reasoning_defers_to_provider_defaults() {
-        let params = LlmModelParams {
-            reasoning_enabled: Some(true),
-            ..Default::default()
-        };
-        for provider in [
-            "qwen",
-            "siliconflow",
-            "deepseek",
-            "bytedance",
-            "anthropic",
-            "openrouter",
-            "openai",
-            "gemini",
-            "ollama",
-            "custom_openai",
-        ] {
-            let body = build_request_body(provider, "new-model", "sys", "hi", Some(&params));
-            for field in [
-                "enable_thinking",
-                "thinking",
-                "reasoning",
-                "reasoning_effort",
-                "think",
-            ] {
-                assert!(body.get(field).is_none(), "{provider}: {field}");
+    fn every_provider_spells_every_step_in_its_own_dialect() {
+        use ReasoningEffort::{Low, Medium, None as Off};
+        use ReasoningStep::{Default, On, Tier};
+        // (provider, [(step, expected reasoning fields)]).
+        // "default" and every step a provider cannot express send nothing.
+        let table = [
+            (
+                "openai",
+                vec![
+                    (Tier(Off), json!({ "reasoning_effort": "none" })),
+                    (Tier(Low), json!({ "reasoning_effort": "low" })),
+                    (Tier(Medium), json!({ "reasoning_effort": "medium" })),
+                ],
+            ),
+            (
+                "gemini",
+                vec![
+                    (Tier(Off), json!({ "reasoning_effort": "none" })),
+                    (Tier(Low), json!({ "reasoning_effort": "low" })),
+                    (Tier(Medium), json!({ "reasoning_effort": "medium" })),
+                ],
+            ),
+            (
+                "ollama",
+                vec![
+                    (Tier(Off), json!({ "reasoning_effort": "none" })),
+                    (Tier(Low), json!({ "reasoning_effort": "low" })),
+                    (Tier(Medium), json!({ "reasoning_effort": "medium" })),
+                ],
+            ),
+            (
+                "deepseek",
+                vec![
+                    (Tier(Off), json!({ "thinking": { "type": "disabled" } })),
+                    (Tier(Low), json!({ "reasoning_effort": "low" })),
+                    (Tier(Medium), json!({ "reasoning_effort": "medium" })),
+                ],
+            ),
+            (
+                "bytedance",
+                vec![
+                    (Tier(Off), json!({ "thinking": { "type": "disabled" } })),
+                    (Tier(Low), json!({ "reasoning_effort": "low" })),
+                    (Tier(Medium), json!({ "reasoning_effort": "medium" })),
+                ],
+            ),
+            (
+                "qwen",
+                vec![
+                    (Tier(Off), json!({ "enable_thinking": false })),
+                    (
+                        Tier(Low),
+                        json!({ "enable_thinking": true, "reasoning_effort": "low" }),
+                    ),
+                    (
+                        Tier(Medium),
+                        json!({ "enable_thinking": true, "reasoning_effort": "medium" }),
+                    ),
+                ],
+            ),
+            (
+                "openrouter",
+                vec![
+                    (Tier(Off), json!({ "reasoning": { "effort": "none" } })),
+                    (Tier(Low), json!({ "reasoning": { "effort": "low" } })),
+                    (Tier(Medium), json!({ "reasoning": { "effort": "medium" } })),
+                ],
+            ),
+            // Switch-only: any tier above "off", and the "on" step, all enable.
+            (
+                "siliconflow",
+                vec![
+                    (Tier(Off), json!({ "enable_thinking": false })),
+                    (Tier(Low), json!({ "enable_thinking": true })),
+                    (Tier(Medium), json!({ "enable_thinking": true })),
+                    (On, json!({ "enable_thinking": true })),
+                ],
+            ),
+            // The compatibility layer ignores tiers: only "off" is expressible.
+            (
+                "anthropic",
+                vec![(Tier(Off), json!({ "thinking": { "type": "disabled" } }))],
+            ),
+            ("custom_openai", vec![]),
+        ];
+        let every_step = [Tier(Off), Tier(Low), Tier(Medium), On, Default];
+        for (provider, spelled) in table {
+            for step in every_step {
+                let expected = spelled
+                    .iter()
+                    .find(|(candidate, _)| *candidate == step)
+                    .map(|(_, fields)| fields.clone())
+                    .unwrap_or_else(|| json!({}));
+                let body = build_request_body(provider, "new-model", "sys", "hi", None, step);
+                assert_eq!(
+                    reasoning_fields(&body),
+                    expected,
+                    "{provider}: {}",
+                    step.label()
+                );
+                // Sampling and output budget are independent of the reasoning step.
+                assert_eq!(body["max_tokens"], json!(LLM_MAX_TOKENS), "{provider}");
             }
         }
     }
 
     #[test]
-    fn custom_gateway_uses_its_default_reasoning() {
-        let body = build_request_body("custom_openai", "new-model", "sys", "hi", None);
-        for field in [
-            "enable_thinking",
-            "thinking",
-            "reasoning",
-            "reasoning_effort",
-            "think",
+    fn automatic_chain_only_offers_what_the_provider_can_express() {
+        use ReasoningEffort::{Low, None as Off};
+        use ReasoningStep::{Default, On, Tier};
+        let tiered = vec![Tier(Off), Tier(Low), Default];
+        for provider in [
+            "openai",
+            "gemini",
+            "ollama",
+            "deepseek",
+            "bytedance",
+            "qwen",
+            "openrouter",
         ] {
-            assert!(body.get(field).is_none(), "{field}");
+            assert_eq!(automatic_chain(provider), tiered, "{provider}");
+        }
+        assert_eq!(automatic_chain("siliconflow"), vec![Tier(Off), On, Default]);
+        assert_eq!(automatic_chain("anthropic"), vec![Tier(Off), Default]);
+        assert_eq!(automatic_chain("custom_openai"), vec![Default]);
+    }
+
+    #[test]
+    fn default_step_sends_nothing_on_any_provider() {
+        for provider in LLM_PROVIDERS.into_iter().chain(["custom_openai"]) {
+            let body = build_request_body(
+                provider,
+                "new-model",
+                "sys",
+                "hi",
+                None,
+                ReasoningStep::Default,
+            );
+            assert_eq!(reasoning_fields(&body), json!({}), "{provider}");
+            assert!(!ReasoningStep::Default.is_sent(provider));
         }
     }
 
@@ -1338,7 +1806,7 @@ mod tests {
         let config = make_openai_config();
         let resolved = resolve_endpoint(&config, &empty_registry()).unwrap();
         assert_eq!(resolved.model, "gpt-4.1-mini");
-        let body = build_request_body("openai", &resolved.model, "sys", "hi", None);
+        let body = build_request_body("openai", &resolved.model, "sys", "hi", None, off());
         assert_eq!(body["temperature"], json!(0.3));
         assert_eq!(body["max_tokens"], json!(8_000));
     }
@@ -1438,7 +1906,14 @@ mod tests {
             top_p: Some(0.5),
             ..Default::default()
         };
-        let body = build_request_body("deepseek", "deepseek-flash", "sys", "hi", Some(&params));
+        let body = build_request_body(
+            "deepseek",
+            "deepseek-flash",
+            "sys",
+            "hi",
+            Some(&params),
+            off(),
+        );
         assert_eq!(body["temperature"], json!(0.9));
         assert_eq!(body["max_tokens"], json!(512));
         assert_eq!(body["top_p"], json!(0.5));
@@ -1450,7 +1925,7 @@ mod tests {
             max_tokens: Some(256),
             ..Default::default()
         };
-        let body = build_request_body("openai", "gpt-6-luna", "sys", "hi", Some(&params));
+        let body = build_request_body("openai", "gpt-6-luna", "sys", "hi", Some(&params), off());
         assert_eq!(body["max_completion_tokens"], json!(256));
         assert!(body.get("max_tokens").is_none());
     }
@@ -1502,19 +1977,21 @@ mod tests {
             resolved.model
         );
         let started = std::time::Instant::now();
-        let output = call_llm_once(
+        let reply = call_llm(
             &config,
             &registry,
             "今天我们讨论了项目进度然后决定明天继续测试",
             "整理输入文本，补充标点，保留原意，仅输出整理后的文本。",
+            LlmPurpose::Test,
         )
         .await
         .unwrap();
-        assert!(!output.trim().is_empty());
+        assert!(!reply.text.trim().is_empty());
         println!(
-            "Qwen polishing: {} ms; output: {}",
+            "Qwen polishing: {} ms; reasoning step: {}; output: {}",
             started.elapsed().as_millis(),
-            output
+            reply.reasoning_step,
+            reply.text
         );
     }
 
@@ -1677,11 +2154,601 @@ mod tests {
                 "models": [{"id": "deepseek-v4.1-flash-1017", "params": {"temperature": 0.2, "max_tokens": 512}}]}
         })).unwrap();
         assert_eq!(
-            call_llm_once(&config, &empty_registry(), "hi", "polish")
+            call_llm(&config, &empty_registry(), "hi", "polish", LlmPurpose::Test)
                 .await
-                .unwrap(),
+                .unwrap()
+                .text,
             "Hello"
         );
+    }
+
+    #[test]
+    fn partial_reply_cut_off_by_the_output_limit_is_not_accepted() {
+        // Pasting half of a long dictation is worse than pasting none, so a
+        // reply that ran into the output limit is a failure even when part of
+        // it was written.
+        let body = json!({"choices":[{
+            "message":{"content":"整理到一半的正文","reasoning_content":""},
+            "finish_reason":"length"
+        }]});
+        let error = parse_completion(&body, &[]).unwrap_err();
+        assert_eq!(error.code, AppErrorCode::LlmOutputTruncated);
+        assert!(!error.code.is_retryable());
+        // The unfinished text itself never leaves this function.
+        assert!(!error.detail.as_deref().unwrap_or_default().contains("整理"));
+    }
+
+    /// The reasoning fallback and request budget of `call_llm`.
+    mod fallback_tests {
+        use super::*;
+        use crate::config::{AutoReasoningStep, ConfigManager, ReasoningEffort};
+        use wiremock::{
+            matchers::{body_partial_json, method},
+            Mock, MockServer, ResponseTemplate,
+        };
+
+        /// Matches request bodies that do not contain `text`.
+        struct Without(&'static str);
+
+        impl wiremock::Match for Without {
+            fn matches(&self, request: &wiremock::Request) -> bool {
+                !String::from_utf8_lossy(&request.body).contains(self.0)
+            }
+        }
+
+        /// A successful completion carrying `text`.
+        fn reply(text: &str) -> ResponseTemplate {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"content": text}, "finish_reason": "stop"}]
+            }))
+        }
+
+        /// HTTP 400 with the provider's explanation.
+        fn refused(message: &str) -> ResponseTemplate {
+            ResponseTemplate::new(400).set_body_json(json!({ "error": { "message": message } }))
+        }
+
+        /// A config for `provider` whose only model is called at the mock server.
+        fn server_config(
+            provider: &str,
+            server: &MockServer,
+            params: Option<LlmModelParams>,
+        ) -> LlmConfig {
+            let mut config = make_llm_config(provider);
+            let section = ProviderConfig {
+                url: server.uri(),
+                api_key: "test-key".into(),
+                models: Some(vec![LlmModelEntry {
+                    id: "test-model".into(),
+                    params,
+                    ..Default::default()
+                }]),
+            };
+            match provider {
+                "qwen" => config.qwen = Some(section),
+                "openrouter" => config.openrouter = Some(section),
+                "siliconflow" => config.siliconflow = Some(section),
+                "anthropic" => config.anthropic = Some(section),
+                "custom_openai" => config.custom_openai = Some(section),
+                _ => config.openai = Some(section),
+            }
+            config
+        }
+
+        async fn test_call(config: &LlmConfig) -> Result<LlmReply, AppError> {
+            call_llm(config, &empty_registry(), "hi", "polish", LlmPurpose::Test).await
+        }
+
+        async fn request_bodies(server: &MockServer) -> Vec<serde_json::Value> {
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .map(|request| serde_json::from_slice(&request.body).unwrap())
+                .collect()
+        }
+
+        /// Reasoning-related fields of each request the server received.
+        async fn sent_reasoning(server: &MockServer) -> Vec<serde_json::Value> {
+            request_bodies(server)
+                .await
+                .iter()
+                .map(reasoning_fields)
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn automatic_mode_steps_down_when_the_provider_refuses_off() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"enable_thinking": false})))
+                .respond_with(refused(
+                    "The value of the enable_thinking parameter is restricted to True.",
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(
+                    json!({"enable_thinking": true, "reasoning_effort": "low"}),
+                ))
+                .respond_with(reply("ok"))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let reply = test_call(&server_config("qwen", &server, None))
+                .await
+                .unwrap();
+
+            assert_eq!(reply.text, "ok");
+            assert_eq!(reply.reasoning_step, "low");
+            assert_eq!(
+                sent_reasoning(&server).await,
+                vec![
+                    json!({ "enable_thinking": false }),
+                    json!({ "enable_thinking": true, "reasoning_effort": "low" }),
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn automatic_mode_omits_the_reasoning_parameter_when_low_is_refused_too() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"reasoning": {"effort": "none"}})))
+                .respond_with(refused("Reasoning is mandatory for this endpoint"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"reasoning": {"effort": "low"}})))
+                .respond_with(refused("Provider returned error"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(Without("\"reasoning\""))
+                .respond_with(reply("ok"))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let reply = test_call(&server_config("openrouter", &server, None))
+                .await
+                .unwrap();
+
+            assert_eq!(reply.reasoning_step, "default");
+            assert_eq!(
+                sent_reasoning(&server).await,
+                vec![
+                    json!({ "reasoning": { "effort": "none" } }),
+                    json!({ "reasoning": { "effort": "low" } }),
+                    json!({}),
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn switch_only_provider_falls_back_to_on() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"enable_thinking": false})))
+                .respond_with(refused("enable_thinking must be true"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"enable_thinking": true})))
+                .respond_with(reply("ok"))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let reply = test_call(&server_config("siliconflow", &server, None))
+                .await
+                .unwrap();
+
+            assert_eq!(reply.reasoning_step, "on");
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        }
+
+        #[tokio::test]
+        async fn anthropic_only_falls_back_to_no_parameter() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"thinking": {"type": "disabled"}})))
+                .respond_with(refused(
+                    "thinking.type.disabled is not supported for this model",
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(Without("\"thinking\""))
+                .respond_with(reply("ok"))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let reply = test_call(&server_config("anthropic", &server, None))
+                .await
+                .unwrap();
+
+            assert_eq!(reply.reasoning_step, "default");
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        }
+
+        #[tokio::test]
+        async fn custom_gateway_never_sends_reasoning_and_never_falls_back() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(refused("bad request"))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let error = test_call(&server_config("custom_openai", &server, None))
+                .await
+                .unwrap_err();
+
+            // Automatic mode reports the provider's error as it is.
+            assert_eq!(error.code, AppErrorCode::LlmRequestRejected);
+            assert_eq!(sent_reasoning(&server).await, vec![json!({})]);
+        }
+
+        #[tokio::test]
+        async fn saved_step_skips_the_refused_request_and_only_moves_forward() {
+            let server = MockServer::start().await;
+            let saved = LlmModelParams {
+                auto_reasoning_effort: Some(AutoReasoningStep::Low),
+                ..Default::default()
+            };
+            Mock::given(method("POST"))
+                .and(body_partial_json(
+                    json!({"enable_thinking": true, "reasoning_effort": "low"}),
+                ))
+                .respond_with(refused("reasoning_effort must be one of: high, max"))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(Without("\"enable_thinking\""))
+                .respond_with(reply("ok"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"enable_thinking": false})))
+                .respond_with(reply("should not be asked for"))
+                .expect(0)
+                .mount(&server)
+                .await;
+
+            let reply = test_call(&server_config("qwen", &server, Some(saved)))
+                .await
+                .unwrap();
+
+            // Starts at the saved step and never goes back to the refused "off".
+            assert_eq!(reply.reasoning_step, "default");
+            assert_eq!(
+                sent_reasoning(&server).await,
+                vec![
+                    json!({ "enable_thinking": true, "reasoning_effort": "low" }),
+                    json!({}),
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn saved_step_the_provider_chain_cannot_express_counts_as_unset() {
+            let server = MockServer::start().await;
+            // OpenAI's chain is off → low → default: it has no "on".
+            let saved = LlmModelParams {
+                auto_reasoning_effort: Some(AutoReasoningStep::On),
+                ..Default::default()
+            };
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"reasoning_effort": "none"})))
+                .respond_with(reply("ok"))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let reply = test_call(&server_config("openai", &server, Some(saved)))
+                .await
+                .unwrap();
+
+            assert_eq!(reply.reasoning_step, "none");
+        }
+
+        #[tokio::test]
+        async fn transient_failure_repeats_the_same_request() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"enable_thinking": false})))
+                .respond_with(ResponseTemplate::new(500))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"enable_thinking": false})))
+                .respond_with(reply("ok"))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let reply = test_call(&server_config("qwen", &server, None))
+                .await
+                .unwrap();
+
+            assert_eq!(reply.reasoning_step, "none");
+            assert_eq!(
+                sent_reasoning(&server).await,
+                vec![
+                    json!({ "enable_thinking": false }),
+                    json!({ "enable_thinking": false })
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn request_limit_stops_after_three_requests() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(500))
+                .mount(&server)
+                .await;
+
+            let error = test_call(&server_config("qwen", &server, None))
+                .await
+                .unwrap_err();
+
+            assert_eq!(error.code, AppErrorCode::LlmServerError);
+            assert_eq!(server.received_requests().await.unwrap().len(), 3);
+        }
+
+        #[tokio::test]
+        async fn manual_tier_refused_is_reported_without_fallback() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"reasoning_effort": "low"})))
+                .respond_with(refused(
+                    "Unsupported value: 'reasoning_effort' does not support low",
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let error = test_call(&server_config(
+                "openai",
+                &server,
+                manual(ReasoningEffort::Low),
+            ))
+            .await
+            .unwrap_err();
+
+            assert_eq!(error.code, AppErrorCode::LlmReasoningEffortRejected);
+            assert_eq!(error.params["effort"], "low");
+            // The provider's own wording rides along for the settings toast.
+            assert!(error
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Unsupported value"));
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn manual_off_refused_names_the_off_tier() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"enable_thinking": false})))
+                .respond_with(refused("enable_thinking is restricted to True"))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let error = test_call(&server_config(
+                "qwen",
+                &server,
+                manual(ReasoningEffort::None),
+            ))
+            .await
+            .unwrap_err();
+
+            assert_eq!(error.code, AppErrorCode::LlmReasoningEffortRejected);
+            assert_eq!(error.params["effort"], "none");
+        }
+
+        #[tokio::test]
+        async fn manual_tier_with_a_missing_model_keeps_model_not_found() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"reasoning_effort": "low"})))
+                .respond_with(refused(
+                    "The model `x` does not exist or you do not have access to it.",
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let error = test_call(&server_config(
+                "openai",
+                &server,
+                manual(ReasoningEffort::Low),
+            ))
+            .await
+            .unwrap_err();
+
+            // The tier was in the refused request, but the model name is the reason.
+            assert_eq!(error.code, AppErrorCode::LlmModelNotFound);
+        }
+
+        #[tokio::test]
+        async fn manual_tier_a_provider_cannot_send_is_not_blamed() {
+            // The custom gateway never carries a reasoning parameter, so a
+            // refusal there cannot be about the tier.
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(refused("bad request"))
+                .mount(&server)
+                .await;
+
+            let error = test_call(&server_config(
+                "custom_openai",
+                &server,
+                manual(ReasoningEffort::Low),
+            ))
+            .await
+            .unwrap_err();
+
+            assert_eq!(error.code, AppErrorCode::LlmRequestRejected);
+            assert!(error.params.is_empty());
+        }
+
+        // ── recording the settled step ──────────────────────────────────────
+
+        /// A `ConfigManager` over a temporary data dir holding `llm_yaml`, with
+        /// the temporary resource dir it was built from.
+        fn manager_with(llm_yaml: &str) -> (tempfile::TempDir, tempfile::TempDir, ConfigManager) {
+            let data = tempfile::tempdir().unwrap();
+            let resources = tempfile::tempdir().unwrap();
+            std::fs::write(data.path().join("config.yaml"), llm_yaml).unwrap();
+            let manager = ConfigManager::new(data.path(), resources.path());
+            (data, resources, manager)
+        }
+
+        fn stored_auto_step(manager: &ConfigManager) -> Option<AutoReasoningStep> {
+            let config = manager.load_config().unwrap();
+            config
+                .llm
+                .qwen
+                .and_then(|section| section.models)
+                .and_then(|models| models.into_iter().next())
+                .and_then(|model| model.params)
+                .and_then(|params| params.auto_reasoning_effort)
+        }
+
+        /// `config.yaml` content with the Qwen model of `server_config` as the
+        /// only polishing model, built from a default `AppConfig` so every
+        /// required section is present.
+        fn config_yaml(server: &MockServer) -> String {
+            let app = AppConfig {
+                llm: server_config("qwen", server, None),
+                ..Default::default()
+            };
+            serde_norway::to_string(&app).unwrap()
+        }
+
+        async fn polish(manager: &ConfigManager) -> PolishOutcome {
+            let config = manager.load_config().unwrap();
+            polish_transcript(
+                &config,
+                &[],
+                Some("prompt-general"),
+                &[],
+                &empty_registry(),
+                "hi",
+                manager,
+            )
+            .await
+        }
+
+        #[tokio::test]
+        async fn polish_records_the_settled_step_and_a_restart_reuses_it() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"enable_thinking": false})))
+                .respond_with(refused("enable_thinking is restricted to True"))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(
+                    json!({"enable_thinking": true, "reasoning_effort": "low"}),
+                ))
+                .respond_with(reply("ok"))
+                .expect(2)
+                .mount(&server)
+                .await;
+            let (data, resources, manager) = manager_with(&config_yaml(&server));
+
+            assert!(
+                matches!(polish(&manager).await, PolishOutcome::Polished(text) if text == "ok")
+            );
+            assert_eq!(stored_auto_step(&manager), Some(AutoReasoningStep::Low));
+            assert!(std::fs::read_to_string(data.path().join("config.yaml"))
+                .unwrap()
+                .contains("auto_reasoning_effort: low"));
+
+            // A fresh manager, as after a restart: the next polish asks for "low"
+            // straight away instead of repeating the refused request.
+            let restarted = ConfigManager::new(data.path(), resources.path());
+            assert!(matches!(
+                polish(&restarted).await,
+                PolishOutcome::Polished(_)
+            ));
+            assert_eq!(
+                sent_reasoning(&server).await,
+                vec![
+                    json!({ "enable_thinking": false }),
+                    json!({ "enable_thinking": true, "reasoning_effort": "low" }),
+                    json!({ "enable_thinking": true, "reasoning_effort": "low" }),
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn polish_success_on_off_records_nothing() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"enable_thinking": false})))
+                .respond_with(reply("ok"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let (data, _resources, manager) = manager_with(&config_yaml(&server));
+
+            assert!(matches!(polish(&manager).await, PolishOutcome::Polished(_)));
+            assert_eq!(stored_auto_step(&manager), None);
+            let saved = std::fs::read_to_string(data.path().join("config.yaml")).unwrap();
+            assert!(!saved.contains("auto_reasoning_effort"));
+        }
+
+        #[tokio::test]
+        async fn settings_test_never_records_a_step() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"enable_thinking": false})))
+                .respond_with(refused("enable_thinking is restricted to True"))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(
+                    json!({"enable_thinking": true, "reasoning_effort": "low"}),
+                ))
+                .respond_with(reply("ok"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let (_data, _resources, manager) = manager_with(&config_yaml(&server));
+
+            let config = manager.load_config().unwrap();
+            let reply = call_llm(
+                &config.llm,
+                &empty_registry(),
+                "hi",
+                "polish",
+                LlmPurpose::Test,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(reply.reasoning_step, "low");
+            assert_eq!(stored_auto_step(&manager), None);
+        }
     }
 
     // ── validate_llm_config tests ──────────────────────────────────────────

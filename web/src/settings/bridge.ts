@@ -376,6 +376,11 @@ export async function downloadModel(modelId: string): Promise<void> {
 export interface ModelTestResult {
   output: string;
   elapsed_ms: number;
+  /**
+   * LLM tests only: the reasoning step the accepted request asked for (a tier
+   * name, `on` or `default`). Absent for ASR tests.
+   */
+  reasoning_step?: string | null;
 }
 
 export async function testModel(

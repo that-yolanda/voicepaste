@@ -171,6 +171,7 @@ pub(super) async fn finalize_and_paste(
                 &hotwords,
                 &registry,
                 &trimmed,
+                &app_inner.config_manager,
             )
             .await;
             if !super::is_current_epoch(app_inner, expected_epoch) {

@@ -762,6 +762,7 @@ export function ProviderDetailPage({
           key={modelEntry.entry.id}
           entry={modelEntry.entry}
           showReasoning={provider.id !== "custom_openai"}
+          autoReasoningStep={modelEntry.view.autoReasoningStep}
           onModelIdHelp={() => showToast(t("ui.models.model_id_description"), "success")}
           isCurrent={currentLlm?.id === modelEntry.entry.id}
           onSetDefault={() =>

@@ -125,7 +125,8 @@ sequenceDiagram
     ASR-->>SM: final text
 
     opt prompt-specific hotkey
-        SM->>LLM: call_llm_api(config, text, prompt)
+        SM->>LLM: polish_transcript(config, prompts, text, config_manager)
+        LLM->>LLM: call_llm (reasoning fallback, ≤ 3 requests)
         LLM-->>SM: polished text
     end
 

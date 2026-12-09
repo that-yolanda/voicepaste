@@ -1,9 +1,11 @@
+import type { TFunction } from "i18next";
 import { LoaderCircle, Play } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { errText } from "@/i18n/errText";
 import { cancelModelTest, testModel } from "@/settings/bridge";
 import { Button } from "@/settings/components/Button";
+import { isReasoningEffort } from "@/settings/types/models";
 
 export interface ModelTestTarget {
   providerId: string;
@@ -12,6 +14,21 @@ export interface ModelTestTarget {
   getConfig: () => Record<string, unknown>;
   disabled?: boolean;
   showToast: (message: string, tone: "success" | "error") => void;
+}
+
+/** Name a reasoning step the way the settings page shows it. */
+function reasoningRequestLabel(step: string, t: TFunction): string {
+  if (isReasoningEffort(step)) return t(`ui.models.reasoning_tier_${step}`);
+  if (step === "on") return t("ui.models.reasoning_request_on");
+  return t("ui.models.reasoning_request_default");
+}
+
+/** The success toast, naming what the accepted LLM request asked for. */
+function successMessage(step: string | null | undefined, t: TFunction): string {
+  if (!step) return t("ui.models.test_success");
+  return `${t("ui.models.test_success")}${t("ui.models.test_reasoning_step", {
+    step: reasoningRequestLabel(step, t),
+  })}`;
 }
 
 export function useModelTest(target: ModelTestTarget | undefined) {
@@ -46,7 +63,7 @@ export function useModelTest(target: ModelTestTarget | undefined) {
     active.current = request;
     setTesting(true);
     try {
-      await testModel(
+      const result = await testModel(
         target.getConfig(),
         target.providerId,
         target.modelId,
@@ -54,7 +71,7 @@ export function useModelTest(target: ModelTestTarget | undefined) {
         request.id,
       );
       if (active.current === request) {
-        target.showToast(t("ui.models.test_success"), "success");
+        target.showToast(successMessage(result.reasoning_step, t), "success");
       }
     } catch (failure) {
       if (active.current === request) target.showToast(errText(failure), "error");

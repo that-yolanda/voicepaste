@@ -203,6 +203,7 @@ pub(crate) async fn retry_pending_polish(app_handle: AppHandle) -> bool {
                 &hotwords,
                 &registry,
                 &pending.raw_text,
+                &app_inner.config_manager,
             ) => Step::Outcome(outcome),
             // `None` (no senders left) is unreachable while this task's sender
             // sits in AppInner; treat it as a cancel all the same.
@@ -363,6 +364,7 @@ pub(crate) async fn repolish_history_entry(
         &hotwords,
         &registry,
         &source,
+        &app_inner.config_manager,
     )
     .await
     {

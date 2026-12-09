@@ -46,6 +46,9 @@ fn register_test(test_id: &str) -> Result<(Registration, oneshot::Receiver<()>),
 pub struct ModelTestResult {
     output: String,
     elapsed_ms: u64,
+    /// For LLM models: the reasoning step the accepted request asked for (a
+    /// tier name, `on` or `default`). `None` for ASR tests.
+    reasoning_step: Option<String>,
 }
 
 struct Registration(String);
@@ -184,19 +187,25 @@ pub async fn test_model(
             let selected =
                 crate::llm::select_test_model(&config.llm, &registry, &provider_id, &model_id)?;
             crate::llm::validate_llm_config(&selected, &registry)?;
-            crate::llm::call_llm_once(
+            // The same requests a real polish would send, over a built-in
+            // transcript; nothing is recorded in the model's settings.
+            let reply = crate::llm::call_llm(
                 &selected,
                 &registry,
-                "Hello",
-                "Reply briefly to the greeting.",
+                crate::llm::TEST_TRANSCRIPT,
+                crate::llm::TEST_PROMPT,
+                crate::llm::LlmPurpose::Test,
             )
-            .await
+            .await?;
+            Ok((reply.text, Some(reply.reasoning_step)))
         } else {
             let selected = select_asr_model(&config, &registry, &provider_id, &model_id)?;
-            run_asr(selected, &registry, data_dir, resource_dir).await
+            run_asr(selected, &registry, data_dir, resource_dir)
+                .await
+                .map(|output| (output, None))
         }
     };
-    let output = tokio::select! {
+    let (output, reasoning_step) = tokio::select! {
         biased;
         _ = rx => return Err(AppError::new(AppErrorCode::Cancelled)),
         result = tokio::time::timeout(TIMEOUT, work) => match result {
@@ -213,6 +222,7 @@ pub async fn test_model(
     Ok(ModelTestResult {
         output,
         elapsed_ms: start.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        reasoning_step,
     })
 }
 
@@ -489,10 +499,18 @@ mod tests {
         let registry = registry();
         let selected =
             crate::llm::select_test_model(&config.llm, &registry, "openai", "target").unwrap();
-        let output = crate::llm::call_llm_once(&selected, &registry, "Hello", "Reply briefly")
-            .await
-            .unwrap();
-        assert_eq!(output, "Hello there");
+        let reply = crate::llm::call_llm(
+            &selected,
+            &registry,
+            "Hello",
+            "Reply briefly",
+            crate::llm::LlmPurpose::Test,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.text, "Hello there");
+        // Automatic mode succeeded on "off": that is the first request, not a fallback.
+        assert_eq!(reply.reasoning_step, "none");
         assert_eq!(serde_json::to_value(&config).unwrap(), before);
         assert!(
             crate::llm::select_test_model(&config.llm, &registry, "deepseek", "target").is_err()

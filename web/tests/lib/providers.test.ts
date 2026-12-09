@@ -169,6 +169,39 @@ describe("llm model lists", () => {
     expect(views).toEqual([]);
   });
 
+  test("a manual reasoning tier is kept and an unknown one is dropped", () => {
+    const llm = {
+      bytedance: {
+        models: [
+          { id: "a", params: { reasoning_effort: "low", temperature: 0.4 } },
+          { id: "b", params: { reasoning_effort: "ultra" } },
+          { id: "c", params: { reasoning_effort: true } },
+        ],
+      },
+    };
+    const views = visibleLlmModels(llm, "bytedance", MODELS);
+    expect(views[0].params).toEqual({ reasoning_effort: "low", temperature: 0.4 });
+    // Nothing valid is left to send, so no parameters are carried at all.
+    expect(views[1].params).toBeUndefined();
+    expect(views[2].params).toBeUndefined();
+  });
+
+  test("the recorded automatic step is exposed for display but never sent back", () => {
+    const llm = {
+      bytedance: {
+        models: [
+          { id: "a", params: { auto_reasoning_effort: "low", temperature: 0.2 } },
+          { id: "b", params: { auto_reasoning_effort: "max" } },
+        ],
+      },
+    };
+    const views = visibleLlmModels(llm, "bytedance", MODELS);
+    expect(views[0].autoReasoningStep).toBe("low");
+    expect(views[0].params).toEqual({ temperature: 0.2 });
+    expect(views[1].autoReasoningStep).toBeUndefined();
+    expect(views[1].params).toBeUndefined();
+  });
+
   test("default resolution mirrors backend priority", () => {
     // default_model wins
     const withDefault = {

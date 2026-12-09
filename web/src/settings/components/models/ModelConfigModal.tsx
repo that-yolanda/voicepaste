@@ -20,7 +20,8 @@ import { Input } from "@/settings/components/Input";
 import { Modal } from "@/settings/components/Modal";
 import { renderControl } from "@/settings/components/models/FieldControl";
 import { type ModelTestTarget, useModelTest } from "@/settings/components/models/ModelTest";
-import { Toggle } from "@/settings/components/Toggle";
+import { SegmentedControl } from "@/settings/components/SegmentedControl";
+import { Slider } from "@/settings/components/Slider";
 import { SectionItem, SectionItemList } from "@/settings/layout/PageLayout";
 import { DOUBAO_LANGUAGE_CODES, languageName } from "@/settings/lib/languages";
 import {
@@ -32,7 +33,14 @@ import {
   type MergedField,
   resolveFieldMeta,
 } from "@/settings/lib/model";
-import type { LlmModelEntry, LlmModelParams, RegistryModel } from "@/settings/types/models";
+import {
+  type AutoReasoningStep,
+  type LlmModelEntry,
+  type LlmModelParams,
+  REASONING_EFFORTS,
+  type ReasoningEffort,
+  type RegistryModel,
+} from "@/settings/types/models";
 
 /** Build a nested patch from a flattened key (e.g. "corpus.x" → { corpus: { x } }). */
 function patchFromFlatKey(flatKey: string, value: unknown): Record<string, unknown> {
@@ -234,7 +242,7 @@ export function AsrModelConfigModal({
    ====================================================================== */
 
 const PARAM_FIELDS: {
-  key: Exclude<keyof LlmModelParams, "reasoning_enabled">;
+  key: Exclude<keyof LlmModelParams, "reasoning_effort">;
   label: string;
   min: number;
   max: number;
@@ -269,6 +277,8 @@ interface LlmModelConfigModalProps {
   requestDefault: string;
   isCustom: boolean;
   showReasoning: boolean;
+  /** Step the backend's automatic reasoning chain last settled on, if any. */
+  autoReasoningStep?: AutoReasoningStep;
   isNew?: boolean;
   saving?: boolean;
   onClose: () => void;
@@ -287,6 +297,7 @@ export function LlmModelConfigModal({
   requestDefault,
   isCustom,
   showReasoning,
+  autoReasoningStep,
   isNew = false,
   saving = false,
   onClose,
@@ -313,6 +324,37 @@ export function LlmModelConfigModal({
     }
     onChange({ ...entry, params: Object.keys(next).length > 0 ? next : undefined });
   };
+
+  const manualTier = entry.params?.reasoning_effort;
+  // Automatic mode parks the thumb where the next manual choice would start:
+  // at "low" while that is what is being requested, otherwise at "off".
+  const sliderTier = (): ReasoningEffort =>
+    manualTier ?? (autoReasoningStep === "low" ? "low" : "none");
+  const setReasoning = (tier: ReasoningEffort | undefined) => {
+    const next: LlmModelParams = { ...entry.params };
+    if (tier) next.reasoning_effort = tier;
+    else delete next.reasoning_effort;
+    onChange({ ...entry, params: Object.keys(next).length > 0 ? next : undefined });
+  };
+  // Says what the last automatic request asked for, not what the model did.
+  const autoCaption = (() => {
+    switch (autoReasoningStep) {
+      case "low":
+        return t("ui.models.reasoning_auto_caption", {
+          step: t("ui.models.reasoning_step_low"),
+        });
+      case "on":
+        return t("ui.models.reasoning_auto_caption", {
+          step: t("ui.models.reasoning_step_on"),
+        });
+      case "default":
+        return t("ui.models.reasoning_auto_caption", {
+          step: t("ui.models.reasoning_step_default"),
+        });
+      default:
+        return t("ui.models.reasoning_mode_auto");
+    }
+  })();
 
   return (
     <Modal
@@ -417,15 +459,30 @@ export function LlmModelConfigModal({
             title={t("ui.models.param_reasoning")}
             tooltip={t("ui.models.param_reasoning.tooltip")}
             action={
-              <Toggle
-                aria-label={t("ui.models.param_reasoning")}
-                checked={entry.params?.reasoning_enabled ?? false}
-                onChange={(reasoning_enabled) =>
-                  onChange({ ...entry, params: { ...entry.params, reasoning_enabled } })
-                }
+              <SegmentedControl
+                label={t("ui.models.param_reasoning")}
+                options={[
+                  { value: "auto", label: t("ui.models.reasoning_mode_auto") },
+                  { value: "manual", label: t("ui.models.reasoning_mode_manual") },
+                ]}
+                value={manualTier ? "manual" : "auto"}
+                // Switching to manual without dragging adopts the tier under the thumb.
+                onChange={(mode) => setReasoning(mode === "auto" ? undefined : sliderTier())}
               />
             }
-          />
+          >
+            <Slider
+              aria-label={t("ui.models.param_reasoning")}
+              steps={REASONING_EFFORTS.map((tier) => ({
+                value: tier,
+                label: t(`ui.models.reasoning_tier_${tier}`),
+              }))}
+              value={sliderTier()}
+              // A drag in automatic mode is a manual choice: it switches the mode.
+              onChange={(tier) => setReasoning(tier as ReasoningEffort)}
+            />
+            {!manualTier && <p className="text-xs text-text-muted">{autoCaption}</p>}
+          </SectionItem>
         )}
         {PARAM_FIELDS.map((field) => (
           <SectionItem

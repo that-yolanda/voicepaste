@@ -1506,9 +1506,16 @@ mod config_upgrade_tests {
             serde_norway::from_str(&fs::read_to_string(data.path().join("config.yaml")).unwrap())
                 .unwrap();
         let registry = crate::model::load_registry(data.path(), resources.path());
-        let result = crate::llm::call_llm_once(&config.llm, &registry, "hi", "polish")
-            .await
-            .unwrap();
+        let result = crate::llm::call_llm(
+            &config.llm,
+            &registry,
+            "hi",
+            "polish",
+            crate::llm::LlmPurpose::Test,
+        )
+        .await
+        .unwrap()
+        .text;
         assert_eq!(result, "Hello");
     }
 

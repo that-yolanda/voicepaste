@@ -8,11 +8,14 @@
  * the other.
  */
 
-import type {
-  LlmModelEntry,
-  LlmModelParams,
-  RegistryModel,
-  RegistryProvider,
+import {
+  type AutoReasoningStep,
+  isAutoReasoningStep,
+  isReasoningEffort,
+  type LlmModelEntry,
+  type LlmModelParams,
+  type RegistryModel,
+  type RegistryProvider,
 } from "@/settings/types/models";
 
 /** Localized provider display fields (mirrors localizedModelFields). */
@@ -187,6 +190,12 @@ export interface LlmModelView {
   name?: string;
   modelIdOverride?: string;
   params?: LlmModelParams;
+  /**
+   * Step the backend's automatic reasoning chain last succeeded on. Recorded
+   * by the backend in `params.auto_reasoning_effort`; shown in automatic mode
+   * and never sent back — `params` does not carry it.
+   */
+  autoReasoningStep?: AutoReasoningStep;
   /** Registry entry when this is a preset. */
   preset?: RegistryModel;
 }
@@ -194,7 +203,7 @@ export interface LlmModelView {
 function normalizeParams(value: unknown): LlmModelParams | undefined {
   const raw = asRecord(value);
   const params: LlmModelParams = {};
-  if (typeof raw.reasoning_enabled === "boolean") params.reasoning_enabled = raw.reasoning_enabled;
+  if (isReasoningEffort(raw.reasoning_effort)) params.reasoning_effort = raw.reasoning_effort;
   if (typeof raw.temperature === "number") params.temperature = raw.temperature;
   if (typeof raw.max_tokens === "number") params.max_tokens = raw.max_tokens;
   if (typeof raw.top_p === "number") params.top_p = raw.top_p;
@@ -227,11 +236,14 @@ export function visibleLlmModels(
     const rec = asRecord(entry);
     const id = typeof rec.id === "string" ? rec.id : "";
     if (!id) continue;
+    const params = asRecord(rec.params);
+    const autoStep = params.auto_reasoning_effort;
     views.push({
       id,
       name: typeof rec.name === "string" ? rec.name : undefined,
       modelIdOverride: typeof rec.model_id === "string" ? rec.model_id : undefined,
-      params: normalizeParams(rec.params),
+      params: normalizeParams(params),
+      autoReasoningStep: isAutoReasoningStep(autoStep) ? autoStep : undefined,
       preset: presets.find((p) => p.id === id),
     });
   }

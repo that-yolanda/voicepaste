@@ -53,9 +53,39 @@ export interface RegistryProvider {
   credentials?: Partial<Record<"shared" | "asr" | "llm", CredentialSpec>>;
 }
 
+/** Manual reasoning tier for a polishing model, weakest first. */
+export const REASONING_EFFORTS = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
+
+/**
+ * Step the backend's automatic reasoning chain last succeeded on. `on` asks
+ * the provider to enable reasoning without a tier; `default` sends no
+ * reasoning parameter. Both are internal to the backend and never a manual
+ * choice.
+ */
+export const AUTO_REASONING_STEPS = ["low", "on", "default"] as const;
+export type AutoReasoningStep = (typeof AUTO_REASONING_STEPS)[number];
+
+export function isReasoningEffort(value: unknown): value is ReasoningEffort {
+  return typeof value === "string" && (REASONING_EFFORTS as readonly string[]).includes(value);
+}
+
+export function isAutoReasoningStep(value: unknown): value is AutoReasoningStep {
+  return typeof value === "string" && (AUTO_REASONING_STEPS as readonly string[]).includes(value);
+}
+
 /** Per-model LLM inference parameter overrides (only user-set values). */
 export interface LlmModelParams {
-  reasoning_enabled?: boolean;
+  /** Manual tier. Absent means the backend decides automatically. */
+  reasoning_effort?: ReasoningEffort;
   temperature?: number;
   max_tokens?: number;
   top_p?: number;

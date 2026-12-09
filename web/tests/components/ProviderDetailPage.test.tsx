@@ -411,11 +411,11 @@ test("custom model is saved only after configuration and duplicate IDs are rejec
     "placeholder",
     "8000",
   );
-  const reasoning = screen.getByRole("checkbox", { name: "推理" });
-  expect(reasoning).not.toBeChecked();
-  fireEvent.click(reasoning);
-  expect(reasoning).toBeChecked();
-  fireEvent.click(screen.getByRole("button", { name: "测试" }));
+  // Reasoning starts automatic: the thumb rests on "off" and no manual tier is stored.
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("slider", { name: "推理" })).toHaveValue("0");
+  expect(dialog.getByRole("button", { name: "自动" })).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(dialog.getByRole("button", { name: "测试" }));
   expect(await screen.findByText("模型请求成功")).toBeInTheDocument();
   expect(mocks.testModel).toHaveBeenCalledWith(
     expect.objectContaining({
@@ -426,7 +426,7 @@ test("custom model is saved only after configuration and duplicate IDs are rejec
             {
               id: "new-model",
               name: "Test model",
-              params: { temperature: 0.5, reasoning_enabled: true },
+              params: { temperature: 0.5 },
             },
           ],
         }),
@@ -447,9 +447,100 @@ test("custom model is saved only after configuration and duplicate IDs are rejec
     {
       id: "new-model",
       name: "Test model",
-      params: { temperature: 0.5, reasoning_enabled: true },
+      params: { temperature: 0.5 },
     },
   ]);
+});
+
+/** Open the saved LLM model `id` of bytedance; saves update the config and re-render. */
+function openSavedLlmModel(view: ReturnType<typeof detail>, params?: Record<string, unknown>) {
+  mocks.config.llm = {
+    provider: "deepseek",
+    bytedance: { models: [{ id: "chosen", params }] },
+  };
+  mocks.save.mockImplementation(async (next) => {
+    mocks.config = next;
+  });
+  mocks.refresh.mockImplementation(async () => {
+    view.rerender(detailNode(bytedance));
+  });
+  fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
+  fireEvent.click(screen.getByRole("button", { name: "配置 chosen" }));
+  return () => within(screen.getByRole("dialog"));
+}
+
+test("dragging the reasoning slider switches to manual and saves the tier under the thumb", async () => {
+  const dialog = openSavedLlmModel(detail(bytedance));
+  const slider = dialog().getByRole("slider", { name: "推理" });
+  // The mode button and, until a step is recorded, the caption both read "自动".
+  expect(dialog().getAllByText("自动")).toHaveLength(2);
+
+  // Moving the thumb only previews; releasing is what saves.
+  fireEvent.pointerDown(slider);
+  fireEvent.change(slider, { target: { value: "2" } });
+  expect(mocks.save).not.toHaveBeenCalled();
+  expect(dialog().getByRole("button", { name: "自动" })).toHaveAttribute("aria-pressed", "true");
+  fireEvent.pointerUp(slider);
+
+  await waitFor(() =>
+    expect(dialog().getByRole("button", { name: "手动" })).toHaveAttribute("aria-pressed", "true"),
+  );
+  expect(mocks.save).toHaveBeenCalledOnce();
+  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
+    { id: "chosen", params: { reasoning_effort: "low" } },
+  ]);
+  // Manual mode describes the chosen tier instead of the automatic result:
+  // only the unselected mode button still reads "自动".
+  expect(dialog().getAllByText("自动")).toHaveLength(1);
+  expect(dialog().queryByText(/当前请求|由厂商决定/)).not.toBeInTheDocument();
+  expect(dialog().getByRole("slider", { name: "推理" })).toHaveValue("2");
+});
+
+test("switching reasoning back to automatic removes the manual tier", async () => {
+  const dialog = openSavedLlmModel(detail(bytedance), {
+    reasoning_effort: "high",
+    temperature: 0.2,
+  });
+  expect(dialog().getByRole("slider", { name: "推理" })).toHaveValue("4");
+  expect(dialog().getByRole("button", { name: "手动" })).toHaveAttribute("aria-pressed", "true");
+
+  fireEvent.click(dialog().getByRole("button", { name: "自动" }));
+
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
+    { id: "chosen", params: { temperature: 0.2 } },
+  ]);
+  expect(dialog().getByRole("button", { name: "自动" })).toHaveAttribute("aria-pressed", "true");
+});
+
+test("automatic mode shows the recorded step without ever saving it", async () => {
+  const dialog = openSavedLlmModel(detail(bytedance), {
+    auto_reasoning_effort: "low",
+    temperature: 0.2,
+  });
+  expect(dialog().getByRole("slider", { name: "推理" })).toHaveValue("2");
+  expect(dialog().getByText("自动 · 当前请求低档")).toBeInTheDocument();
+
+  // Editing an unrelated parameter sends the entry back without the backend's field.
+  const temperature = dialog().getByRole("spinbutton", { name: "温度" });
+  fireEvent.change(temperature, { target: { value: "0.6" } });
+  fireEvent.blur(temperature);
+
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
+    { id: "chosen", params: { temperature: 0.6 } },
+  ]);
+});
+
+test("a successful LLM test names the reasoning step it requested", async () => {
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "low",
+  });
+  const dialog = openSavedLlmModel(detail(bytedance));
+  fireEvent.click(dialog().getByRole("button", { name: "测试" }));
+  expect(await screen.findByText("模型请求成功（本次请求：低）")).toBeInTheDocument();
 });
 
 test.each([

@@ -69,6 +69,8 @@ app_error_codes! {
     LlmNetwork => "llm.network",
     LlmUrlNotFound => "llm.url_not_found",
     LlmReasoningTruncated => "llm.reasoning_truncated",
+    LlmOutputTruncated => "llm.output_truncated",
+    LlmReasoningEffortRejected => "llm.reasoning_effort_rejected",
     LlmEmptyResponse => "llm.empty_response",
     LlmParseFailed => "llm.parse_failed",
     LlmPromptMissing => "llm.prompt_missing",
@@ -232,6 +234,14 @@ impl AppErrorCode {
             (ZhCn, Self::LlmReasoningTruncated) => "模型思考占满了输出长度，未能写出正文",
             (En, Self::LlmReasoningTruncated) => {
                 "The model spent its output budget thinking and wrote no text"
+            }
+            (ZhCn, Self::LlmOutputTruncated) => "模型输出被截断，未采用润色结果",
+            (En, Self::LlmOutputTruncated) => {
+                "The model's output was cut off; the polish was discarded"
+            }
+            (ZhCn, Self::LlmReasoningEffortRejected) => "模型不接受「{{effort}}」推理档位",
+            (En, Self::LlmReasoningEffortRejected) => {
+                "The model rejected the {{effort}} reasoning tier"
             }
             (ZhCn, Self::LlmEmptyResponse) => "模型没有返回任何内容",
             (En, Self::LlmEmptyResponse) => "The model returned no content",
