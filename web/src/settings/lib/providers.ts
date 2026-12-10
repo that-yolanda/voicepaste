@@ -14,6 +14,7 @@ import {
   isReasoningEffort,
   type LlmModelEntry,
   type LlmModelParams,
+  type ReasoningEffort,
   type RegistryModel,
   type RegistryProvider,
 } from "@/settings/types/models";
@@ -208,6 +209,17 @@ function normalizeParams(value: unknown): LlmModelParams | undefined {
   if (typeof raw.max_tokens === "number") params.max_tokens = raw.max_tokens;
   if (typeof raw.top_p === "number") params.top_p = raw.top_p;
   return Object.keys(params).length > 0 ? params : undefined;
+}
+
+/** The params with `reasoning_effort` set to `tier`, or without it when `tier` is undefined. */
+export function withReasoningEffort(
+  params: LlmModelParams | undefined,
+  tier: ReasoningEffort | undefined,
+): LlmModelParams | undefined {
+  const next = { ...params };
+  if (tier) next.reasoning_effort = tier;
+  else delete next.reasoning_effort;
+  return Object.keys(next).length > 0 ? next : undefined;
 }
 
 /**

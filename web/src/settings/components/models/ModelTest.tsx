@@ -5,7 +5,6 @@ import { useTranslation } from "react-i18next";
 import { errText } from "@/i18n/errText";
 import { cancelModelTest, testModel } from "@/settings/bridge";
 import { Button } from "@/settings/components/Button";
-import { isReasoningEffort } from "@/settings/types/models";
 
 export interface ModelTestTarget {
   providerId: string;
@@ -16,11 +15,11 @@ export interface ModelTestTarget {
   showToast: (message: string, tone: "success" | "error") => void;
 }
 
-/** Name a reasoning step the way the settings page shows it. */
-function reasoningRequestLabel(step: string, t: TFunction): string {
-  if (isReasoningEffort(step)) return t(`ui.models.reasoning_tier_${step}`);
+/** Name a reasoning step as the settings page shows it: a tier reads as its own value. */
+export function reasoningRequestLabel(step: string, t: TFunction): string {
   if (step === "on") return t("ui.models.reasoning_request_on");
-  return t("ui.models.reasoning_request_default");
+  if (step === "default") return t("ui.models.reasoning_request_default");
+  return step;
 }
 
 /** The success toast, naming what the accepted LLM request asked for. */

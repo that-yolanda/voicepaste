@@ -80,6 +80,7 @@ import {
   withLlmCredential,
   withLlmModels,
   withoutProvider,
+  withReasoningEffort,
   withSharedCredential,
 } from "@/settings/lib/providers";
 import { useSettings } from "@/settings/SettingsProvider";
@@ -87,6 +88,7 @@ import type {
   CapabilityKind,
   CredentialField,
   LlmModelEntry,
+  ReasoningEffort,
   RegistryModel,
   RegistryProvider,
 } from "@/settings/types/models";
@@ -140,6 +142,13 @@ export function ProviderDetailPage({
     setRemoteModels([]);
   };
   const [modelModal, setModelModal] = useState<ModelModalState>(null);
+  /** Reasoning tier of the latest edit made in the LLM model modal, kept until that edit's save settles. */
+  const [chosenTier, setChosenTier] = useState<{
+    id: string;
+    tier: ReasoningEffort | undefined;
+    seq: number;
+  } | null>(null);
+  const tierEdits = useRef(0);
   const [addModelOpen, setAddModelOpen] = useState(false);
   const [newModel, setNewModel] = useState<LlmModelEntry | null>(null);
   const [newAsrModel, setNewAsrModel] = useState<{
@@ -288,6 +297,16 @@ export function ProviderDetailPage({
           return { view, entry };
         })()
       : null;
+  // A save reloads the whole config before the edit comes back, which would pull
+  // the reasoning slider back to its old stop for a moment. Until the reload
+  // carries the edit, the modal works from the entry with the chosen tier.
+  const shownEntry =
+    modelEntry && chosenTier?.id === modelEntry.entry.id
+      ? {
+          ...modelEntry.entry,
+          params: withReasoningEffort(modelEntry.entry.params, chosenTier.tier),
+        }
+      : modelEntry?.entry;
   const newModelId = newModel?.id.trim() ?? "";
   const duplicateNewModelId = llmModels.some(
     (model) => model.id === newModelId || viewRequestId(model) === newModelId,
@@ -759,10 +778,10 @@ export function ProviderDetailPage({
           }
         />
       )}
-      {modelEntry && (
+      {modelEntry && shownEntry && (
         <LlmModelConfigModal
           key={modelEntry.entry.id}
-          entry={modelEntry.entry}
+          entry={shownEntry}
           showReasoning={provider.id !== "custom_openai"}
           autoReasoningStep={modelEntry.view.autoReasoningStep}
           onModelIdHelp={() => showToast(t("ui.models.model_id_description"), "success")}
@@ -786,6 +805,8 @@ export function ProviderDetailPage({
           isCustom={!modelEntry.view.preset}
           onClose={() => setModelModal(null)}
           onChange={(entry) => {
+            const seq = ++tierEdits.current;
+            setChosenTier({ id: entry.id, tier: entry.params?.reasoning_effort, seq });
             const entries = llmModels.map((v) =>
               v.id === entry.id
                 ? entry
@@ -796,7 +817,10 @@ export function ProviderDetailPage({
                     params: v.params,
                   } as LlmModelEntry),
             );
-            void changeLlmModels(entries);
+            void changeLlmModels(entries).then(() => {
+              // A later edit may have replaced it; that one is still being saved.
+              setChosenTier((current) => (current?.seq === seq ? null : current));
+            });
           }}
           onRemove={() => {
             setModelModal(null);

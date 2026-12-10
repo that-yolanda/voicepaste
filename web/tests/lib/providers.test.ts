@@ -20,6 +20,7 @@ import {
   withLlmCredential,
   withLlmModels,
   withoutProvider,
+  withReasoningEffort,
 } from "@/settings/lib/providers";
 import type { RegistryModel, RegistryProvider } from "@/settings/types/models";
 
@@ -200,6 +201,23 @@ describe("llm model lists", () => {
     expect(views[0].params).toEqual({ temperature: 0.2 });
     expect(views[1].autoReasoningStep).toBeUndefined();
     expect(views[1].params).toBeUndefined();
+  });
+
+  test("a chosen reasoning tier replaces the recorded one and keeps the other parameters", () => {
+    expect(withReasoningEffort({ temperature: 0.2 }, "high")).toEqual({
+      temperature: 0.2,
+      reasoning_effort: "high",
+    });
+    expect(withReasoningEffort({ reasoning_effort: "high" }, "low")).toEqual({
+      reasoning_effort: "low",
+    });
+    // Back to automatic removes the tier and nothing else.
+    expect(withReasoningEffort({ reasoning_effort: "high", temperature: 0.2 }, undefined)).toEqual({
+      temperature: 0.2,
+    });
+    // Nothing valid is left to send, so no parameters are carried at all.
+    expect(withReasoningEffort({ reasoning_effort: "high" }, undefined)).toBeUndefined();
+    expect(withReasoningEffort(undefined, undefined)).toBeUndefined();
   });
 
   test("default resolution mirrors backend priority", () => {

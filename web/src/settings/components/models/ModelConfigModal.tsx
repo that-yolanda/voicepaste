@@ -19,7 +19,11 @@ import { DefaultAction } from "@/settings/components/DefaultAction";
 import { Input } from "@/settings/components/Input";
 import { Modal } from "@/settings/components/Modal";
 import { renderControl } from "@/settings/components/models/FieldControl";
-import { type ModelTestTarget, useModelTest } from "@/settings/components/models/ModelTest";
+import {
+  type ModelTestTarget,
+  reasoningRequestLabel,
+  useModelTest,
+} from "@/settings/components/models/ModelTest";
 import { SegmentedControl } from "@/settings/components/SegmentedControl";
 import { Slider } from "@/settings/components/Slider";
 import { SectionItem, SectionItemList } from "@/settings/layout/PageLayout";
@@ -33,6 +37,7 @@ import {
   type MergedField,
   resolveFieldMeta,
 } from "@/settings/lib/model";
+import { withReasoningEffort } from "@/settings/lib/providers";
 import {
   type AutoReasoningStep,
   type LlmModelEntry,
@@ -330,31 +335,11 @@ export function LlmModelConfigModal({
   // at "low" while that is what is being requested, otherwise at "off".
   const sliderTier = (): ReasoningEffort =>
     manualTier ?? (autoReasoningStep === "low" ? "low" : "none");
-  const setReasoning = (tier: ReasoningEffort | undefined) => {
-    const next: LlmModelParams = { ...entry.params };
-    if (tier) next.reasoning_effort = tier;
-    else delete next.reasoning_effort;
-    onChange({ ...entry, params: Object.keys(next).length > 0 ? next : undefined });
-  };
-  // Says what the last automatic request asked for, not what the model did.
-  const autoCaption = (() => {
-    switch (autoReasoningStep) {
-      case "low":
-        return t("ui.models.reasoning_auto_caption", {
-          step: t("ui.models.reasoning_step_low"),
-        });
-      case "on":
-        return t("ui.models.reasoning_auto_caption", {
-          step: t("ui.models.reasoning_step_on"),
-        });
-      case "default":
-        return t("ui.models.reasoning_auto_caption", {
-          step: t("ui.models.reasoning_step_default"),
-        });
-      default:
-        return t("ui.models.reasoning_mode_auto");
-    }
-  })();
+  const setReasoning = (tier: ReasoningEffort | undefined) =>
+    onChange({ ...entry, params: withReasoningEffort(entry.params, tier) });
+  // Says what the next request asks for, whichever mode chose it. An automatic
+  // "on" or "default" has no stop of its own, so the thumb stays on "off".
+  const tierLabel = reasoningRequestLabel(manualTier ?? autoReasoningStep ?? "none", t);
 
   return (
     <Modal
@@ -459,30 +444,29 @@ export function LlmModelConfigModal({
             title={t("ui.models.param_reasoning")}
             tooltip={t("ui.models.param_reasoning.tooltip")}
             action={
-              <SegmentedControl
-                label={t("ui.models.param_reasoning")}
-                options={[
-                  { value: "auto", label: t("ui.models.reasoning_mode_auto") },
-                  { value: "manual", label: t("ui.models.reasoning_mode_manual") },
-                ]}
-                value={manualTier ? "manual" : "auto"}
-                // Switching to manual without dragging adopts the tier under the thumb.
-                onChange={(mode) => setReasoning(mode === "auto" ? undefined : sliderTier())}
-              />
+              <div className="flex w-full items-center gap-3">
+                <Slider
+                  aria-label={t("ui.models.param_reasoning")}
+                  className="min-w-0 flex-1"
+                  steps={REASONING_EFFORTS}
+                  value={sliderTier()}
+                  label={tierLabel}
+                  // A drag in automatic mode is a manual choice: it switches the mode.
+                  onChange={(tier) => setReasoning(tier as ReasoningEffort)}
+                />
+                <SegmentedControl
+                  label={t("ui.models.param_reasoning")}
+                  options={[
+                    { value: "auto", label: t("ui.models.reasoning_mode_auto") },
+                    { value: "manual", label: t("ui.models.reasoning_mode_manual") },
+                  ]}
+                  value={manualTier ? "manual" : "auto"}
+                  // Switching to manual without dragging adopts the tier under the thumb.
+                  onChange={(mode) => setReasoning(mode === "auto" ? undefined : sliderTier())}
+                />
+              </div>
             }
-          >
-            <Slider
-              aria-label={t("ui.models.param_reasoning")}
-              steps={REASONING_EFFORTS.map((tier) => ({
-                value: tier,
-                label: t(`ui.models.reasoning_tier_${tier}`),
-              }))}
-              value={sliderTier()}
-              // A drag in automatic mode is a manual choice: it switches the mode.
-              onChange={(tier) => setReasoning(tier as ReasoningEffort)}
-            />
-            {!manualTier && <p className="text-xs text-text-muted">{autoCaption}</p>}
-          </SectionItem>
+          />
         )}
         {PARAM_FIELDS.map((field) => (
           <SectionItem
