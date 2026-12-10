@@ -194,7 +194,7 @@ pub(crate) async fn retry_pending_polish(app_handle: AppHandle) -> bool {
     let step = if let Some(config) = config.as_ref() {
         let prompts = app_inner.config_manager.load_prompts();
         let hotwords = app_inner.hotword_manager.active_words();
-        let registry = load_registry(&app_handle);
+        let registry = load_registry(&app_handle, config);
         tokio::select! {
             outcome = crate::llm::polish_transcript(
                 config,
@@ -301,17 +301,17 @@ async fn dismiss_overlay(app_handle: &AppHandle, app_inner: &Arc<app_state::AppI
     }
 }
 
-/// Load the model registry from the app's resource and data directories.
-fn load_registry(app_handle: &AppHandle) -> crate::model::ModelRegistry {
+/// Load the model registry: the bundled data plus the ASR models the user
+/// added, which the config carries.
+fn load_registry(
+    app_handle: &AppHandle,
+    config: &crate::config::AppConfig,
+) -> crate::model::ModelRegistry {
     let resource_dir = app_handle
         .path()
         .resource_dir()
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let data_dir = app_handle
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    crate::model::load_registry(&data_dir, &resource_dir)
+    crate::model::load_registry(config, &resource_dir)
 }
 
 /// Re-run polishing on a history entry and rewrite its text in place. Runs
@@ -351,7 +351,7 @@ pub(crate) async fn repolish_history_entry(
         .config_manager
         .load_config()
         .map_err(|_| AppError::new(AppErrorCode::InvalidConfig))?;
-    let registry = load_registry(&app_handle);
+    let registry = load_registry(&app_handle, &config);
     crate::llm::validate_llm_config(&config.llm, &registry)?;
 
     let prompts = app_inner.config_manager.load_prompts();

@@ -106,11 +106,7 @@ fn apply_post_asr_cleanup(
         .path()
         .resource_dir()
         .unwrap_or_else(|_| PathBuf::from("."));
-    let data_dir = app_handle
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."));
-    let registry = crate::model::load_registry(&data_dir, &resource_dir);
+    let registry = crate::model::load_registry(config, &resource_dir);
 
     let mut cleaned = text.to_string();
     let model_id = config.audio_provider();

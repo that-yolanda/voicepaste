@@ -410,7 +410,7 @@ export async function listAsrModels(
   return invoke("list_asr_models", { providerId });
 }
 
-/** Add an online-catalog ASR model as a custom registry entry. */
+/** Add an online-catalog ASR model to the configured models. */
 export async function addAsrModel(
   providerId: string,
   slug: string,
@@ -420,7 +420,7 @@ export async function addAsrModel(
   return invoke("add_asr_model", { providerId, slug, name, options });
 }
 
-/** Remove a user-added ASR model entry from the registry. */
+/** Remove a model the user added from the online catalog. */
 export async function removeAsrModel(modelId: string): Promise<{ ok: boolean }> {
   return invoke("remove_asr_model", { modelId });
 }

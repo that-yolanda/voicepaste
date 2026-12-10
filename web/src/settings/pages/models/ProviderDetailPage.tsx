@@ -264,7 +264,9 @@ export function ProviderDetailPage({
     const cleanName = displayName?.trim() || slug;
     try {
       const result = await addAsrModel(provider.id, slug, cleanName);
-      const updated = await onRegistryChange();
+      // The model is stored in config.yaml, so the config has to be reloaded
+      // alongside the registry.
+      const [updated] = await Promise.all([onRegistryChange(), refresh()]);
       const added = updated.find((m) => m.id === result.id);
       if (added) setModelModal({ kind: "asr", model: added });
     } catch (error) {

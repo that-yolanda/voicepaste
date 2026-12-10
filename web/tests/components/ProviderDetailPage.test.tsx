@@ -161,6 +161,65 @@ test.each([
   expect(!!screen.queryByText("当前使用")).toBe(useModel);
 });
 
+test("adding a catalog ASR model reloads the config alongside the registry", async () => {
+  const openrouter = providers.find((p) => p.id === "openrouter") as RegistryProvider;
+  const added: RegistryModel = {
+    id: "openrouter-qwen-qwen3-asr-1-7b",
+    category: "asr",
+    provider: "openrouter",
+    type: "online",
+    name: "Qwen3 ASR 1.7B",
+    custom: true,
+    default_config: { model: "qwen/qwen3-asr-1.7b" },
+  };
+  mocks.listAsrModels.mockResolvedValue({ data: [{ id: "qwen/qwen3-asr-1.7b" }] });
+  mocks.addAsrModel.mockResolvedValue({ ok: true, id: added.id });
+  const view = detail(openrouter);
+  mocks.registryChange.mockImplementation(async () => {
+    view.rerender(detailNode(openrouter, [...models, added]));
+    return [...models, added];
+  });
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  fireEvent.click(await screen.findByRole("button", { name: "qwen/qwen3-asr-1.7b" }));
+
+  // The model is stored in config.yaml, so the config is reloaded as well.
+  await waitFor(() => expect(mocks.refresh).toHaveBeenCalled());
+  expect(mocks.addAsrModel).toHaveBeenCalledWith(
+    "openrouter",
+    "qwen/qwen3-asr-1.7b",
+    "qwen/qwen3-asr-1.7b",
+  );
+  expect(screen.getByRole("heading", { name: "模型配置" })).toBeInTheDocument();
+});
+
+test("removing a catalog ASR model removes it from the configured models", async () => {
+  const openrouter = providers.find((p) => p.id === "openrouter") as RegistryProvider;
+  const added: RegistryModel = {
+    id: "openrouter-vendor-new",
+    category: "asr",
+    provider: "openrouter",
+    type: "online",
+    name: "New ASR",
+    custom: true,
+    default_config: { model: "vendor/new" },
+  };
+  mocks.config.audio = { provider: added.id };
+  mocks.removeAsrModel.mockResolvedValue({ ok: true });
+  const view = render(detailNode(openrouter, [...models, added]));
+  mocks.registryChange.mockImplementation(async () => {
+    view.rerender(detailNode(openrouter, models));
+    return models;
+  });
+  fireEvent.click(screen.getByRole("button", { name: "配置 New ASR" }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "移除" }));
+
+  await waitFor(() => expect(mocks.removeAsrModel).toHaveBeenCalledWith(added.id));
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "配置 New ASR" })).not.toBeInTheDocument(),
+  );
+  expect(mocks.refresh).toHaveBeenCalled();
+});
+
 test("the model footer can set the LLM provider and model without another save", () => {
   mocks.config.llm = { provider: "deepseek", bytedance: { models: [{ id: "chosen" }] } };
   detail(bytedance);

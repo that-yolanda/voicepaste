@@ -182,7 +182,7 @@ pub async fn test_model(
             .path()
             .resource_dir()
             .map_err(|e| AppError::new(AppErrorCode::Unexpected).with_detail(e.to_string()))?;
-        let registry = crate::model::load_registry(&data_dir, &resource_dir);
+        let registry = crate::model::load_registry(&config, &resource_dir);
         if capability == "llm" {
             let selected =
                 crate::llm::select_test_model(&config.llm, &registry, &provider_id, &model_id)?;

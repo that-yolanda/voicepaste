@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
-use crate::model::ModelRegistry;
+use crate::model::{CustomAsrModel, ModelRegistry};
 
 pub const DOUBAO_STREAMING_ID: &str = "doubao-streaming";
 pub const ELEVENLABS_REALTIME_ID: &str = "elevenlabs-realtime";
@@ -953,6 +953,20 @@ impl AppConfig {
             .unwrap_or_default()
     }
 
+    /// ASR models the user added from the online catalog
+    /// (`audio.custom_models`). An entry that cannot be read is skipped
+    /// rather than taking the whole config down.
+    pub fn custom_asr_models(&self) -> Vec<CustomAsrModel> {
+        self.audio
+            .get(CUSTOM_ASR_MODELS_KEY)
+            .and_then(serde_norway::Value::as_sequence)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| serde_norway::from_value::<CustomAsrModel>(entry.clone()).ok())
+            .filter(|model| !model.id.trim().is_empty() && !model.model.trim().is_empty())
+            .collect()
+    }
+
     /// Resolve effective config for any engine by merging four layers:
     ///   1. registry.json → defaults.asr  (shared defaults)
     ///   2. registry.json → <model>.default_config  (model-specific defaults)
@@ -1415,6 +1429,73 @@ fn load_default_prompts(example_path: &Option<PathBuf>) -> Vec<PromptItem> {
         .collect()
 }
 
+/// Key of the user-added ASR models inside `audio`.
+pub(crate) const CUSTOM_ASR_MODELS_KEY: &str = "custom_models";
+
+/// The user-added ASR models of a raw config. Unlike
+/// `AppConfig::custom_asr_models`, an unreadable entry is an error here: a
+/// write must not silently drop a model it could not read.
+pub(crate) fn custom_asr_models_of(
+    config: &serde_norway::Value,
+) -> Result<Vec<CustomAsrModel>, crate::errors::AppError> {
+    let unreadable = || {
+        crate::errors::AppError::new(crate::errors::AppErrorCode::ConfigInvalid)
+            .with_param("field", "audio.custom_models")
+    };
+    let Some(value) = config
+        .get("audio")
+        .and_then(|audio| audio.get(CUSTOM_ASR_MODELS_KEY))
+    else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(entries) = value.as_sequence() else {
+        return Err(unreadable());
+    };
+    entries
+        .iter()
+        .map(|entry| serde_norway::from_value(entry.clone()).map_err(|_| unreadable()))
+        .collect()
+}
+
+/// Store the user-added ASR models of a raw config. An empty list removes the
+/// key, so a config without such models stays as it was.
+pub(crate) fn write_custom_asr_models(
+    config: &mut serde_norway::Value,
+    models: &[CustomAsrModel],
+) -> Result<(), crate::errors::AppError> {
+    if !config.is_mapping()
+        || config
+            .get("audio")
+            .is_some_and(|audio| !audio.is_null() && !audio.is_mapping())
+    {
+        return Err(crate::errors::AppError::new(
+            crate::errors::AppErrorCode::ConfigInvalid,
+        ));
+    }
+    if models.is_empty() {
+        if let Some(audio) = config
+            .get_mut("audio")
+            .and_then(serde_norway::Value::as_mapping_mut)
+        {
+            audio.remove(CUSTOM_ASR_MODELS_KEY);
+        }
+        return Ok(());
+    }
+    let entries = models
+        .iter()
+        .map(serde_norway::to_value)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| {
+            crate::errors::AppError::new(crate::errors::AppErrorCode::ConfigInvalid)
+                .with_detail(error.to_string())
+        })?;
+    config["audio"][CUSTOM_ASR_MODELS_KEY] = serde_norway::Value::Sequence(entries);
+    Ok(())
+}
+
 /// ConfigManager handles loading, saving, and managing the application configuration.
 /// Configuration is cached in memory for fast access and synchronized with disk on write.
 pub struct ConfigManager {
@@ -1422,6 +1503,9 @@ pub struct ConfigManager {
     prompts_path: PathBuf,
     /// Path to the bundled built-in `prompts.json` (read-only app resource).
     builtin_prompts_path: PathBuf,
+    /// Bundled resources. The registry is read from here to tell built-in
+    /// model ids from user-added ones.
+    resource_dir: PathBuf,
     hotkey_updates: Mutex<()>,
     cached_config: RwLock<AppConfig>,
     cached_prompts: RwLock<Vec<PromptItem>>,
@@ -1511,6 +1595,7 @@ impl ConfigManager {
             config_path,
             prompts_path,
             builtin_prompts_path,
+            resource_dir: resource_dir.to_path_buf(),
             hotkey_updates: Mutex::new(()),
             cached_config: RwLock::new(config),
             cached_prompts: RwLock::new(prompts),
@@ -1669,36 +1754,74 @@ impl ConfigManager {
         Ok(true)
     }
 
-    pub(crate) fn save_new_asr_model_options(
+    /// Add a model the user picked from the online catalog, together with its
+    /// initial settings and, when asked, its selection. One write, so a
+    /// failure cannot leave a half-added model behind.
+    pub(crate) fn save_new_asr_model(
         &self,
-        model_id: &str,
+        model: &CustomAsrModel,
         settings: serde_norway::Mapping,
         use_model: bool,
     ) -> Result<(), crate::errors::AppError> {
         use crate::errors::{AppError, AppErrorCode};
         let _guard = self.hotkey_updates.lock().unwrap();
         let mut raw = self.get_editable_config()?;
-        if !raw.is_mapping() || raw.get("audio").is_some_and(|audio| !audio.is_mapping()) {
-            return Err(AppError::new(AppErrorCode::ConfigInvalid));
+        let mut custom_models = custom_asr_models_of(&raw)?;
+        let id = model.id.as_str();
+        // An id owned by a built-in or another user-added model would shadow it.
+        let taken = custom_models.iter().any(|existing| existing.id == id)
+            || crate::model::bundled_registry(&self.resource_dir)
+                .models
+                .iter()
+                .any(|entry| entry.id == id);
+        if taken {
+            return Err(AppError::new(AppErrorCode::ModelDuplicateId).with_param("model", id));
         }
         let selection = raw["audio"]["provider"].as_str();
         let next_selection = if use_model {
-            Some(model_id)
-        } else if selection == Some(model_id) {
+            Some(id)
+        } else if selection == Some(id) {
             // A stale selection must not reactivate when its model is added again.
             Some("")
         } else {
             None
         };
-        if settings.is_empty() && next_selection.is_none() {
-            return Ok(());
-        }
+        custom_models.push(model.clone());
+        write_custom_asr_models(&mut raw, &custom_models)?;
         if !settings.is_empty() {
-            raw["audio"][model_id] = serde_norway::Value::Mapping(settings);
+            raw["audio"][id] = serde_norway::Value::Mapping(settings);
         }
         if let Some(selected) = next_selection {
             raw["audio"]["provider"] = selected.into();
         }
+        self.write_config(&raw)
+    }
+
+    /// Remove a model the user added from the online catalog. Its settings
+    /// under `audio.<id>` are kept, so adding it again brings them back.
+    pub(crate) fn remove_custom_asr_model(
+        &self,
+        model_id: &str,
+    ) -> Result<(), crate::errors::AppError> {
+        use crate::errors::{AppError, AppErrorCode};
+        let _guard = self.hotkey_updates.lock().unwrap();
+        let mut raw = self.get_editable_config()?;
+        let mut custom_models = custom_asr_models_of(&raw)?;
+        let Some(index) = custom_models.iter().position(|model| model.id == model_id) else {
+            // Built-in models are hidden through the visibility list, never removed.
+            let built_in = crate::model::bundled_registry(&self.resource_dir)
+                .models
+                .iter()
+                .any(|entry| entry.id == model_id);
+            let code = if built_in {
+                AppErrorCode::ModelNotCustom
+            } else {
+                AppErrorCode::ModelNotInRegistry
+            };
+            return Err(AppError::new(code).with_param("model", model_id));
+        };
+        custom_models.remove(index);
+        write_custom_asr_models(&mut raw, &custom_models)?;
         self.write_config(&raw)
     }
 
@@ -2326,7 +2449,7 @@ mod elevenlabs_tests {
         manager.save_config(&config).unwrap();
         let restarted = ConfigManager::new(data.path(), resources.path());
         let loaded = restarted.load_config().unwrap();
-        let registry = crate::model::load_registry(data.path(), resources.path());
+        let registry = crate::model::bundled_registry(resources.path());
         let resolved =
             AppConfig::resolve_model_config(&registry, ELEVENLABS_REALTIME_ID, &loaded.audio);
         let params: ElevenLabsRealtimeConfig = serde_json::from_value(resolved).unwrap();
@@ -2387,7 +2510,7 @@ mod elevenlabs_tests {
         manager.save_config(&config).unwrap();
         // The resolve path agrees: turn_prediction is valid on the v3 entry.
         let loaded = manager.load_config().unwrap();
-        let registry = crate::model::load_registry(data.path(), resources.path());
+        let registry = crate::model::bundled_registry(resources.path());
         let resolved =
             AppConfig::resolve_model_config(&registry, ELEVENLABS_SCRIBE_V3_LIVE_ID, &loaded.audio);
         let params: ElevenLabsRealtimeConfig = serde_json::from_value(resolved).unwrap();
@@ -2417,7 +2540,7 @@ mod elevenlabs_tests {
             .save_config(&serde_norway::to_value(manager.load_config().unwrap()).unwrap())
             .unwrap();
         let loaded = manager.load_config().unwrap();
-        let registry = crate::model::load_registry(data.path(), resources.path());
+        let registry = crate::model::bundled_registry(resources.path());
         // No user overrides: the v3 entry resolves to turn_prediction, the v2
         // entry keeps its vad default.
         for (id, strategy, model) in [
@@ -2446,7 +2569,7 @@ mod elevenlabs_tests {
             "provider".into(),
             serde_norway::Value::String(ELEVENLABS_REALTIME_ID.into()),
         );
-        let registry = crate::model::load_registry(data.path(), resources.path());
+        let registry = crate::model::bundled_registry(resources.path());
         let error = crate::asr::create_engine_session(
             &config,
             &registry,
@@ -2606,44 +2729,161 @@ mod provider_layer_tests {
         assert_eq!(saved["audio"]["models"], saved_models);
     }
 
+    fn catalog_model(id: &str, slug: &str) -> CustomAsrModel {
+        CustomAsrModel {
+            id: id.to_string(),
+            name: format!("Name of {id}"),
+            model: slug.to_string(),
+        }
+    }
+
     #[test]
-    fn new_asr_model_options_only_change_selection_when_requested() {
+    fn adding_a_catalog_model_stores_its_definition_settings_and_selection() {
         let (data, resources, manager) = manager_with_registry();
         let mut config = manager.get_editable_config().unwrap();
         config["audio"]["provider"] = DOUBAO_STREAMING_ID.into();
         config["audio"]["credentials"] =
             serde_norway::from_str("openrouter: {api_key: test-key}").unwrap();
         manager.save_config(&config).unwrap();
-        let model_id = "openrouter-vendor-new";
-        let settings = serde_norway::from_str("{language: en, temperature: 0.4}").unwrap();
+        let model = catalog_model("openrouter-vendor-new", "vendor/new");
+
         manager
-            .save_new_asr_model_options(model_id, settings, false)
+            .save_new_asr_model(
+                &model,
+                serde_norway::from_str("{language: en, temperature: 0.4}").unwrap(),
+                false,
+            )
             .unwrap();
-        let saved = manager.load_config().unwrap();
-        assert_eq!(saved.audio_provider(), DOUBAO_STREAMING_ID);
+
+        // The definition lives in config.yaml: a restart reads it back.
+        let restarted = ConfigManager::new(data.path(), resources.path());
+        let saved = restarted.load_config().unwrap();
+        assert_eq!(saved.custom_asr_models(), vec![model.clone()]);
         assert_eq!(
-            saved.model_config_json(model_id).unwrap(),
+            saved.audio_provider(),
+            DOUBAO_STREAMING_ID,
+            "adding alone does not switch the active model"
+        );
+        assert_eq!(
+            saved.model_config_json(&model.id).unwrap(),
             serde_json::json!({"language": "en", "temperature": 0.4})
         );
+        assert_eq!(
+            restarted.get_editable_config().unwrap()["audio"]["credentials"],
+            config["audio"]["credentials"]
+        );
 
-        manager
-            .save_new_asr_model_options(model_id, serde_norway::Mapping::new(), true)
-            .unwrap();
-        let restarted = ConfigManager::new(data.path(), resources.path());
-        let raw = restarted.get_editable_config().unwrap();
-        assert_eq!(restarted.load_config().unwrap().audio_provider(), model_id);
-        assert_eq!(raw["audio"]["credentials"], config["audio"]["credentials"]);
-        assert_eq!(raw["audio"][model_id]["language"].as_str(), Some("en"));
-
+        // "Add and use" selects the new model in the same write.
+        let chosen = catalog_model("openrouter-vendor-second", "vendor/second");
         restarted
-            .save_new_asr_model_options(model_id, serde_norway::Mapping::new(), false)
+            .save_new_asr_model(&chosen, serde_norway::Mapping::new(), true)
             .unwrap();
-        assert_eq!(restarted.load_config().unwrap().audio_provider(), "");
+        let saved = restarted.load_config().unwrap();
+        assert_eq!(saved.audio_provider(), chosen.id);
+        assert_eq!(saved.custom_asr_models(), vec![model, chosen]);
+    }
+
+    #[test]
+    fn adding_a_model_whose_id_is_taken_is_rejected() {
+        let (_data, _resources, manager) = manager_with_registry();
+        let model = catalog_model("openrouter-mine", "vendor/mine");
+        manager
+            .save_new_asr_model(&model, serde_norway::Mapping::new(), false)
+            .unwrap();
+
+        // Another user-added model, or a built-in one whose definition it
+        // would shadow.
+        for taken in [
+            model.clone(),
+            catalog_model(DOUBAO_STREAMING_ID, "vendor/doubao"),
+        ] {
+            let error = manager
+                .save_new_asr_model(&taken, serde_norway::Mapping::new(), true)
+                .unwrap_err();
+            assert_eq!(error.code, crate::errors::AppErrorCode::ModelDuplicateId);
+        }
+        // Nothing was written: one model, and the selection never moved.
+        let saved = manager.load_config().unwrap();
+        assert_eq!(saved.custom_asr_models(), vec![model]);
+        assert_eq!(saved.audio_provider(), "");
+    }
+
+    #[test]
+    fn removing_a_catalog_model_keeps_its_settings_for_when_it_is_added_again() {
+        let (_data, _resources, manager) = manager_with_registry();
+        let model = catalog_model("openrouter-mine", "vendor/mine");
+        manager
+            .save_new_asr_model(
+                &model,
+                serde_norway::from_str("{language: ja}").unwrap(),
+                true,
+            )
+            .unwrap();
+
+        manager.remove_custom_asr_model(&model.id).unwrap();
+
+        assert!(manager
+            .load_config()
+            .unwrap()
+            .custom_asr_models()
+            .is_empty());
+        let raw = manager.get_editable_config().unwrap();
+        // The list goes away with its last entry; the overrides stay.
+        assert!(raw["audio"].get("custom_models").is_none());
+        assert_eq!(
+            raw["audio"][model.id.as_str()]["language"].as_str(),
+            Some("ja")
+        );
+    }
+
+    #[test]
+    fn removing_a_built_in_or_unknown_model_is_refused() {
+        let (_data, _resources, manager) = manager_with_registry();
+        // Built-in models are hidden through the visibility list, not removed.
+        let error = manager
+            .remove_custom_asr_model(DOUBAO_STREAMING_ID)
+            .unwrap_err();
+        assert_eq!(error.code, crate::errors::AppErrorCode::ModelNotCustom);
+        let error = manager
+            .remove_custom_asr_model("does-not-exist")
+            .unwrap_err();
+        assert_eq!(error.code, crate::errors::AppErrorCode::ModelNotInRegistry);
+    }
+
+    #[test]
+    fn an_unreadable_model_list_blocks_the_write_instead_of_dropping_models() {
+        let (_data, _resources, manager) = manager_with_registry();
+        let mut config = manager.get_editable_config().unwrap();
+        // No slug: the entry cannot be rebuilt into a model.
+        config["audio"]["custom_models"] =
+            serde_norway::from_str("[{id: openrouter-unknown-slug, name: Unknown}]").unwrap();
+        manager.save_config(&config).unwrap();
+
+        let error = manager
+            .remove_custom_asr_model("openrouter-unknown-slug")
+            .unwrap_err();
+        assert_eq!(error.code, crate::errors::AppErrorCode::ConfigInvalid);
+        let error = manager
+            .save_new_asr_model(
+                &catalog_model("openrouter-mine", "vendor/mine"),
+                serde_norway::Mapping::new(),
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, crate::errors::AppErrorCode::ConfigInvalid);
+
+        // The file is exactly as it was.
+        let after = manager.get_editable_config().unwrap();
+        assert_eq!(
+            after["audio"]["custom_models"],
+            config["audio"]["custom_models"]
+        );
+        assert_eq!(after["audio"]["provider"], config["audio"]["provider"]);
     }
 
     #[test]
     fn capability_credentials_override_legacy_model_location() {
-        let (data, resources, manager) = manager_with_registry();
+        let (_data, resources, manager) = manager_with_registry();
         let mut config = manager.get_editable_config().unwrap();
         // Legacy shape: credentials stored under audio[doubao-streaming].
         config["audio"][DOUBAO_STREAMING_ID] = serde_norway::from_str(
@@ -2656,7 +2896,7 @@ mod provider_layer_tests {
         manager.save_config(&config).unwrap();
 
         let loaded = manager.load_config().unwrap();
-        let registry = crate::model::load_registry(data.path(), resources.path());
+        let registry = crate::model::bundled_registry(resources.path());
         let resolved =
             AppConfig::resolve_model_config(&registry, DOUBAO_STREAMING_ID, &loaded.audio);
 
@@ -2670,8 +2910,8 @@ mod provider_layer_tests {
 
     #[test]
     fn doubao_base_url_preserves_mode_and_legacy_full_urls() {
-        let (data, resources, manager) = manager_with_registry();
-        let registry = crate::model::load_registry(data.path(), resources.path());
+        let (_data, resources, manager) = manager_with_registry();
+        let registry = crate::model::bundled_registry(resources.path());
         let mut config = manager.get_editable_config().unwrap();
         config["audio"][DOUBAO_STREAMING_ID] = serde_norway::from_str(
             "url: wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream\n",
@@ -2699,14 +2939,14 @@ mod provider_layer_tests {
 
     #[test]
     fn legacy_credentials_still_resolve_without_canonical_block() {
-        let (data, resources, manager) = manager_with_registry();
+        let (_data, resources, manager) = manager_with_registry();
         let mut config = manager.get_editable_config().unwrap();
         config["audio"][ELEVENLABS_REALTIME_ID] =
             serde_norway::from_str("api_key: legacy-key\nvad_threshold: 0.55\n").unwrap();
         manager.save_config(&config).unwrap();
 
         let loaded = manager.load_config().unwrap();
-        let registry = crate::model::load_registry(data.path(), resources.path());
+        let registry = crate::model::bundled_registry(resources.path());
         let resolved =
             AppConfig::resolve_model_config(&registry, ELEVENLABS_REALTIME_ID, &loaded.audio);
         assert_eq!(resolved["api_key"], serde_json::json!("legacy-key"));
@@ -2715,14 +2955,14 @@ mod provider_layer_tests {
 
     #[test]
     fn elevenlabs_credentials_resolve_from_canonical_block() {
-        let (data, resources, manager) = manager_with_registry();
+        let (_data, resources, manager) = manager_with_registry();
         let mut config = manager.get_editable_config().unwrap();
         config["audio"]["credentials"]["elevenlabs"] =
             serde_norway::from_str("api_key: canon-key\n").unwrap();
         manager.save_config(&config).unwrap();
 
         let loaded = manager.load_config().unwrap();
-        let registry = crate::model::load_registry(data.path(), resources.path());
+        let registry = crate::model::bundled_registry(resources.path());
         let resolved =
             AppConfig::resolve_model_config(&registry, ELEVENLABS_REALTIME_ID, &loaded.audio);
         assert_eq!(resolved["api_key"], serde_json::json!("canon-key"));
@@ -2821,7 +3061,7 @@ mod qwen_tests {
         config["audio"][MESSAGE_ID] = serde_norway::from_str("intermediate_result_enabled: false\ndisfluency_removal_enabled: false\nspeech_noise_threshold: 0.2\n").unwrap();
         manager.save_config(&config).unwrap();
         let restarted = ConfigManager::new(data.path(), resources.path());
-        let registry = crate::model::load_registry(data.path(), resources.path());
+        let registry = crate::model::bundled_registry(resources.path());
         let loaded = restarted.load_config().unwrap();
         let params: QwenConfig = serde_json::from_value(AppConfig::resolve_model_config(
             &registry,

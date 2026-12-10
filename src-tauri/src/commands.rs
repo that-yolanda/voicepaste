@@ -745,18 +745,22 @@ pub async fn load_builtin_hotwords(state: State<'_, AppState>) -> Result<Hotword
 // Model management commands
 // ---------------------------------------------------------------------------
 
-/// Get the model registry.
+/// Get the model registry: the bundled data plus the ASR models the user
+/// added, which the config carries.
 #[tauri::command]
-pub async fn get_model_registry(app: AppHandle) -> Result<serde_json::Value, String> {
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Failed to resolve data dir: {}", e))?;
+pub async fn get_model_registry(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
     let resource_dir = app
         .path()
         .resource_dir()
         .map_err(|e| format!("Failed to resolve resource dir: {}", e))?;
-    let registry = model::load_registry(&data_dir, &resource_dir);
+    let config = state
+        .config_manager
+        .load_config()
+        .map_err(|e| format!("Failed to load config: {}", e))?;
+    let registry = model::load_registry(&config, &resource_dir);
     serde_json::to_value(&registry).map_err(|e| format!("Failed to serialize registry: {}", e))
 }
 
@@ -771,7 +775,8 @@ pub async fn get_downloaded_models(app: AppHandle) -> Result<serde_json::Value, 
         .path()
         .resource_dir()
         .map_err(|e| format!("Failed to resolve resource dir: {}", e))?;
-    let registry = model::load_registry(&data_dir, &resource_dir);
+    // Only built-in models can be downloaded.
+    let registry = model::bundled_registry(&resource_dir);
     let downloaded = model::get_downloaded_models(&data_dir, &registry);
     Ok(serde_json::json!({ "models": downloaded }))
 }
@@ -790,7 +795,8 @@ pub async fn download_model(
         crate::errors::AppError::new(crate::errors::AppErrorCode::Unexpected)
             .with_detail(format!("Failed to resolve resource dir: {}", e))
     })?;
-    let registry = model::load_registry(&data_dir, &resource_dir);
+    // Only built-in models can be downloaded.
+    let registry = model::bundled_registry(&resource_dir);
     model::download_model(&app, &data_dir, &registry, &model_id).await?;
     Ok(serde_json::json!({ "ok": true }))
 }
@@ -863,8 +869,7 @@ pub async fn list_asr_models(
     let active = config.audio_provider();
     let mut result = crate::asr::openrouter::catalog_entries(&catalog);
     if crate::asr::openrouter::is_openrouter_model(active) {
-        let (data_dir, resource_dir) = model_dirs(&app)?;
-        let registry = model::load_registry(&data_dir, &resource_dir);
+        let registry = model::load_registry(&config, &resource_dir(&app)?);
         let selected = registry.models.iter().any(|entry| {
             entry.id == active
                 && entry.category == model::ModelCategory::Asr
@@ -901,7 +906,6 @@ pub struct NewAsrModelOptions {
 /// Register an OpenRouter model with optional overrides and selection.
 #[tauri::command]
 pub async fn add_asr_model(
-    app: AppHandle,
     state: State<'_, AppState>,
     provider_id: String,
     slug: String,
@@ -917,7 +921,6 @@ pub async fn add_asr_model(
         return Err(AppError::new(AppErrorCode::AsrRequestInvalid)
             .with_detail("model slug must be 1-200 characters"));
     }
-    let save_options = options.is_some();
     let options = options.unwrap_or_default();
     crate::asr::openrouter::validate_transcription_options(
         options.language.as_deref().unwrap_or_default(),
@@ -930,55 +933,42 @@ pub async fn add_asr_model(
     if let Some(temperature) = options.temperature {
         settings.insert("temperature".into(), temperature.into());
     }
-    let display_name = name
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| slug.to_string());
-    let entry = crate::asr::openrouter::custom_entry(slug, &display_name);
-    let dirs = model_dirs(&app)?;
-    model::add_custom_model(&dirs.0, &dirs.1, &entry)?;
-    if save_options {
-        if let Err(error) =
-            state
-                .config_manager
-                .save_new_asr_model_options(&entry.id, settings, options.use_model)
-        {
-            model::remove_custom_model(&dirs.0, &dirs.1, &entry.id)?;
-            return Err(error);
-        }
-    }
-    Ok(serde_json::json!({ "ok": true, "id": entry.id }))
+    let model = model::CustomAsrModel {
+        id: crate::asr::openrouter::custom_model_id(slug),
+        name: name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(slug)
+            .to_string(),
+        model: slug.to_string(),
+    };
+    state
+        .config_manager
+        .save_new_asr_model(&model, settings, options.use_model)?;
+    Ok(serde_json::json!({ "ok": true, "id": model.id }))
 }
 
-/// Remove a user-added ASR model entry from the user registry. Bundled
-/// entries are rejected (they are hidden via config visibility instead).
+/// Remove a model the user added from the online catalog. Built-in entries
+/// are rejected (they are hidden via config visibility instead).
 #[tauri::command]
 pub async fn remove_asr_model(
-    app: AppHandle,
     state: State<'_, AppState>,
     model_id: String,
 ) -> Result<serde_json::Value, AppError> {
-    let dirs = model_dirs(&app)?;
-    model::remove_custom_model(&dirs.0, &dirs.1, &model_id)?;
+    state.config_manager.remove_custom_asr_model(&model_id)?;
     state
         .config_manager
         .clear_asr_selection_if(|config| config.audio_provider() == model_id)?;
     Ok(serde_json::json!({ "ok": true }))
 }
 
-/// Resolve (data_dir, resource_dir) for registry access.
-fn model_dirs(app: &AppHandle) -> Result<(std::path::PathBuf, std::path::PathBuf), AppError> {
-    let data_dir = app.path().app_data_dir().map_err(|e| {
-        AppError::new(AppErrorCode::ModelSaveFailed)
-            .with_detail(format!("Failed to resolve data dir: {}", e))
-    })?;
-    let resource_dir = app.path().resource_dir().map_err(|e| {
+/// Resolve the resource directory, where the bundled registry is read from.
+fn resource_dir(app: &AppHandle) -> Result<std::path::PathBuf, AppError> {
+    app.path().resource_dir().map_err(|e| {
         AppError::new(AppErrorCode::ModelSaveFailed)
             .with_detail(format!("Failed to resolve resource dir: {}", e))
-    })?;
-    Ok((data_dir, resource_dir))
+    })
 }
 
 /// Called after the WebView's exit animation; stale completions cannot hide a new session.

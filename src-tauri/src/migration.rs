@@ -16,6 +16,7 @@
 
 use crate::config::DEFAULT_HOTKEY;
 use crate::hotword::HotwordManager;
+use crate::model::CustomAsrModel;
 use serde::Serialize;
 use serde_norway::{Mapping, Value};
 use std::fs;
@@ -37,12 +38,16 @@ struct MigrationState {
 // Public entry point
 // ---------------------------------------------------------------------------
 
-/// Import Electron data if needed, then upgrade the persisted config schema.
-/// Must run before registry refresh and `ConfigManager::new`.
-/// A failure must stop startup so old data is never read with new semantics.
+/// Import Electron data if needed, upgrade the persisted config schema, then
+/// move user-added ASR models out of the old registry copy.
+/// Must run before `ConfigManager::new`. A failed import or upgrade must stop
+/// startup so old data is never read with new semantics; moving the models
+/// cannot corrupt anything and is simply retried on the next launch.
 pub fn run(data_dir: &Path, resource_dir: &Path) -> Result<bool, String> {
     let imported = run_legacy(data_dir, resource_dir)?;
     let upgraded = upgrade_config(data_dir)?;
+    // After the schema upgrade, which still reads the old registry for LLM aliases.
+    migrate_custom_asr_models(data_dir);
     Ok(imported || upgraded)
 }
 
@@ -130,6 +135,164 @@ fn upgrade_config(data_dir: &Path) -> Result<bool, String> {
     fs::rename(&pending, &path).map_err(|e| format!("replace upgraded config: {e}"))?;
     log_migration!(info, "upgraded config schema to {CONFIG_VERSION}");
     Ok(true)
+}
+
+/// Name of the registry copy older versions kept in the data directory.
+const LEGACY_REGISTRY_FILE: &str = "registry.json";
+/// Where that copy goes once its user-added models are safe in `config.yaml`.
+/// It is renamed rather than deleted so it can still be inspected.
+const RETIRED_REGISTRY_FILE: &str = "registry.legacy.json";
+/// A copy that cannot be parsed has nothing left to move out of it.
+const INVALID_REGISTRY_FILE: &str = "registry.invalid.json";
+
+/// Move the ASR models a user added from the online catalog out of the old
+/// user-directory `registry.json` into `config.yaml`.
+///
+/// Older versions copied the bundled registry into the data directory and
+/// appended user-added models to that copy. The registry is now read from
+/// the bundle only, so those models live in `audio.custom_models` instead.
+///
+/// Runs directly on the files, before a `ConfigManager` exists. It is driven
+/// by the presence of the old file and safe to repeat: the file is only
+/// renamed once `config.yaml` has been replaced, so a failed write leaves
+/// everything for the next launch. A failure is logged, never fatal.
+fn migrate_custom_asr_models(data_dir: &Path) -> bool {
+    let legacy = data_dir.join(LEGACY_REGISTRY_FILE);
+    if !legacy.is_file() || !data_dir.join("config.yaml").is_file() {
+        return false;
+    }
+    let content = match fs::read_to_string(&legacy) {
+        Ok(content) => content,
+        Err(error) => return keep_retrying(error.to_string()),
+    };
+    let registry = match serde_json::from_str::<serde_json::Value>(&content) {
+        // Parsed as raw JSON: a strict registry parse could reject the file
+        // over a field that has nothing to do with the models being moved.
+        Ok(registry) => registry,
+        Err(error) => {
+            // Nothing can be read from it, so there is nothing left to retry.
+            log_migration!(
+                warn,
+                "old registry.json is unreadable, setting it aside: {error}"
+            );
+            let _ = fs::rename(&legacy, data_dir.join(INVALID_REGISTRY_FILE));
+            return false;
+        }
+    };
+    let (models, hand_written) = legacy_models(&registry);
+    match move_into_config(data_dir, &models) {
+        Ok(0) => {}
+        Ok(count) => log_migration!(
+            info,
+            "moved {count} user-added ASR model(s) from registry.json into config.yaml"
+        ),
+        Err(error) => return keep_retrying(error),
+    }
+    if let Err(error) = fs::rename(&legacy, data_dir.join(RETIRED_REGISTRY_FILE)) {
+        // The models are in config.yaml already; the next launch finds nothing
+        // to add and retires the file again.
+        log_migration!(warn, "could not rename the old registry.json: {error}");
+    }
+    if !hand_written.is_empty() {
+        log_migration!(
+            warn,
+            "left {} hand-written custom entry(ies) in the old registry copy, \
+             they are no longer loaded: {}",
+            hand_written.len(),
+            hand_written.join(", ")
+        );
+    }
+    true
+}
+
+fn keep_retrying(error: String) -> bool {
+    log_migration!(
+        warn,
+        "kept the old registry.json for the next launch: {error}"
+    );
+    false
+}
+
+/// The catalog models a legacy registry holds, plus the ids of the entries
+/// marked custom that are not catalog models. Everything else in it is
+/// bundled data, which the app now reads from the bundle.
+fn legacy_models(registry: &serde_json::Value) -> (Vec<CustomAsrModel>, Vec<String>) {
+    fn text(value: Option<&serde_json::Value>) -> Option<&str> {
+        value
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    }
+    fn is_custom(entry: &serde_json::Value) -> bool {
+        entry.get("custom").and_then(serde_json::Value::as_bool) == Some(true)
+    }
+    let mut models = Vec::new();
+    let mut hand_written = Vec::new();
+    for entry in registry
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|entry| is_custom(entry))
+    {
+        // Only catalog models were ever added by the app, as OpenRouter
+        // entries. Anything else marked custom was hand-written and is not
+        // rebuilt as a catalog model.
+        if entry.get("engine").and_then(serde_json::Value::as_str) != Some("openrouter") {
+            hand_written.push(text(entry.get("id")).unwrap_or("(no id)").to_string());
+            continue;
+        }
+        let (Some(id), Some(slug)) = (
+            text(entry.get("id")),
+            text(entry.pointer("/default_config/model")),
+        ) else {
+            continue;
+        };
+        // The id is kept verbatim: the recording flow dispatches on its
+        // prefix and the overrides are keyed by it.
+        let name = text(entry.get("name")).unwrap_or(slug);
+        models.push(CustomAsrModel {
+            id: id.to_string(),
+            name: name.to_string(),
+            model: slug.to_string(),
+        });
+    }
+    (models, hand_written)
+}
+
+/// Add the legacy models to `audio.custom_models`, skipping ids already there.
+/// Returns how many were added; the config is only rewritten when some were.
+fn move_into_config(data_dir: &Path, legacy: &[CustomAsrModel]) -> Result<usize, String> {
+    let config_path = data_dir.join("config.yaml");
+    let original =
+        fs::read_to_string(&config_path).map_err(|error| format!("read config: {error}"))?;
+    let mut config: Value =
+        serde_norway::from_str(&original).map_err(|error| format!("parse config: {error}"))?;
+    let mut models = crate::config::custom_asr_models_of(&config)
+        .map_err(|error| format!("read the added models: {error}"))?;
+    let before = models.len();
+    for model in legacy {
+        if models.iter().any(|known| known.id == model.id) {
+            continue;
+        }
+        models.push(model.clone());
+    }
+    let added = models.len() - before;
+    if added > 0 {
+        crate::config::write_custom_asr_models(&mut config, &models)
+            .map_err(|error| format!("write the added models: {error}"))?;
+        // Never let a shape the app cannot read reach the file.
+        serde_norway::from_value::<crate::config::AppConfig>(config.clone())
+            .map_err(|error| format!("validate config: {error}"))?;
+        let yaml = serde_norway::to_string(&config)
+            .map_err(|error| format!("serialize config: {error}"))?;
+        // Its own staging name: this runs outside the config lock and must
+        // never share a file with `ConfigManager`'s writes.
+        let pending = data_dir.join("config.models-migration.yaml");
+        fs::write(&pending, yaml).map_err(|error| format!("write config: {error}"))?;
+        fs::rename(&pending, &config_path).map_err(|error| format!("replace config: {error}"))?;
+    }
+    Ok(added)
 }
 
 // Historical defaults from v2.1.6, not defaults for new configurations.
@@ -1265,8 +1428,7 @@ mod config_upgrade_tests {
             assert!(migrated == original, "current config was rewritten");
             assert!(!data.path().join("config.before-v1.yaml").exists());
         }
-        crate::model::ensure_registry(data.path(), &resources);
-        let registry = crate::model::load_registry(data.path(), &resources);
+        let registry = crate::model::bundled_registry(&resources);
         let before_typed: crate::config::AppConfig = serde_norway::from_value(before).unwrap();
         let manager = crate::config::ConfigManager::new(data.path(), &resources);
         let loaded = manager.load_config().unwrap();
@@ -1346,7 +1508,7 @@ mod config_upgrade_tests {
             upgraded
         );
         let runtime: crate::config::AppConfig = serde_norway::from_value(value).unwrap();
-        let registry = crate::model::load_registry(data.path(), resources.path());
+        let registry = crate::model::bundled_registry(resources.path());
         crate::llm::validate_llm_config(&runtime.llm, &registry).unwrap();
     }
 
@@ -1505,7 +1667,7 @@ mod config_upgrade_tests {
         let config: crate::config::AppConfig =
             serde_norway::from_str(&fs::read_to_string(data.path().join("config.yaml")).unwrap())
                 .unwrap();
-        let registry = crate::model::load_registry(data.path(), resources.path());
+        let registry = crate::model::bundled_registry(resources.path());
         let result = crate::llm::call_llm(
             &config.llm,
             &registry,
@@ -1538,5 +1700,261 @@ mod config_upgrade_tests {
         assert!(config["audio"]["qwen-asr-message"]
             .get("disfluency_removal_enabled")
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod custom_model_migration_tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::model::CustomAsrModel;
+
+    const WHISPER_ID: &str = "openrouter-openai-whisper-large-v3";
+    const QWEN_ID: &str = "openrouter-qwen-qwen3-asr-1.7b";
+
+    /// What an older version left behind: a `config.yaml` that already
+    /// selects a user-added model, and a `registry.json` copy holding it.
+    fn legacy_install() -> (tempfile::TempDir, tempfile::TempDir) {
+        let data = tempfile::tempdir().unwrap();
+        let resources = tempfile::tempdir().unwrap();
+        let mut audio = std::collections::BTreeMap::new();
+        audio.insert("provider".to_string(), WHISPER_ID.into());
+        audio.insert(
+            WHISPER_ID.to_string(),
+            serde_norway::from_str("language: en\ntemperature: 0.4\n").unwrap(),
+        );
+        audio.insert(
+            "models".to_string(),
+            serde_norway::from_str("[doubao-streaming]").unwrap(),
+        );
+        let config = AppConfig {
+            audio,
+            ..Default::default()
+        };
+        fs::write(
+            data.path().join("config.yaml"),
+            serde_norway::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        let mut registry = crate::model::bundled_registry(resources.path());
+        registry.models.push(crate::asr::openrouter::custom_entry(
+            "openai/whisper-large-v3",
+            "Whisper Large v3",
+        ));
+        // Added without a name: the slug is what the model was shown as.
+        let mut nameless =
+            crate::asr::openrouter::custom_entry("qwen/qwen3-asr-1.7b", "placeholder");
+        nameless.name = "  ".into();
+        registry.models.push(nameless);
+        write_registry(&data, &registry);
+        (data, resources)
+    }
+
+    fn write_registry(data: &tempfile::TempDir, registry: &crate::model::ModelRegistry) {
+        fs::write(
+            data.path().join("registry.json"),
+            serde_json::to_string_pretty(registry).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn read(data: &tempfile::TempDir, name: &str) -> String {
+        fs::read_to_string(data.path().join(name)).unwrap()
+    }
+
+    fn file_names(data: &tempfile::TempDir) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(data.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn user_added_models_move_into_config_and_stay_usable() {
+        let (data, resources) = legacy_install();
+        assert!(!read(&data, "config.yaml").contains("custom_models"));
+
+        assert!(migrate_custom_asr_models(data.path()));
+
+        let config: AppConfig = serde_norway::from_str(&read(&data, "config.yaml")).unwrap();
+        assert_eq!(
+            config.custom_asr_models(),
+            vec![
+                CustomAsrModel {
+                    id: WHISPER_ID.to_string(),
+                    name: "Whisper Large v3".to_string(),
+                    model: "openai/whisper-large-v3".to_string(),
+                },
+                CustomAsrModel {
+                    id: QWEN_ID.to_string(),
+                    name: "qwen/qwen3-asr-1.7b".to_string(),
+                    model: "qwen/qwen3-asr-1.7b".to_string(),
+                },
+            ]
+        );
+        // The selection and the model's settings were already in config.yaml.
+        assert_eq!(config.audio_provider(), WHISPER_ID);
+        assert_eq!(config.audio[WHISPER_ID]["language"].as_str(), Some("en"));
+        // Retired for inspection rather than deleted.
+        assert!(data.path().join("registry.legacy.json").exists());
+        assert!(!data.path().join("registry.json").exists());
+
+        // Listed, resolvable and removable exactly as before the upgrade.
+        let manager = crate::config::ConfigManager::new(data.path(), resources.path());
+        let current = manager.load_config().unwrap();
+        let registry = crate::model::load_registry(&current, resources.path());
+        let entry = registry
+            .models
+            .iter()
+            .find(|model| model.id == WHISPER_ID)
+            .expect("listed");
+        assert!(entry.custom);
+        assert_eq!(entry.name, "Whisper Large v3");
+        let resolved = AppConfig::resolve_model_config(&registry, WHISPER_ID, &current.audio);
+        assert_eq!(resolved["model"], "openai/whisper-large-v3");
+        assert_eq!(resolved["language"], "en");
+
+        manager.remove_custom_asr_model(WHISPER_ID).unwrap();
+        let after: AppConfig = serde_norway::from_str(&read(&data, "config.yaml")).unwrap();
+        assert_eq!(after.custom_asr_models().len(), 1);
+    }
+
+    #[test]
+    fn a_second_run_changes_nothing() {
+        let (data, _resources) = legacy_install();
+        migrate_custom_asr_models(data.path());
+        let files = file_names(&data);
+        let config = read(&data, "config.yaml");
+
+        assert!(!migrate_custom_asr_models(data.path()));
+
+        assert_eq!(file_names(&data), files);
+        assert_eq!(read(&data, "config.yaml"), config);
+    }
+
+    #[test]
+    fn nothing_to_move_still_retires_the_old_file() {
+        let (data, resources) = legacy_install();
+        write_registry(&data, &crate::model::bundled_registry(resources.path()));
+        let config = read(&data, "config.yaml");
+
+        assert!(migrate_custom_asr_models(data.path()));
+
+        assert_eq!(read(&data, "config.yaml"), config);
+        assert!(data.path().join("registry.legacy.json").exists());
+    }
+
+    #[test]
+    fn a_config_without_an_audio_section_still_receives_the_models() {
+        let (data, _resources) = legacy_install();
+        let mut config: Value = serde_norway::from_str(&read(&data, "config.yaml")).unwrap();
+        config.as_mapping_mut().unwrap().remove(kv("audio"));
+        fs::write(
+            data.path().join("config.yaml"),
+            serde_norway::to_string(&config).unwrap(),
+        )
+        .unwrap();
+
+        assert!(migrate_custom_asr_models(data.path()));
+
+        let config: AppConfig = serde_norway::from_str(&read(&data, "config.yaml")).unwrap();
+        assert_eq!(config.custom_asr_models().len(), 2);
+    }
+
+    #[test]
+    fn hand_written_custom_entries_are_not_rebuilt_as_catalog_models() {
+        let (data, _resources) = legacy_install();
+        let mut registry: crate::model::ModelRegistry =
+            serde_json::from_str(&read(&data, "registry.json")).unwrap();
+        let mut entry = crate::asr::openrouter::custom_entry("local/mine", "My local model");
+        entry.id = "my-local-model".into();
+        entry.engine = "sherpa-onnx".into();
+        registry.models.push(entry);
+        write_registry(&data, &registry);
+
+        assert!(migrate_custom_asr_models(data.path()));
+
+        // Only what the catalog feature added is moved. The hand-written entry
+        // has no counterpart in config.yaml and stays in the retired copy.
+        let config: AppConfig = serde_norway::from_str(&read(&data, "config.yaml")).unwrap();
+        assert_eq!(config.custom_asr_models().len(), 2);
+        let retired: crate::model::ModelRegistry =
+            serde_json::from_str(&read(&data, "registry.legacy.json")).unwrap();
+        assert!(retired
+            .models
+            .iter()
+            .any(|model| model.id == "my-local-model"));
+    }
+
+    #[test]
+    fn an_unreadable_old_registry_is_set_aside_without_touching_config() {
+        let (data, _resources) = legacy_install();
+        fs::write(data.path().join("registry.json"), "{ not json").unwrap();
+        let config = read(&data, "config.yaml");
+
+        assert!(!migrate_custom_asr_models(data.path()));
+
+        assert!(data.path().join("registry.invalid.json").exists());
+        assert!(!data.path().join("registry.json").exists());
+        assert_eq!(read(&data, "config.yaml"), config);
+    }
+
+    #[test]
+    fn a_fresh_install_never_gets_a_registry_file() {
+        let data = tempfile::tempdir().unwrap();
+        fs::write(data.path().join("config.yaml"), "config_version: 1\n").unwrap();
+
+        assert!(!migrate_custom_asr_models(data.path()));
+
+        assert_eq!(file_names(&data), ["config.yaml"]);
+    }
+
+    #[test]
+    fn without_a_config_the_old_file_is_left_for_later() {
+        let (data, _resources) = legacy_install();
+        fs::remove_file(data.path().join("config.yaml")).unwrap();
+
+        assert!(!migrate_custom_asr_models(data.path()));
+
+        assert_eq!(file_names(&data), ["registry.json"]);
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_old_file_for_a_retry() {
+        let (data, _resources) = legacy_install();
+        // `audio` is not a mapping, so the models cannot be stored in it.
+        fs::write(
+            data.path().join("config.yaml"),
+            "config_version: 1\naudio: broken\n",
+        )
+        .unwrap();
+
+        assert!(!migrate_custom_asr_models(data.path()));
+
+        assert!(data.path().join("registry.json").exists());
+        assert_eq!(
+            file_names(&data),
+            ["config.yaml", "registry.json"],
+            "no renamed copy and no leftover staging file"
+        );
+        assert_eq!(
+            read(&data, "config.yaml"),
+            "config_version: 1\naudio: broken\n"
+        );
+    }
+
+    #[test]
+    fn startup_moves_the_models_after_the_schema_upgrade() {
+        let (data, resources) = legacy_install();
+        // The Electron import is already settled; only config steps remain.
+        fs::write(data.path().join(".migration_state"), "{}").unwrap();
+
+        run(data.path(), resources.path()).unwrap();
+
+        assert!(data.path().join("registry.legacy.json").exists());
+        let config: AppConfig = serde_norway::from_str(&read(&data, "config.yaml")).unwrap();
+        assert_eq!(config.custom_asr_models().len(), 2);
     }
 }

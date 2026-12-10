@@ -110,11 +110,10 @@ pub(super) async fn finalize_and_paste(
         .path()
         .resource_dir()
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let data_dir = app_handle
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let registry = crate::model::load_registry(&data_dir, &resource_dir);
+    // Without a readable config only the built-in models are known; a missing
+    // config already means "no polishing" further down.
+    let fallback = crate::config::AppConfig::default();
+    let registry = crate::model::load_registry(config.as_ref().unwrap_or(&fallback), &resource_dir);
 
     let mut trimmed = trimmed;
 

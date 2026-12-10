@@ -51,7 +51,7 @@ pub(super) async fn create_active_session(
         .path()
         .app_data_dir()
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let registry = crate::model::load_registry(&data_dir, &resource_dir);
+    let registry = crate::model::load_registry(config, &resource_dir);
     crate::asr::create_engine_session(config, &registry, data_dir, resource_dir, hotwords).await
 }
 

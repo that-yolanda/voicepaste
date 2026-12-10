@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter};
 
+use crate::config::AppConfig;
 use crate::errors::{AppError, AppErrorCode};
 
 /// Model category: what the model does (not its online/offline nature).
@@ -182,107 +183,46 @@ const EMBEDDED_REGISTRY: &str = include_str!("../../registry.json");
 
 /// Resolve the bundled registry, preferring the filesystem copy and falling back
 /// to the compile-time embedded version, then to the hard-coded minimal registry.
-fn bundled_registry(resource_dir: &Path) -> ModelRegistry {
+pub(crate) fn bundled_registry(resource_dir: &Path) -> ModelRegistry {
     let path = resource_dir.join("registry.json");
     read_registry_file(&path)
         .or_else(|| serde_json::from_str(EMBEDDED_REGISTRY).ok())
         .unwrap_or_else(minimal_registry)
 }
 
-/// Ensure the editable registry exists under app data and is upgraded from bundled defaults.
-pub fn ensure_registry(data_dir: &Path, resource_dir: &Path) {
-    let data_path = registry_path(data_dir);
-    let bundled = bundled_registry(resource_dir);
-
-    if let Some(current) = read_registry_file(&data_path) {
-        let mut current = current;
-        let mut corrected = false;
-        // Update existing OpenRouter entries to the current settings and description.
-        for entry in &mut current.models {
-            if entry.engine != "openrouter" {
-                continue;
-            }
-            corrected |= entry.capabilities.hotwords;
-            entry.capabilities.hotwords = false;
-            if let Some(defaults) = entry
-                .default_config
-                .as_mut()
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                corrected |= defaults.remove("enable_keyterms").is_some();
-            }
-            if entry.description == "一次性整段转写，按秒计费" {
-                entry.description = "一次性整段转写".into();
-                corrected = true;
-            }
-            if entry.description_en.as_deref()
-                == Some("One-shot whole-clip transcription billed per second")
-            {
-                entry.description_en = Some("One-shot whole-clip transcription".into());
-                corrected = true;
-            }
-        }
-        let needs_upgrade = bundled.version > current.version
-            || (current.defaults.is_none() && bundled.defaults.is_some());
-        if needs_upgrade {
-            let merged = merge_registry(current, bundled);
-            let _ = write_registry_file(&data_path, &merged);
-        } else if corrected {
-            let _ = write_registry_file(&data_path, &current);
-        }
-        return;
-    }
-
-    if data_path.exists() {
-        let backup_path = data_dir.join("registry.invalid.json");
-        let _ = fs::rename(&data_path, backup_path);
-    }
-
-    let _ = write_registry_file(&data_path, &bundled);
+/// An ASR model the user added from the online catalog. Stored in
+/// `config.yaml` under `audio.custom_models`; the registry entry is rebuilt
+/// from it by `ModelEntry::from_custom`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomAsrModel {
+    /// Registry id, `openrouter-<slug>`; also the key of the model's overrides.
+    pub id: String,
+    /// Display name; the slug when the model was added without one.
+    pub name: String,
+    /// Upstream slug, sent as `model` unless overridden under `audio.<id>`.
+    pub model: String,
 }
 
-/// Load the editable model registry from app data, falling back to bundled defaults.
-pub fn load_registry(data_dir: &Path, resource_dir: &Path) -> ModelRegistry {
-    ensure_registry(data_dir, resource_dir);
-    read_registry_file(&registry_path(data_dir)).unwrap_or_else(|| bundled_registry(resource_dir))
-}
-
-fn registry_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("registry.json")
+/// The registry the app works with: the bundled data plus the ASR models the
+/// user added, which live in `config.yaml`.
+///
+/// The bundled registry is only ever read. Nothing is copied into the user's
+/// data directory, so an upgrade brings the new built-in definitions along by
+/// itself instead of relying on a version comparison with a stale copy.
+pub fn load_registry(config: &AppConfig, resource_dir: &Path) -> ModelRegistry {
+    let mut registry = bundled_registry(resource_dir);
+    registry.models.extend(
+        config
+            .custom_asr_models()
+            .iter()
+            .map(ModelEntry::from_custom),
+    );
+    registry
 }
 
 fn read_registry_file(path: &Path) -> Option<ModelRegistry> {
     let content = fs::read_to_string(path).ok()?;
     serde_json::from_str(&content).ok()
-}
-
-fn write_registry_file(path: &Path, registry: &ModelRegistry) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建 registry 目录失败: {}", e))?;
-    }
-    let json = serde_json::to_string_pretty(registry)
-        .map_err(|e| format!("序列化 registry 失败: {}", e))?;
-    fs::write(path, json + "\n").map_err(|e| format!("写入 registry 失败: {}", e))
-}
-
-fn merge_registry(mut current: ModelRegistry, bundled: ModelRegistry) -> ModelRegistry {
-    for bundled_model in bundled.models {
-        if let Some(existing) = current
-            .models
-            .iter_mut()
-            .find(|model| model.id == bundled_model.id)
-        {
-            *existing = bundled_model;
-        } else {
-            current.models.push(bundled_model);
-        }
-    }
-    // Providers are not user-editable data: the bundled list is authoritative.
-    current.providers = bundled.providers;
-    current.version = bundled.version;
-    current.updated_at = bundled.updated_at;
-    current.defaults = bundled.defaults;
-    current
 }
 
 fn minimal_registry() -> ModelRegistry {
@@ -330,6 +270,14 @@ impl ModelEntry {
     /// Whether this model can be downloaded (has a download_url and is offline).
     pub fn is_downloadable(&self) -> bool {
         self.download_url.is_some()
+    }
+
+    /// Rebuild the registry entry of a user-added ASR model. Everything but
+    /// the id, name and slug is the catalog template kept in code.
+    pub fn from_custom(custom: &CustomAsrModel) -> Self {
+        let mut entry = crate::asr::openrouter::custom_entry(&custom.model, &custom.name);
+        entry.id = custom.id.clone();
+        entry
     }
 }
 
@@ -560,51 +508,6 @@ pub fn model_path(data_dir: &Path, model_id: &str) -> PathBuf {
     models_dir(data_dir).join(model_id)
 }
 
-/// Append a user-created model entry to the editable app-data registry.
-/// Ids colliding with any existing entry (bundled or custom) are rejected so
-/// registry upgrades stay authoritative for bundled definitions.
-pub fn add_custom_model(
-    data_dir: &Path,
-    resource_dir: &Path,
-    entry: &ModelEntry,
-) -> Result<(), AppError> {
-    ensure_registry(data_dir, resource_dir);
-    let mut registry = read_registry_file(&registry_path(data_dir))
-        .unwrap_or_else(|| bundled_registry(resource_dir));
-    if registry.models.iter().any(|m| m.id == entry.id) {
-        return Err(AppError::new(AppErrorCode::ModelDuplicateId).with_param("model", &entry.id));
-    }
-    registry.models.push(entry.clone());
-    write_registry_file(&registry_path(data_dir), &registry)
-        .map_err(|e| AppError::new(AppErrorCode::ModelSaveFailed).with_detail(e))
-}
-
-/// Remove a user-created model entry from the editable app-data registry.
-/// Bundled entries cannot be removed (only hidden via config visibility).
-pub fn remove_custom_model(
-    data_dir: &Path,
-    resource_dir: &Path,
-    model_id: &str,
-) -> Result<(), AppError> {
-    ensure_registry(data_dir, resource_dir);
-    let mut registry = read_registry_file(&registry_path(data_dir))
-        .unwrap_or_else(|| bundled_registry(resource_dir));
-    let is_custom = registry
-        .models
-        .iter()
-        .find(|m| m.id == model_id)
-        .map(|m| m.custom)
-        .ok_or_else(|| {
-            AppError::new(AppErrorCode::ModelNotInRegistry).with_param("model", model_id)
-        })?;
-    if !is_custom {
-        return Err(AppError::new(AppErrorCode::ModelNotCustom).with_param("model", model_id));
-    }
-    registry.models.retain(|m| m.id != model_id);
-    write_registry_file(&registry_path(data_dir), &registry)
-        .map_err(|e| AppError::new(AppErrorCode::ModelSaveFailed).with_detail(e))
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -764,234 +667,129 @@ mod tests {
     }
 
     #[test]
-    fn ensure_registry_preserves_localized_fields() {
-        // Regression guard: ensure_registry rewrites the bundled registry
-        // through the ModelEntry struct, so any registry.json field the struct
-        // does not carry would be silently stripped from the app-data copy.
-        let dir = tempfile::tempdir().expect("tempdir");
-        ensure_registry(dir.path(), std::path::Path::new("/nonexistent"));
-        let written =
-            read_registry_file(&registry_path(dir.path())).expect("app-data registry written");
-        let entry = written
-            .models
-            .iter()
-            .find(|m| m.id == "doubao-streaming")
-            .expect("doubao entry present");
-        assert!(
-            entry.name_en.is_some()
-                && entry.description_en.is_some()
-                && !entry.languages.is_empty(),
-            "English fallback fields must survive the bundled → app-data copy"
-        );
-    }
-
-    #[test]
     fn minimal_registry_contains_doubao() {
+        // The hard-coded registry is only the last resort when neither the
+        // resource file nor the embedded copy can be read.
         let registry = minimal_registry();
-        // version stays at 1 so any real bundled registry (version >= 12) always
-        // upgrades it via merge_registry's version-gated merge.
-        assert_eq!(registry.version, 1);
         assert!(registry.models.iter().any(|m| m.id == "doubao-streaming"));
     }
 
-    #[test]
-    fn registry_upgrade_enables_qwen_llm_for_existing_asr_users() {
-        let data = tempfile::tempdir().unwrap();
-        let resources = tempfile::tempdir().unwrap();
-        let mut old: ModelRegistry = serde_json::from_str(EMBEDDED_REGISTRY).unwrap();
-        old.version = 23;
-        let qwen = old.providers.iter_mut().find(|p| p.id == "qwen").unwrap();
-        qwen.capabilities = vec![CapabilityKind::Asr];
-        qwen.credentials.as_mut().unwrap().remove("llm");
-        write_registry_file(&registry_path(data.path()), &old).unwrap();
-        let upgraded = load_registry(data.path(), resources.path());
-        let qwen = upgraded.providers.iter().find(|p| p.id == "qwen").unwrap();
-        assert!(qwen.capabilities.contains(&CapabilityKind::Llm));
-        assert!(qwen.credentials.as_ref().unwrap().contains_key("llm"));
-        assert!(qwen.credentials.as_ref().unwrap().contains_key("asr"));
+    // ── loading the registry ───────────────────────────────────────────────
+
+    /// An empty data dir and a resource dir without a registry, so the
+    /// embedded copy is what gets loaded.
+    fn dirs() -> (tempfile::TempDir, tempfile::TempDir) {
+        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap())
+    }
+
+    fn config_with_custom_models(custom_models: &str) -> AppConfig {
+        let mut audio = std::collections::BTreeMap::new();
+        audio.insert(
+            "custom_models".to_string(),
+            serde_norway::from_str(custom_models).unwrap(),
+        );
+        AppConfig {
+            audio,
+            ..Default::default()
+        }
     }
 
     #[test]
-    fn registry_upgrade_adds_qwen_and_preserves_custom_models() {
-        let bundled: ModelRegistry = serde_json::from_str(EMBEDDED_REGISTRY).unwrap();
-        let mut current = bundled.clone();
-        current.version = 21;
-        current.providers.retain(|p| p.id != "qwen");
-        current.models.retain(|m| m.engine != "qwen-asr");
-        let mut custom = current.models[0].clone();
-        custom.id = "user-custom-model".into();
-        current.models.push(custom);
-        let merged = merge_registry(current, bundled);
-        assert_eq!(merged.version, 28);
-        let message = merged
-            .models
-            .iter()
-            .find(|m| m.id == "qwen-asr-message")
-            .unwrap();
-        let defaults = message.default_config.as_ref().unwrap();
-        assert_eq!(defaults["vad_model"], "near_meeting_16k");
-        assert_eq!(defaults["enable_ddc"], true);
-        assert!(defaults.get("disfluency_removal_enabled").is_none());
-        let provider = merged.providers.iter().find(|p| p.id == "qwen").unwrap();
-        let fields = &provider.credentials.as_ref().unwrap()["asr"].fields;
-        assert_eq!(
-            fields.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(),
-            ["api_key", "url"]
-        );
-        assert_eq!(
-            merged
-                .models
-                .iter()
-                .filter(|m| m.provider.as_deref() == Some("qwen"))
-                .count(),
-            2
-        );
-        assert!(merged.models.iter().any(|m| m.id == "user-custom-model"));
-        assert!(merged.models.iter().any(|m| m.id == "doubao-streaming"));
-    }
-
-    #[test]
-    fn add_custom_model_appends_and_rejects_duplicates() {
-        let data = tempfile::tempdir().unwrap();
+    fn user_added_models_join_the_bundled_data() {
         let resources = tempfile::tempdir().unwrap();
-        let bundled: ModelRegistry = serde_json::from_str(EMBEDDED_REGISTRY).unwrap();
-        let entry =
-            crate::asr::openrouter::custom_entry("elevenlabs/scribe-v2", "ElevenLabs Scribe v2");
+        let config = config_with_custom_models(
+            "[{id: openrouter-openai-whisper-large-v3, name: Whisper, model: openai/whisper-large-v3}]",
+        );
 
-        add_custom_model(data.path(), resources.path(), &entry).unwrap();
-        let written = read_registry_file(&registry_path(data.path())).expect("registry written");
-        let added = written
+        let registry = load_registry(&config, resources.path());
+
+        let bundled_ids: Vec<String> = bundled_registry(resources.path())
+            .models
+            .into_iter()
+            .map(|model| model.id)
+            .collect();
+        let ids: Vec<String> = registry
             .models
             .iter()
-            .find(|m| m.id == entry.id)
-            .expect("custom entry persisted");
+            .map(|model| model.id.clone())
+            .collect();
+        assert_eq!(ids[..bundled_ids.len()], bundled_ids);
+        let added = registry
+            .models
+            .iter()
+            .find(|model| model.id == "openrouter-openai-whisper-large-v3")
+            .expect("user-added model");
         assert!(added.custom);
-
-        // Duplicate custom id is rejected…
-        let error = add_custom_model(data.path(), resources.path(), &entry).unwrap_err();
-        assert_eq!(error.code, AppErrorCode::ModelDuplicateId);
-        // …and so is any id already owned by a bundled entry.
-        let mut bundled_clone = bundled.models[0].clone();
-        bundled_clone.custom = true;
-        let error = add_custom_model(data.path(), resources.path(), &bundled_clone).unwrap_err();
-        assert_eq!(error.code, AppErrorCode::ModelDuplicateId);
-    }
-
-    #[test]
-    fn ensure_registry_updates_existing_openrouter_entries() {
-        let data = tempfile::tempdir().unwrap();
-        let resources = tempfile::tempdir().unwrap();
-        let mut registry: ModelRegistry = serde_json::from_str(EMBEDDED_REGISTRY).unwrap();
-        let mut entry = crate::asr::openrouter::custom_entry("test/model", "My model");
-        entry.capabilities.hotwords = true;
-        entry.default_config.as_mut().unwrap()["enable_keyterms"] = serde_json::json!(true);
-        entry.description = "一次性整段转写，按秒计费".into();
-        entry.description_en = Some("One-shot whole-clip transcription billed per second".into());
-        registry.models.push(entry.clone());
-        write_registry_file(&registry_path(data.path()), &registry).unwrap();
-
-        ensure_registry(data.path(), resources.path());
-        let registry = read_registry_file(&registry_path(data.path())).unwrap();
-        let corrected = registry.models.iter().find(|m| m.id == entry.id).unwrap();
-        assert_eq!(corrected.name, "My model");
-        assert!(!corrected.capabilities.hotwords);
-        assert!(corrected
-            .default_config
-            .as_ref()
-            .unwrap()
-            .get("enable_keyterms")
-            .is_none());
-        assert_eq!(corrected.description, "一次性整段转写");
+        assert_eq!(added.provider.as_deref(), Some("openrouter"));
+        assert_eq!(added.engine, "openrouter");
+        assert_eq!(added.name, "Whisper");
+        // The slug is what gets sent upstream; the id is kept verbatim because
+        // the recording flow dispatches on its prefix and overrides are keyed by it.
         assert_eq!(
-            corrected.description_en.as_deref(),
-            Some("One-shot whole-clip transcription")
+            added.default_config.as_ref().unwrap()["model"],
+            "openai/whisper-large-v3"
         );
     }
 
     #[test]
-    fn remove_custom_model_only_removes_user_entries() {
-        let data = tempfile::tempdir().unwrap();
-        let resources = tempfile::tempdir().unwrap();
+    fn loading_the_registry_leaves_the_data_directory_untouched() {
+        let (data, resources) = dirs();
 
-        // Bundled entries cannot be removed.
-        let error =
-            remove_custom_model(data.path(), resources.path(), "doubao-streaming").unwrap_err();
-        assert_eq!(error.code, AppErrorCode::ModelNotCustom);
-        // Unknown ids are reported as missing.
-        let error =
-            remove_custom_model(data.path(), resources.path(), "does-not-exist").unwrap_err();
-        assert_eq!(error.code, AppErrorCode::ModelNotInRegistry);
+        load_registry(&AppConfig::default(), resources.path());
 
-        // A custom entry round-trips through add → remove.
-        let entry = crate::asr::openrouter::custom_entry("qwen/qwen3-asr-1.7b", "Qwen3 ASR 1.7B");
-        add_custom_model(data.path(), resources.path(), &entry).unwrap();
-        remove_custom_model(data.path(), resources.path(), &entry.id).unwrap();
-        let written = read_registry_file(&registry_path(data.path())).expect("registry written");
-        assert!(!written.models.iter().any(|m| m.id == entry.id));
+        assert_eq!(fs::read_dir(data.path()).unwrap().count(), 0);
     }
 
     #[test]
-    fn merge_registry_updates_version() {
-        let current = minimal_registry();
-        let mut bundled = minimal_registry();
-        bundled.version = 5;
-        let merged = merge_registry(current, bundled);
-        assert_eq!(merged.version, 5);
-    }
-
-    #[test]
-    fn merge_registry_adds_new_model() {
-        let current = minimal_registry();
-        let mut bundled = minimal_registry();
-        bundled.models.push(ModelEntry {
-            id: "new-model".to_string(),
-            model_type: "offline".to_string(),
-            category: ModelCategory::Asr,
-            engine: "sherpa-onnx".to_string(),
-            provider: Some("local_asr".to_string()),
-            name: "New Model".to_string(),
-            description: "A new model".to_string(),
-            name_en: None,
-            description_en: None,
-            capabilities: Capabilities {
-                streaming: false,
-                hotwords: false,
-                punctuation: false,
-                itn: false,
-            },
-            languages: vec![],
-            requires_config: None,
-            architecture: None,
-            download_url: Some("https://example.com/model.tar.gz".to_string()),
-            file_size: None,
-            mem_size: None,
-            model_files: std::collections::HashMap::new(),
-            default_config: None,
-            custom: false,
+    fn a_stale_copy_in_the_data_directory_is_ignored() {
+        // Older versions kept a copy of the registry in the data directory
+        // and only upgraded it when the bundled version number rose.
+        let (data, resources) = dirs();
+        let mut stale = bundled_registry(resources.path());
+        stale.models.retain(|model| model.id == "doubao-streaming");
+        stale.models.push(ModelEntry {
+            id: "openrouter-old".to_string(),
+            custom: true,
+            ..stale.models[0].clone()
         });
-        let merged = merge_registry(current, bundled);
-        assert!(merged.models.iter().any(|m| m.id == "new-model"));
-        assert!(merged.models.iter().any(|m| m.id == "doubao-streaming"));
+        fs::write(
+            data.path().join("registry.json"),
+            serde_json::to_string(&stale).unwrap(),
+        )
+        .unwrap();
+
+        let registry = load_registry(&AppConfig::default(), resources.path());
+
+        assert_eq!(registry.version, bundled_registry(resources.path()).version);
+        assert_eq!(
+            registry.models.len(),
+            bundled_registry(resources.path()).models.len()
+        );
+        // The old copy is left for the migration that moves its user-added models.
+        assert!(data.path().join("registry.json").exists());
     }
 
     #[test]
-    fn merge_registry_replaces_providers_from_bundled() {
-        let mut current = minimal_registry();
-        current.providers = vec![ProviderEntry {
-            id: "stale".to_string(),
-            name: "Stale".to_string(),
-            name_en: None,
-            kind: ProviderKind::Online,
-            capabilities: vec![CapabilityKind::Llm],
-            default_llm_url: None,
-            docs_url: None,
-            credentials: None,
-        }];
-        let bundled = minimal_registry();
-        let merged = merge_registry(current, bundled);
-        assert!(
-            merged.providers.iter().all(|p| p.id != "stale"),
-            "bundled provider list is authoritative"
+    fn custom_models_that_cannot_be_read_are_skipped() {
+        let config = config_with_custom_models(
+            &[
+                "{id: openrouter-good, name: Good, model: vendor/good}",
+                "{id: openrouter-no-slug, name: No slug}",
+                "{id: '', name: No id, model: vendor/x}",
+                "{id: openrouter-empty-slug, name: Empty slug, model: ''}",
+                "not a mapping",
+                "{id: 42, name: Wrong type, model: vendor/y}",
+            ]
+            .map(|line| format!("- {line}\n"))
+            .concat(),
+        );
+        assert_eq!(
+            config.custom_asr_models(),
+            vec![CustomAsrModel {
+                id: "openrouter-good".to_string(),
+                name: "Good".to_string(),
+                model: "vendor/good".to_string(),
+            }]
         );
     }
 }

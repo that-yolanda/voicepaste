@@ -83,10 +83,10 @@ pub fn run() {
             log::set_boxed_logger(Box::new(voice_logger)).expect("Failed to set global logger");
             log::set_max_level(log_level);
 
-            // Convert persisted data before registry updates or runtime config loading.
-            // On failure, retain the original config and stop instead of using old semantics.
+            // Convert persisted data before runtime config loading. A failed import
+            // or schema upgrade retains the original data and stops startup instead
+            // of reading it with new semantics.
             migration::run(&data_dir, &resource_dir).map_err(std::io::Error::other)?;
-            model::ensure_registry(&data_dir, &resource_dir);
 
             // Initialize services
             let config_manager = config::ConfigManager::new(&data_dir, &resource_dir);

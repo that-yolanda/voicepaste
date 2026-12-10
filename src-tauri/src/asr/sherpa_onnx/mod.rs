@@ -283,8 +283,9 @@ impl AsrEngine for SherpaOnnxEngine {
                 .with_param("model", self.active_model_id.as_str()));
         }
 
-        // Load registry and find the model entry
-        let registry = model::load_registry(&self.data_dir, &self.resource_dir);
+        // Local models, VAD and punctuation are all built in: the bundled
+        // registry is enough and user-added models need no disk lookup.
+        let registry = model::bundled_registry(&self.resource_dir);
         let entry = registry
             .models
             .iter()
