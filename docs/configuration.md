@@ -228,7 +228,7 @@ audio:
 ```
 
 - `ConfigManager::save_new_asr_model` writes the definition, the initial overrides and, when asked, the selection in one write. It refuses an id already owned by a built-in or another user-added model.
-- `ConfigManager::remove_custom_asr_model` removes the definition only. The overrides under `audio.<id>` stay, so adding the model again brings them back. Removing a provider does not touch the definitions either.
+- `ConfigManager::remove_custom_asr_model` removes the definition only; the overrides under `audio.<id>` stay. They apply again when the model is added back without new settings. Adding it back with a language or a temperature replaces them, as it would for a new model. Removing a provider does not touch the definitions either.
 - `load_registry` turns each definition back into a registry entry with `ModelEntry::from_custom`, so the settings UI, model resolution and model tests see user-added models like built-in ones. Everything but `id`, `name` and `model` comes from the catalog template `asr::openrouter::custom_entry`.
 - The `id` is kept verbatim wherever it is handled: the recording flow dispatches OpenRouter models on the `openrouter-` prefix of the id, and overrides and the selection are keyed by it.
 
