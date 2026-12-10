@@ -21,7 +21,7 @@ Three-layer testing pyramid:
 
 ## Configuration upgrades
 
-`migration::run` runs before registry refresh and config loading. The Electron
+`migration::run` runs before config loading. The Electron
 import marker (`.migration_state`) is independent of `config_version` in
 `config.yaml`; an existing 2.x install still receives schema upgrades.
 
@@ -39,6 +39,23 @@ original config. Completion URLs containing query parameters or fragments requir
 manual conversion to a supported API base URL; the upgrade does not silently
 change their meaning. Backups contain the same credentials as the config and
 must stay out of commits and public diagnostics.
+
+After the schema upgrade, the same entry point moves ASR models the user added from
+the online catalog out of the `registry.json` copy that earlier versions kept in the
+data directory and into `audio.custom_models` in `config.yaml`, then renames that copy
+to `registry.legacy.json`. The registry itself is no longer copied to the data
+directory. This step is driven by the presence of the old file rather than by
+`config_version`: it repeats after a failure on the next launch and never stops
+startup. Details are in
+[Configuration System](configuration.md#one-time-migration-from-the-old-user-copy).
+
+Retest both upgrade paths on a release build before publishing:
+
+- A data directory from an earlier version that holds a model added from the catalog.
+  After the first launch the model is still listed, usable and removable, it appears
+  under `audio.custom_models` in `config.yaml`, and `registry.json` has become
+  `registry.legacy.json`.
+- An empty data directory. After the first launch it holds no `registry.json`.
 
 Validate changes with `cargo test --manifest-path src-tauri/Cargo.toml migration::`.
 Tests use temporary data directories; do not run migrations against personal data

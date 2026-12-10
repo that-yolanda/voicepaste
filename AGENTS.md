@@ -68,7 +68,7 @@ Only change the version in `package.json`. The pack script auto-syncs it to `Car
 - **`paste.rs`** — Writes text to clipboard, then simulates paste via platform-specific keystroke (macOS: AppleScript `Cmd+V`, Windows: PowerShell `Ctrl+V`). Also handles sound playback.
 - **`config.rs`** — Loads and parses `config.yaml`. Supports reading, saving, and resetting to defaults from `config.yaml.example`. Manages prompt templates (`prompts.json`).
 - **`commands.rs`** — Tauri command handlers (IPC). Exposes config, audio, stats, and system commands to the frontend.
-- **`llm.rs`** — LLM text polishing integration supporting 8 providers (DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter, SiliconFlow, Ollama, custom).
+- **`llm.rs`** — LLM text polishing integration supporting 9 providers plus custom OpenAI-compatible endpoints (ByteDance, Qwen, DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter, SiliconFlow, Ollama, custom).
 - **`logger.rs`** — Appends timestamped log lines to the app data directory.
 - **`stats.rs`** — Usage statistics tracking (session count, character count, daily heatmap).
 - **`app_state.rs`** — Shared application state (AppState enum, ASR session, audio channels).

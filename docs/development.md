@@ -38,7 +38,7 @@ pnpm lint:ci            # CI strict mode (read-only)
 | ASR Engine System | [asr-engine.md](asr-engine.md) | Trait design, Doubao and ElevenLabs WebSocket integrations, sherpa-onnx architecture, VAD, adding models |
 | Frontend & IPC | [frontend-ipc.md](frontend-ipc.md) | React component tree, IPC bridge, event system, audio capture, overlay window, paste |
 | Configuration System | [configuration.md](configuration.md) | ConfigManager, config.yaml structure, model registry, hotwords, prompts |
-| LLM Text Polishing | [llm-integration.md](llm-integration.md) | Provider system (8 backends), configuration layering, polishing flow |
+| LLM Text Polishing | [llm-integration.md](llm-integration.md) | Provider system (9 providers plus custom OpenAI-compatible endpoints), configuration layering, polishing flow |
 | Global Hotkey | [hotkey-system.md](hotkey-system.md) | keytap integration, toggle/hold modes, per-prompt hotkeys, frontend recording |
 | Testing & Release | [testing-and-release.md](testing-and-release.md) | Test strategy, conventions, build pipeline, signing, update channels, release workflow |
 

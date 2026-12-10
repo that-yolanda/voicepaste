@@ -61,7 +61,7 @@ flowchart TD
 
     Doubao --> CreateSession1[create_session]
     ElevenLabs --> CreateSession1
-    Sherpa --> LoadRegistry[Load registry.json]
+    Sherpa --> LoadRegistry[Load the bundled registry]
     LoadRegistry --> FindEntry[Find model entry]
     FindEntry --> CheckStreaming{capabilities.streaming?}
 
@@ -168,7 +168,7 @@ Local ASR using sherpa-onnx library. Three execution modes:
 ```mermaid
 graph TD
     subgraph "SherpaOnnxEngine::create_session"
-        E[Engine] --> R[Load registry + model entry]
+        E[Engine] --> R[Load bundled registry + entry]
         R --> V[Create VadProcessor from Silero VAD]
         V --> D{streaming?}
     end
@@ -267,7 +267,7 @@ Punctuation is applied during `commit_and_await_final` — the final accumulated
 
 ### For a new sherpa-onnx model architecture:
 
-1. **Add registry entry** in `schemas/registry.json`:
+1. **Add registry entry** in the repository-root `registry.json` (its shape is described by `schemas/registry.schema.json`). The registry is bundled data with no user copy: adding the entry is all it takes for every install to see the model.
    ```json
    {
      "id": "my-model",
@@ -310,4 +310,4 @@ Punctuation is applied during `commit_and_await_final` — the final accumulated
 1. Implement `AsrEngine` and `AsrSession` traits
 2. Add provider detection in `lib.rs` `start_recording`
 3. Add config fields to `AppConfig` in `config.rs`
-4. Register in `registry.json` with `engine: "<your-engine>"`
+4. Register the model in the repository-root `registry.json` with `engine: "<your-engine>"`

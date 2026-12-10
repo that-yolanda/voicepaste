@@ -151,7 +151,7 @@ Release retests cover the recommended models and the known odd cases only:
 
 | Where | Model | Expect |
 |-------|-------|--------|
-| Qwen | `deepseek-v4.1-flash-1017` | Off accepted, nothing recorded |
+| Qwen | `deepseek-v4.1-flash-1017` | Off accepted, nothing recorded; a manual `minimal` is accepted too |
 | Qwen | `glm-5.3` | Settles on low; manual off is refused |
 | OpenRouter | `openai/gpt-6-luna` | Off accepted, nothing recorded |
 | OpenRouter | `openai/gpt-5-nano` | Settles on low; manual off is refused |
@@ -263,6 +263,7 @@ Controls whether hotwords are appended to the LLM system prompt (useful when the
 5. **Add auth logic** in `send_request()` if the provider uses non-standard authentication.
 
 6. **Registry data**: add a provider entry (`credentials.llm` field declarations +
-   `default_llm_url`) and its preset LLM models to `registry.json` — the settings
+   `default_llm_url`) and its preset LLM models to the repository-root
+   `registry.json` — bundled data with no user copy — and the settings
    UI (Model Services) picks them up without frontend code changes. Only a
    provider with non-standard auth needs code (step 5).

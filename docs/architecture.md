@@ -33,7 +33,7 @@
 │         │                              │                         │
 │  ┌──────▼──────┐              ┌────────▼────────┐                │
 │  │  ASR Engine  │              │   LLM Module    │                │
-│  │  (trait)     │              │   8 providers   │                │
+│  │  (trait)     │              │   9 providers   │                │
 │  │  ┌──────────┐│              │  OpenAI-compat  │                │
 │  │  │ Cloud ASR││              └─────────────────┘                │
 │  │  │ WebSocket││                                                │
@@ -51,6 +51,8 @@
 ```
 
 Cloud ASR includes Doubao Streaming ASR and ElevenLabs — Scribe v2 Realtime; both share the same engine/session interface as local sherpa-onnx recognition. See [ASR Engine System](asr-engine.md) for dispatch and protocol details.
+
+`ModelRegistry` is not a file in the user's data directory. It is the bundled `registry.json` plus the ASR models the user added from the online catalog, which live in `config.yaml` under `audio.custom_models`. See [Configuration System](configuration.md#modelregistry-registryjson).
 
 ## State Machine
 

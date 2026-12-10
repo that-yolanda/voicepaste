@@ -20,8 +20,7 @@
 │  {app_data_dir}/                             │
 │  ├── config.yaml        (runtime config)     │
 │  ├── prompts.json       (prompt templates)   │
-│  ├── hotwords.json      (hotword library)    │
-│  └── registry.json      (model registry)     │
+│  └── hotwords.json      (hotword library)    │
 └─────────────────────────────────────────────┘
                    │ bundled as resources
                    ▼
@@ -36,6 +35,7 @@
 
 **Key behaviors:**
 - On first run, copies example files from resource dir to app data dir
+- The model registry is the exception: it is only ever read from the bundle and never copied into the app data directory (see [ModelRegistry](#modelregistry-registryjson))
 - `save_config()` writes then re-reads from disk — avoids YAML-to-JSON round-trip precision loss
 - `get_editable_config()` bypasses the cache, reading fresh from disk for the settings UI
 - Hot-reload: saving config emits `overlay:event` (appearance) + `settings:event` (theme-changed)
@@ -90,9 +90,11 @@ Layer 3 wins over Layer 2, which wins over Layer 1. Keys not present in a higher
 }
 ```
 
-### Fallback When Registry Is Missing
+### Fallbacks When the Bundled Registry Is Unavailable
 
-If `registry.json` is corrupted or missing, the `ModelRegistry` falls back to the compile-time embedded version (`EMBEDDED_REGISTRY`). As a last resort, `DoubaoStreamingConfig` and `AsrDefaults` have Rust-level serde defaults that match the registry values.
+`registry.json` in the bundle is the only copy. If it cannot be read or parsed, the `ModelRegistry` falls back to the compile-time embedded version (`EMBEDDED_REGISTRY`). As a last resort, `DoubaoStreamingConfig` and `AsrDefaults` have Rust-level serde defaults that match the registry values.
+
+A `registry.json` left in the app data directory by an older version is not read when the registry is loaded. Only the [one-time migration](#one-time-migration-from-the-old-user-copy) reads it.
 
 ### Adding a New Parameter
 
@@ -148,6 +150,7 @@ Settings navigation switches directly without timers or hidden pre-rendering. Mo
 | `elevenlabs-realtime` | object | `registry.json → elevenlabs-realtime.default_config` | ElevenLabs — Scribe v2 Realtime credentials and overrides (api_key, language, commit_strategy, enable_keyterms, etc.) |
 | `elevenlabs-scribe-v3-live` | object | `registry.json → elevenlabs-scribe-v3-live.default_config` | ElevenLabs — Scribe v3 Live overrides; shares the provider-level `api_key` with the v2 entry |
 | `<model-id>` | object | `registry.json → <model>.default_config` | Per-model overrides for any registered model |
+| `custom_models` | list | — | ASR models the user added from the online catalog, each `{id, name, model}`. Written by the app when a model is added or removed; see [User-Added ASR Models](#user-added-asr-models) |
 
 Per-model configs are keyed by model ID (matching `registry.json`). Each model can override any field from its `default_config`.
 
@@ -159,13 +162,22 @@ Per-model configs are keyed by model ID (matching `registry.json`). Each model c
 | `url` | string | `""` | Top-level fallback URL |
 | `api_key` | string | `""` | Top-level fallback API key |
 | `model` | string | `""` | Top-level fallback model |
-| `<provider>` | object | — | Provider-specific overrides (deepseek, openai, anthropic, gemini, openrouter, siliconflow, ollama, openai_compatible) |
+| `<provider>` | object | — | Provider-specific overrides (bytedance, qwen, deepseek, openai, anthropic, gemini, openrouter, siliconflow, ollama, openai_compatible) |
 
 Configuration layering: provider-specific fields override top-level fields. See [llm-integration.md](llm-integration.md) for details.
 
 ## ModelRegistry (`registry.json`)
 
 The model registry declares all available models (ASR, VAD, punctuation) with their capabilities, download URLs, and configuration schemas.
+
+The registry is **bundled data**. Its only copy is the repository-root `registry.json` (validated against `schemas/registry.schema.json`), shipped as an app resource. It is read where it is used and is never copied into, merged with or written under the app data directory, so a new release brings its built-in definitions along by itself. Its `version` field is descriptive: raising it triggers nothing at runtime.
+
+`model::load_registry(config, resource_dir)` builds the registry the app works with:
+
+1. The bundled registry: `{resource_dir}/registry.json`, else the compile-time copy embedded in the binary, else a hard-coded minimal registry that keeps Doubao usable.
+2. Plus the ASR models the user added from the online catalog. Those are user data and live in `config.yaml` (see [User-Added ASR Models](#user-added-asr-models)).
+
+Callers that only need built-in entries (local models, VAD, punctuation, downloads) call `model::bundled_registry` directly.
 
 ### ModelEntry Structure
 
@@ -196,10 +208,50 @@ ModelEntry
 ### Model Resolution
 
 When `audio.provider` is set to a model ID, the engine:
-1. Loads `registry.json`
+1. Loads the registry: bundled data plus the user-added models from `config.yaml`
 2. Finds the entry matching the ID
-3. Reads `entry.engine` to choose Doubao, ElevenLabs, or sherpa-onnx
+3. Reads `entry.engine` to choose Doubao, ElevenLabs or sherpa-onnx
 4. For sherpa-onnx: reads `entry.architecture` and `entry.capabilities.streaming` to dispatch to the correct recognizer builder
+
+### User-Added ASR Models
+
+ASR models a user picks from the online catalog (OpenRouter) are user data, not registry data. Each one is stored in `config.yaml`:
+
+```yaml
+audio:
+  custom_models:
+    - id: openrouter-openai-whisper-large-v3 # registry id; also the key of its overrides
+      name: Whisper Large v3 # display name; the slug when none was given
+      model: openai/whisper-large-v3 # slug sent upstream
+  openrouter-openai-whisper-large-v3: # overrides, as for any other model
+    language: en
+```
+
+- `ConfigManager::save_new_asr_model` writes the definition, the initial overrides and, when asked, the selection in one write. It refuses an id already owned by a built-in or another user-added model.
+- `ConfigManager::remove_custom_asr_model` removes the definition only. The overrides under `audio.<id>` stay, so adding the model again brings them back. Removing a provider does not touch the definitions either.
+- `load_registry` turns each definition back into a registry entry with `ModelEntry::from_custom`, so the settings UI, model resolution and model tests see user-added models like built-in ones. Everything but `id`, `name` and `model` comes from the catalog template `asr::openrouter::custom_entry`.
+- The `id` is kept verbatim wherever it is handled: the recording flow dispatches OpenRouter models on the `openrouter-` prefix of the id, and overrides and the selection are keyed by it.
+
+### One-Time Migration from the Old User Copy
+
+Versions before this one copied the registry into the app data directory and appended user-added models to that copy. `migration::migrate_custom_asr_models` (in `migration.rs`, run by `migration::run` after the config schema upgrade) moves those models out of it:
+
+- It is triggered by the presence of `{app_data_dir}/registry.json`, not by `config_version`. Installs that never had the file are untouched.
+- Every `custom: true` OpenRouter entry moves into `audio.custom_models` with its id, its name (the slug when none was given) and its slug. `audio.<id>` and `audio.provider` were already in `config.yaml` and stay as they are, so overrides and the selection survive. Entries marked custom that are not catalog models were hand-written: they are not rebuilt, and a warning lists them.
+- `config.yaml` is replaced only when there was something to move. The old file is then renamed to `registry.legacy.json`, which is kept for inspection and never read again. A copy that cannot be parsed is renamed to `registry.invalid.json`.
+- A failed read, write or validation keeps the old file and logs a warning; the next launch retries. The migration never stops startup.
+
+An earlier version reads neither `audio.custom_models` nor the retired copy, so after a rollback the models added from the catalog are missing until the app is upgraded again. Their definitions stay in `config.yaml`.
+
+### Where to Change What
+
+| Change | Where |
+|--------|-------|
+| Built-in model or provider data (defaults, presets, credential fields, download URLs) | Repository-root `registry.json`; nothing else, every install picks it up |
+| Template of a user-added catalog model | `asr::openrouter::custom_entry` in `asr/openrouter.rs` |
+| How built-in and user-added models are combined | `model::load_registry` in `model.rs` |
+| Storing, adding and removing user-added models | `config.rs`: `custom_asr_models_of`, `write_custom_asr_models`, `save_new_asr_model`, `remove_custom_asr_model` |
+| The one-time migration | `migration::migrate_custom_asr_models` in `migration.rs` |
 
 ### Model Download
 
@@ -261,9 +313,11 @@ sequenceDiagram
 
     User->>FE: Open settings
     FE->>BE: get_settings_data()
-    BE->>Disk: Read config.yaml + registry.json + hotwords.json + prompts.json
+    BE->>Disk: Read config.yaml
     Disk-->>BE: Raw data
     BE-->>FE: SettingsData (config + runtime + parsed)
+    FE->>BE: getModelRegistry()
+    BE->>Disk: Read the bundled registry.json + audio.custom_models
 
     User->>FE: Edit + save
     FE->>BE: save_config_object({ audio: { provider: "..." } })
