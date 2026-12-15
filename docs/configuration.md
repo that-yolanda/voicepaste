@@ -239,6 +239,7 @@ Versions before this one copied the registry into the app data directory and app
 - It is triggered by the presence of `{app_data_dir}/registry.json`, not by `config_version`. Installs that never had the file are untouched.
 - Every `custom: true` OpenRouter entry moves into `audio.custom_models` with its id, its name (the slug when none was given) and its slug. `audio.<id>` and `audio.provider` were already in `config.yaml` and stay as they are, so overrides and the selection survive. Entries marked custom that are not catalog models were hand-written: they are not rebuilt, and a warning lists them.
 - `config.yaml` is replaced only when there was something to move. The old file is then renamed to `registry.legacy.json`, which is kept for inspection and never read again. A copy that cannot be parsed is renamed to `registry.invalid.json`.
+- A file already under that name is kept, and the new copy becomes `registry.legacy.1.json`, then `registry.legacy.2.json`, and so on. A downgrade writes a fresh `registry.json`, so the upgrade can run a second time; the first copy may be the only one holding hand-written entries that were never moved. The same goes for `registry.invalid.json`.
 - A failed read, write or validation keeps the old file and logs a warning; the next launch retries. The migration never stops startup.
 
 An earlier version reads neither `audio.custom_models` nor the retired copy, so after a rollback the models added from the catalog are missing until the app is upgraded again. Their definitions stay in `config.yaml`.

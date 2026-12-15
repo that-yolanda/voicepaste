@@ -141,9 +141,39 @@ fn upgrade_config(data_dir: &Path) -> Result<bool, String> {
 const LEGACY_REGISTRY_FILE: &str = "registry.json";
 /// Where that copy goes once its user-added models are safe in `config.yaml`.
 /// It is renamed rather than deleted so it can still be inspected.
-const RETIRED_REGISTRY_FILE: &str = "registry.legacy.json";
+const RETIRED_REGISTRY_FILE: &str = "registry.legacy";
 /// A copy that cannot be parsed has nothing left to move out of it.
-const INVALID_REGISTRY_FILE: &str = "registry.invalid.json";
+const INVALID_REGISTRY_FILE: &str = "registry.invalid";
+
+/// Move the old registry copy aside, as `<stem>.json`. A file already under
+/// that name is kept and the copy becomes `<stem>.1.json`, and so on: an
+/// earlier copy may be the only one holding entries that were never moved
+/// into `config.yaml`, and `rename` would replace it.
+fn set_aside(from: &Path, stem: &str) -> std::io::Result<()> {
+    let mut number = 0;
+    loop {
+        let suffix = if number == 0 {
+            String::new()
+        } else {
+            format!(".{number}")
+        };
+        let target = from.with_file_name(format!("{stem}{suffix}.json"));
+        // Claim the name before moving, so that it is never taken from a file.
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(_) => {
+                return fs::rename(from, &target).inspect_err(|_| {
+                    let _ = fs::remove_file(&target);
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 /// Move the ASR models a user added from the online catalog out of the old
 /// user-directory `registry.json` into `config.yaml`.
@@ -175,7 +205,9 @@ fn migrate_custom_asr_models(data_dir: &Path) -> bool {
                 warn,
                 "old registry.json is unreadable, setting it aside: {error}"
             );
-            let _ = fs::rename(&legacy, data_dir.join(INVALID_REGISTRY_FILE));
+            if let Err(error) = set_aside(&legacy, INVALID_REGISTRY_FILE) {
+                log_migration!(warn, "could not set the old registry.json aside: {error}");
+            }
             return false;
         }
     };
@@ -188,7 +220,7 @@ fn migrate_custom_asr_models(data_dir: &Path) -> bool {
         ),
         Err(error) => return keep_retrying(error),
     }
-    if let Err(error) = fs::rename(&legacy, data_dir.join(RETIRED_REGISTRY_FILE)) {
+    if let Err(error) = set_aside(&legacy, RETIRED_REGISTRY_FILE) {
         // The models are in config.yaml already; the next launch finds nothing
         // to add and retires the file again.
         log_migration!(warn, "could not rename the old registry.json: {error}");
@@ -1922,7 +1954,7 @@ mod custom_model_migration_tests {
     }
 
     #[test]
-    fn a_failed_write_keeps_the_old_file_for_a_retry() {
+    fn a_config_that_cannot_hold_the_models_keeps_the_old_file_for_a_retry() {
         let (data, _resources) = legacy_install();
         // `audio` is not a mapping, so the models cannot be stored in it.
         fs::write(
@@ -1933,7 +1965,6 @@ mod custom_model_migration_tests {
 
         assert!(!migrate_custom_asr_models(data.path()));
 
-        assert!(data.path().join("registry.json").exists());
         assert_eq!(
             file_names(&data),
             ["config.yaml", "registry.json"],
@@ -1943,6 +1974,73 @@ mod custom_model_migration_tests {
             read(&data, "config.yaml"),
             "config_version: 1\naudio: broken\n"
         );
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_old_file_for_a_retry() {
+        let (data, _resources) = legacy_install();
+        let config = read(&data, "config.yaml");
+        // Something else holds the staging name, so the new config cannot be written.
+        let staging = data.path().join("config.models-migration.yaml");
+        fs::create_dir(&staging).unwrap();
+
+        assert!(!migrate_custom_asr_models(data.path()));
+
+        assert_eq!(
+            read(&data, "config.yaml"),
+            config,
+            "not replaced by half a config"
+        );
+        assert!(
+            data.path().join("registry.json").exists(),
+            "retired only once the models are safe"
+        );
+
+        // The next launch moves them once the name is free again.
+        fs::remove_dir(&staging).unwrap();
+        assert!(migrate_custom_asr_models(data.path()));
+        let config: AppConfig = serde_norway::from_str(&read(&data, "config.yaml")).unwrap();
+        assert_eq!(config.custom_asr_models().len(), 2);
+        assert!(data.path().join("registry.legacy.json").exists());
+    }
+
+    #[test]
+    fn an_earlier_retired_copy_is_kept_when_an_old_file_comes_back() {
+        let (data, resources) = legacy_install();
+        assert!(migrate_custom_asr_models(data.path()));
+        let first = read(&data, "registry.legacy.json");
+
+        // A version that still writes registry.json runs in between, then the
+        // upgrade happens again.
+        write_registry(&data, &crate::model::bundled_registry(resources.path()));
+        assert!(migrate_custom_asr_models(data.path()));
+
+        // The first copy may be the only one holding entries that were never moved.
+        assert_eq!(read(&data, "registry.legacy.json"), first);
+        assert!(data.path().join("registry.legacy.1.json").exists());
+        assert!(!data.path().join("registry.json").exists());
+    }
+
+    #[test]
+    fn an_earlier_unreadable_copy_is_kept_when_another_one_comes() {
+        let (data, _resources) = legacy_install();
+        fs::write(data.path().join("registry.json"), "{ first").unwrap();
+        assert!(!migrate_custom_asr_models(data.path()));
+        fs::write(data.path().join("registry.json"), "{ second").unwrap();
+        assert!(!migrate_custom_asr_models(data.path()));
+
+        assert_eq!(read(&data, "registry.invalid.json"), "{ first");
+        assert_eq!(read(&data, "registry.invalid.1.json"), "{ second");
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_moved_leaves_no_empty_file_behind() {
+        let data = tempfile::tempdir().unwrap();
+
+        // There is nothing to move, so the move fails after the name was claimed.
+        assert!(set_aside(&data.path().join("registry.json"), RETIRED_REGISTRY_FILE).is_err());
+
+        assert!(file_names(&data).is_empty());
     }
 
     #[test]

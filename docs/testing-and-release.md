@@ -43,7 +43,8 @@ must stay out of commits and public diagnostics.
 After the schema upgrade, the same entry point moves ASR models the user added from
 the online catalog out of the `registry.json` copy that earlier versions kept in the
 data directory and into `audio.custom_models` in `config.yaml`, then renames that copy
-to `registry.legacy.json`. The registry itself is no longer copied to the data
+to `registry.legacy.json` (a later copy becomes `registry.legacy.1.json`; earlier ones
+are kept). The registry itself is no longer copied to the data
 directory. This step is driven by the presence of the old file rather than by
 `config_version`: it repeats after a failure on the next launch and never stops
 startup. Details are in
