@@ -1006,7 +1006,12 @@ pub(crate) async fn call_llm(
                 if sent >= LLM_MAX_REQUESTS {
                     return Err(error);
                 }
-                let backoff = Duration::from_millis(400 * u64::from(sent));
+                // The wait counts against the budget too: with nothing left
+                // there is no room for another request.
+                let Some(backoff) = retry_backoff(sent, budget.saturating_sub(started.elapsed()))
+                else {
+                    return Err(error);
+                };
                 crate::log_rec!(
                     warn,
                     "LLM request {} of {} failed ({}), retrying in {}ms",
@@ -1022,6 +1027,14 @@ pub(crate) async fn call_llm(
         }
     }
     Err(last_error.unwrap_or_else(|| AppError::new(AppErrorCode::LlmTimeout)))
+}
+
+/// How long to wait before request number `sent + 1` repeats one that failed
+/// a transient way. None when the budget has no time left, since the wait
+/// would outlive it. Otherwise the backoff, cut short at what is left.
+fn retry_backoff(sent: u32, remaining: Duration) -> Option<Duration> {
+    (remaining > Duration::ZERO)
+        .then(|| Duration::from_millis(400 * u64::from(sent)).min(remaining))
 }
 
 /// How a refusal (HTTP 400/422) is reported once no fallback is left. In
@@ -1803,6 +1816,24 @@ mod tests {
         assert_eq!(automatic_chain("siliconflow"), vec![Tier(Off), On, Default]);
         assert_eq!(automatic_chain("anthropic"), vec![Tier(Off), Default]);
         assert_eq!(automatic_chain("custom_openai"), vec![Default]);
+    }
+
+    #[test]
+    fn a_retry_never_waits_past_the_budget() {
+        assert_eq!(
+            retry_backoff(1, Duration::from_secs(10)),
+            Some(Duration::from_millis(400))
+        );
+        assert_eq!(
+            retry_backoff(2, Duration::from_secs(10)),
+            Some(Duration::from_millis(800))
+        );
+        // Cut short at what is left, and not waited at all when nothing is.
+        assert_eq!(
+            retry_backoff(2, Duration::from_millis(200)),
+            Some(Duration::from_millis(200))
+        );
+        assert_eq!(retry_backoff(1, Duration::ZERO), None);
     }
 
     #[test]
