@@ -15,6 +15,7 @@ import i18next from "i18next";
 import type { FeedbackEnvironment, FeedbackPayload } from "@/settings/lib/feedback";
 import type { HistoryPage } from "@/settings/types/history";
 import type { HotwordData } from "@/settings/types/hotwords";
+import type { RemoteModel } from "@/settings/types/models";
 import type { PromptItem } from "@/settings/types/prompts";
 
 export async function getFeedbackEnvironment(): Promise<FeedbackEnvironment> {
@@ -397,9 +398,7 @@ export async function cancelModelTest(testId: string): Promise<void> {
   return invoke("cancel_model_test", { testId });
 }
 
-export async function listLlmModels(
-  providerId: string,
-): Promise<{ data: Array<{ id: string; name?: string }> }> {
+export async function listLlmModels(providerId: string): Promise<{ data: RemoteModel[] }> {
   return invoke("list_llm_models", { providerId });
 }
 

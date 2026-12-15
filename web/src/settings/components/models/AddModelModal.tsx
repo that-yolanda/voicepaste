@@ -6,7 +6,7 @@ import { Input } from "@/settings/components/Input";
 import { Modal } from "@/settings/components/Modal";
 import { SectionRow } from "@/settings/layout/PageLayout";
 import { localizedModelFields } from "@/settings/lib/model";
-import type { RegistryModel } from "@/settings/types/models";
+import type { RegistryModel, RemoteModel } from "@/settings/types/models";
 
 interface AddModelModalProps {
   open: boolean;
@@ -16,7 +16,7 @@ interface AddModelModalProps {
   onRestorePreset: (modelId: string) => void;
   onAddCustom: (id: string, name: string) => void;
   onCreateCustom: () => void;
-  remoteModels?: Array<{ id: string; name?: string }>;
+  remoteModels?: RemoteModel[];
   onFetch?: () => void;
   fetching?: boolean;
 }

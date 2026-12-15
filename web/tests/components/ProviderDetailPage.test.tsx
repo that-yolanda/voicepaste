@@ -1,14 +1,10 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { AsrModelConfigModal } from "@/settings/components/models/ModelConfigModal";
 import type { AsrDefaults } from "@/settings/lib/model";
 import { ProviderDetailPage } from "@/settings/pages/models/ProviderDetailPage";
-import {
-  REASONING_EFFORTS,
-  type RegistryModel,
-  type RegistryProvider,
-} from "@/settings/types/models";
+import type { RegistryModel, RegistryProvider } from "@/settings/types/models";
 import registry from "../../../registry.json";
 
 const mocks = vi.hoisted(() => ({
@@ -474,9 +470,9 @@ test("custom model is saved only after configuration and duplicate IDs are rejec
     "placeholder",
     "8000",
   );
-  // Reasoning starts automatic: the thumb rests on "off" and no manual tier is stored.
+  // Reasoning starts automatic and read-only at "off".
   const dialog = within(screen.getByRole("dialog"));
-  expect(dialog.getByRole("slider", { name: "推理" })).toHaveValue("0");
+  expect(dialog.getByRole("textbox", { name: "推理" })).toHaveValue("none");
   expect(dialog.getByRole("button", { name: "自动" })).toHaveAttribute("aria-pressed", "true");
   fireEvent.click(dialog.getByRole("button", { name: "测试" }));
   expect(await screen.findByText("模型请求成功")).toBeInTheDocument();
@@ -515,175 +511,755 @@ test("custom model is saved only after configuration and duplicate IDs are rejec
   ]);
 });
 
-/** Open the saved LLM model `id` of bytedance; saves update the config and re-render. */
-function openSavedLlmModel(view: ReturnType<typeof detail>, params?: Record<string, unknown>) {
+type SavedEntry = {
+  id: string;
+  model_id?: string;
+  params?: Record<string, unknown>;
+};
+
+/**
+ * Open the saved LLM models of a provider, then the first one's dialog; saves
+ * update the config and re-render.
+ */
+function openSavedLlmModel(
+  view: ReturnType<typeof detail>,
+  params?: Record<string, unknown>,
+  provider: RegistryProvider = bytedance,
+  entries: SavedEntry[] = [{ id: "chosen", params }],
+) {
   mocks.config.llm = {
     provider: "deepseek",
-    bytedance: { models: [{ id: "chosen", params }] },
+    [provider.id]: { models: entries },
   };
   mocks.save.mockImplementation(async (next) => {
     mocks.config = next;
   });
   mocks.refresh.mockImplementation(async () => {
-    view.rerender(detailNode(bytedance));
+    view.rerender(detailNode(provider));
   });
   fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
-  fireEvent.click(screen.getByRole("button", { name: "配置 chosen" }));
+  fireEvent.click(screen.getByRole("button", { name: `配置 ${entries[0].id}` }));
   return () => within(screen.getByRole("dialog"));
 }
 
-/** A 280px reasoning track starting at x=0; jsdom lays nothing out by itself. */
-const TRACK = { left: 0, width: 280 } as DOMRect;
-const stopX = (index: number) => (280 * index) / (REASONING_EFFORTS.length - 1);
-/** Press the reasoning slider's thumb where it rests, ready to be dragged. */
-function pressReasoning(slider: HTMLElement) {
-  vi.spyOn(slider, "getBoundingClientRect").mockReturnValue(TRACK);
-  fireEvent.pointerDown(slider, { clientX: stopX(Number((slider as HTMLInputElement).value)) });
+/** A request that answers only once `answer` is called. */
+function pendingAnswer<T>() {
+  let answer: ((value: T) => void) | undefined;
+  const promise = new Promise<T>((resolve) => {
+    answer = resolve;
+  });
+  return { promise, answer: (value: T) => answer?.(value) };
 }
 
-test("dragging the reasoning slider switches to manual and saves the tier under the thumb", async () => {
-  const dialog = openSavedLlmModel(detail(bytedance));
-  const slider = dialog().getByRole("slider", { name: "推理" });
-  // Automatic with nothing recorded yet asks for "off": the thumb and the label both say so,
-  // and only the mode button reads "自动".
-  expect(slider).toHaveAttribute("aria-valuetext", "none");
-  expect(dialog().getAllByText("自动")).toHaveLength(1);
+/** Change the request string of the saved model and leave the field, which saves it. */
+function rebind(dialog: () => ReturnType<typeof within>, modelId: string) {
+  const id = dialog().getByRole("textbox", { name: "Model ID" });
+  fireEvent.change(id, { target: { value: modelId } });
+  fireEvent.blur(id);
+}
 
-  // Moving the thumb only previews; releasing is what saves.
-  pressReasoning(slider);
-  fireEvent.pointerMove(slider, { clientX: stopX(2) });
-  expect(mocks.save).not.toHaveBeenCalled();
-  expect(dialog().getByRole("button", { name: "自动" })).toHaveAttribute("aria-pressed", "true");
-  fireEvent.pointerUp(slider);
+/** Let every pending promise continuation run before looking at what it did. */
+const settleAnswers = () =>
+  act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
 
-  await waitFor(() =>
-    expect(dialog().getByRole("button", { name: "手动" })).toHaveAttribute("aria-pressed", "true"),
+/** The reasoning field of an LLM model dialog. */
+function reasoningField(dialog: ReturnType<typeof within>) {
+  return dialog.getByRole("textbox", { name: "推理" });
+}
+
+/** Leave the reasoning field with `text` typed, which is what commits it. */
+function typeTier(field: HTMLElement, text: string) {
+  fireEvent.change(field, { target: { value: text } });
+  fireEvent.blur(field);
+}
+
+/** Let saves land: the config takes them and the page re-renders. */
+function letSavesApply(view: ReturnType<typeof detail>, provider: RegistryProvider) {
+  mocks.save.mockImplementation(async (next) => {
+    mocks.config = next;
+  });
+  mocks.refresh.mockImplementation(async () => {
+    view.rerender(detailNode(provider));
+  });
+}
+
+/** Start adding a custom LLM model of a provider, with all that "add" requires filled in. */
+function openNewLlmModel(
+  id = "new-model",
+  name = "New LLM",
+  provider: RegistryProvider = bytedance,
+) {
+  detail(provider);
+  fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  fireEvent.click(screen.getByRole("button", { name: "添加自定义模型" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Model ID" }), { target: { value: id } });
+  fireEvent.change(screen.getByRole("textbox", { name: "显示名称" }), { target: { value: name } });
+  return () => within(screen.getByRole("dialog"));
+}
+
+const openrouter = providers.find((p) => p.id === "openrouter") as RegistryProvider;
+
+/** Pick `entry` from OpenRouter's model list, which adds it and opens it. */
+async function addFromCatalog(entry: { id: string; reasoning?: unknown }) {
+  mocks.listModels.mockResolvedValue({ data: [entry] });
+  fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  fireEvent.click(await screen.findByRole("button", { name: entry.id }));
+}
+
+const GONE = () => expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+test("adding a model finds its reasoning step with one request and stores it", async () => {
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "low",
+  });
+  const dialog = openNewLlmModel();
+  // Automatic starts read-only at "off", where the backend's chain starts.
+  expect(reasoningField(dialog())).toHaveValue("none");
+  expect(reasoningField(dialog())).toHaveAttribute("readonly");
+
+  fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+
+  expect(await screen.findByText("推理检测结果：low")).toBeInTheDocument();
+  await waitFor(GONE);
+  expect(mocks.testModel).toHaveBeenCalledOnce();
+  expect(mocks.testModel).toHaveBeenCalledWith(
+    expect.objectContaining({
+      llm: expect.objectContaining({
+        bytedance: expect.objectContaining({
+          models: [{ id: "new-model", name: "New LLM" }],
+        }),
+      }),
+    }),
+    "bytedance",
+    "new-model",
+    "llm",
+    expect.any(String),
   );
   expect(mocks.save).toHaveBeenCalledOnce();
   expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
-    { id: "chosen", params: { reasoning_effort: "low" } },
+    { id: "new-model", name: "New LLM", params: { auto_reasoning_effort: "low" } },
   ]);
-  // Manual mode names the chosen tier; nothing below the slider repeats the mode.
-  expect(dialog().getAllByText("自动")).toHaveLength(1);
-  expect(dialog().queryByText(/^自动 · /)).not.toBeInTheDocument();
-  expect(slider).toHaveValue("2");
-  expect(slider).toHaveAttribute("aria-valuetext", "low");
 });
 
-test("a chosen tier shows at once and stays until its save settles", async () => {
+test("a detection that settles on off reports it but stores nothing", async () => {
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "none",
+  });
+  const dialog = openNewLlmModel();
+
+  fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+
+  expect(await screen.findByText("推理检测结果：none")).toBeInTheDocument();
+  await waitFor(GONE);
+  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
+    { id: "new-model", name: "New LLM" },
+  ]);
+});
+
+test("a failed detection still adds the model and says why", async () => {
+  mocks.testModel.mockRejectedValueOnce(new Error("api key missing"));
+  const dialog = openNewLlmModel();
+
+  fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+
+  expect(await screen.findByText(/api key missing/)).toBeInTheDocument();
+  await waitFor(GONE);
+  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
+    { id: "new-model", name: "New LLM" },
+  ]);
+});
+
+test("a detection that takes too long is cancelled and the model is still added", async () => {
+  vi.useFakeTimers();
+  try {
+    mocks.testModel.mockImplementationOnce(
+      () =>
+        new Promise(() => {
+          /* never answers */
+        }),
+    );
+    const dialog = openNewLlmModel();
+
+    fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9_999);
+    });
+    expect(screen.queryByText("推理检测超时，已跳过")).not.toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(screen.getByText("推理检测超时，已跳过")).toBeInTheDocument();
+    expect(mocks.cancelTest).toHaveBeenCalledWith(mocks.testModel.mock.calls.at(-1)?.[4]);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
+      { id: "new-model", name: "New LLM" },
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a test made in the add dialog is reused instead of detected again", async () => {
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "low",
+  });
+  const dialog = openNewLlmModel();
+
+  fireEvent.click(dialog().getByRole("button", { name: "测试" }));
+  expect(await screen.findByText("模型请求成功（本次请求：low）")).toBeInTheDocument();
+  expect(reasoningField(dialog())).toHaveValue("low");
+  expect(mocks.save).not.toHaveBeenCalled();
+
+  fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+
+  await waitFor(GONE);
+  expect(mocks.testModel).toHaveBeenCalledOnce();
+  expect(screen.queryByText("推理检测结果：low")).not.toBeInTheDocument();
+  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
+    { id: "new-model", name: "New LLM", params: { auto_reasoning_effort: "low" } },
+  ]);
+});
+
+test("a step found before the model id changed is detected again for the new model", async () => {
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "low",
+  });
+  const dialog = openNewLlmModel("first-model");
+
+  fireEvent.click(dialog().getByRole("button", { name: "测试" }));
+  expect(await screen.findByText("模型请求成功（本次请求：low）")).toBeInTheDocument();
+
+  const id = dialog().getByRole("textbox", { name: "Model ID" });
+  fireEvent.change(id, { target: { value: "second-model" } });
+  expect(reasoningField(dialog())).toHaveValue("none");
+
+  fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+
+  await waitFor(GONE);
+  expect(mocks.testModel).toHaveBeenCalledTimes(2);
+  expect(mocks.testModel.mock.calls[1].slice(1, 4)).toEqual(["bytedance", "second-model", "llm"]);
+  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
+    { id: "second-model", name: "New LLM", params: { auto_reasoning_effort: "low" } },
+  ]);
+});
+
+test("a model added with a manual tier is not detected", async () => {
+  const dialog = openNewLlmModel();
+
+  fireEvent.click(dialog().getByRole("button", { name: "手动" }));
+  typeTier(reasoningField(dialog()), "High");
+  fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+
+  await waitFor(GONE);
+  expect(mocks.testModel).not.toHaveBeenCalled();
+  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
+    { id: "new-model", name: "New LLM", params: { reasoning_effort: "high" } },
+  ]);
+});
+
+test("the dialog cannot close while a detection is settling the step", async () => {
+  let answer:
+    | ((value: { output: string; elapsed_ms: number; reasoning_step?: string }) => void)
+    | undefined;
+  mocks.testModel.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+  );
+  const dialog = openNewLlmModel();
+  fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+  await waitFor(() => expect(dialog().getByRole("button", { name: "测试中…" })).toBeDisabled());
+
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(screen.getByRole("dialog")).toBeInTheDocument();
+  expect(mocks.cancelTest).not.toHaveBeenCalled();
+
+  answer?.({ output: "Hello", elapsed_ms: 1000, reasoning_step: "default" });
+  expect(await screen.findByText("推理检测结果：default")).toBeInTheDocument();
+  await waitFor(GONE);
+  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
+    { id: "new-model", name: "New LLM", params: { auto_reasoning_effort: "default" } },
+  ]);
+});
+
+test("the form is locked while the step of a new model is being settled", async () => {
+  let answer:
+    | ((value: { output: string; elapsed_ms: number; reasoning_step?: string }) => void)
+    | undefined;
+  mocks.testModel.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+  );
+  const dialog = openNewLlmModel();
+  fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+  await waitFor(() => expect(dialog().getByRole("button", { name: "测试中…" })).toBeDisabled());
+
+  // Nothing can change the entry that is about to be added.
+  expect(dialog().getByRole("textbox", { name: "Model ID" })).toBeDisabled();
+  expect(dialog().getByRole("textbox", { name: "显示名称" })).toBeDisabled();
+  expect(dialog().getByRole("spinbutton", { name: "温度" })).toBeDisabled();
+  expect(dialog().getByRole("button", { name: "手动" })).toHaveAttribute("aria-disabled", "true");
+
+  answer?.({ output: "Hello", elapsed_ms: 1000, reasoning_step: "low" });
+  await waitFor(GONE);
+  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
+    { id: "new-model", name: "New LLM", params: { auto_reasoning_effort: "low" } },
+  ]);
+});
+
+test("a detection that times out in a saved model's dialog leaves the test button usable", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    mocks.listModels.mockResolvedValue({ data: [{ id: "listed-model" }] });
+    const view = detail(bytedance);
+    letSavesApply(view, bytedance);
+    fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+    // The model is saved, its dialog opens and the detection starts; it never answers.
+    mocks.testModel.mockImplementationOnce(
+      () =>
+        new Promise(() => {
+          /* never answers */
+        }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "listed-model" }));
+    const dialog = () => within(screen.getByRole("dialog"));
+    await waitFor(() => expect(dialog().getByRole("button", { name: "测试中…" })).toBeDisabled());
+
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(await screen.findByText("推理检测超时，已跳过")).toBeInTheDocument();
+    // The dialog stays open here, so the button has to come back.
+    await waitFor(() => expect(dialog().getByRole("button", { name: "测试" })).toBeEnabled());
+    expect(reasoningField(dialog())).toHaveValue("none");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each([
+  [
+    "mandatory and low supported",
+    { mandatory: true, supported_efforts: ["max", "high", "low"] },
+    { params: { auto_reasoning_effort: "low" } },
+  ],
+  [
+    "mandatory without low",
+    { mandatory: true, supported_efforts: ["xhigh", "high", "medium"] },
+    { params: { auto_reasoning_effort: "default" } },
+  ],
+  ["allowed to switch reasoning off", { mandatory: false }, {}],
+])("an OpenRouter model from the list takes its step from the catalog: %s", async (_name, reasoning, expected) => {
+  const view = detail(openrouter);
+  letSavesApply(view, openrouter);
+
+  await addFromCatalog({ id: "vendor/model", reasoning });
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+
+  expect(mocks.save.mock.calls[0][0].llm.openrouter.models).toEqual([
+    { id: "vendor/model", name: "vendor/model", ...expected },
+  ]);
+  expect(mocks.testModel).not.toHaveBeenCalled();
+  expect(screen.queryByText(/推理检测结果/)).not.toBeInTheDocument();
+  await waitFor(() =>
+    expect(reasoningField(within(screen.getByRole("dialog")))).toBeInTheDocument(),
+  );
+});
+
+test("an OpenRouter model the catalog says nothing about is detected once it is added", async () => {
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "none",
+  });
+  const view = detail(openrouter);
+  letSavesApply(view, openrouter);
+
+  await addFromCatalog({ id: "vendor/model" });
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+  expect(mocks.save.mock.calls[0][0].llm.openrouter.models).toEqual([
+    { id: "vendor/model", name: "vendor/model" },
+  ]);
+
+  // The saved model opens, and its step is detected right there.
+  expect(await screen.findByText("推理检测结果：none")).toBeInTheDocument();
+  expect(screen.getByRole("dialog")).toBeInTheDocument();
+  expect(mocks.testModel).toHaveBeenCalledOnce();
+  expect(mocks.testModel).toHaveBeenCalledWith(
+    expect.anything(),
+    "openrouter",
+    "vendor/model",
+    "llm",
+    expect.any(String),
+  );
+});
+
+test("a model taken from a list without catalog facts is detected once it is added", async () => {
+  mocks.listModels.mockResolvedValue({ data: [{ id: "listed-model" }] });
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "low",
+  });
   const view = detail(bytedance);
-  const dialog = openSavedLlmModel(view);
-  // Hold the save: the config is neither written nor reloaded yet.
-  let written: (() => void) | undefined;
-  const hold = new Promise<void>((resolve) => {
-    written = resolve;
-  });
-  mocks.save.mockImplementationOnce(async (next) => {
-    await hold;
-    mocks.config = next;
-  });
-  const slider = dialog().getByRole("slider", { name: "推理" });
+  letSavesApply(view, bytedance);
 
-  pressReasoning(slider);
-  fireEvent.pointerMove(slider, { clientX: stopX(4) });
-  fireEvent.pointerUp(slider);
-  // The release and the page's update land in one render: no step back to "off".
-  expect(slider).toHaveValue("4");
-  expect(dialog().getByRole("button", { name: "手动" })).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  fireEvent.click(await screen.findByRole("button", { name: "listed-model" }));
 
-  written?.();
-  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledOnce());
-  expect(slider).toHaveValue("4");
-  expect(dialog().getByRole("button", { name: "手动" })).toHaveAttribute("aria-pressed", "true");
+  expect(await screen.findByText("推理检测结果：low")).toBeInTheDocument();
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
+  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
+    { id: "listed-model", name: "listed-model" },
+  ]);
+  expect(mocks.save.mock.calls[1][0].llm.bytedance.models).toEqual([
+    { id: "listed-model", name: "listed-model", params: { auto_reasoning_effort: "low" } },
+  ]);
+  await waitFor(() =>
+    expect(reasoningField(within(screen.getByRole("dialog")))).toHaveValue("low"),
+  );
 });
 
-test("a chosen tier that could not be saved goes back to the saved one", async () => {
-  const dialog = openSavedLlmModel(detail(bytedance), { reasoning_effort: "low" });
-  mocks.save.mockRejectedValueOnce(new Error("write failed"));
-  const slider = dialog().getByRole("slider", { name: "推理" });
-
-  fireEvent.change(slider, { target: { value: "4" } });
-  expect(slider).toHaveValue("4");
-
-  await waitFor(() => expect(slider).toHaveValue("2"));
-  expect(dialog().getByRole("button", { name: "手动" })).toHaveAttribute("aria-pressed", "true");
-  expect(slider).toHaveAttribute("aria-valuetext", "low");
-});
-
-test("a tier still being saved is kept by a later edit of the same model", async () => {
-  const view = detail(bytedance);
-  const dialog = openSavedLlmModel(view);
-  // Hold the save of the tier: the config is neither written nor reloaded yet.
-  let written: (() => void) | undefined;
-  const hold = new Promise<void>((resolve) => {
-    written = resolve;
+test("a test in automatic mode records the step it found", async () => {
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "low",
   });
-  mocks.save.mockImplementationOnce(async (next) => {
-    await hold;
-    mocks.config = next;
-  });
-  const slider = dialog().getByRole("slider", { name: "推理" });
+  const dialog = openSavedLlmModel(detail(bytedance));
 
-  pressReasoning(slider);
-  fireEvent.pointerMove(slider, { clientX: stopX(4) });
-  fireEvent.pointerUp(slider);
+  fireEvent.click(dialog().getByRole("button", { name: "测试" }));
+
+  expect(await screen.findByText("模型请求成功（本次请求：low）")).toBeInTheDocument();
+  await waitFor(() => expect(reasoningField(dialog())).toHaveValue("low"));
   expect(mocks.save).toHaveBeenCalledOnce();
+  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
+    { id: "chosen", params: { auto_reasoning_effort: "low" } },
+  ]);
+});
 
-  // Another parameter of the same model is edited before that save comes back.
-  const temperature = dialog().getByRole("spinbutton", { name: "温度" });
-  fireEvent.change(temperature, { target: { value: "0.6" } });
-  fireEvent.blur(temperature);
+test("changing the model id in automatic mode replaces the recorded step", async () => {
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "default",
+  });
+  const dialog = openSavedLlmModel(detail(bytedance), { auto_reasoning_effort: "low" });
+  expect(reasoningField(dialog())).toHaveValue("low");
+
+  const id = dialog().getByRole("textbox", { name: "Model ID" });
+  fireEvent.change(id, { target: { value: "other-model" } });
+  fireEvent.blur(id);
+
+  // The edit goes out without the old step; the detection brings the new one.
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
+  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
+    { id: "chosen", model_id: "other-model" },
+  ]);
+  expect(mocks.save.mock.calls[1][0].llm.bytedance.models).toEqual([
+    { id: "chosen", model_id: "other-model", params: { auto_reasoning_effort: "default" } },
+  ]);
+  expect(await screen.findByText("推理检测结果：default")).toBeInTheDocument();
+  expect(mocks.testModel).toHaveBeenCalledWith(
+    expect.objectContaining({
+      llm: expect.objectContaining({
+        bytedance: expect.objectContaining({
+          models: [expect.objectContaining({ model_id: "other-model" })],
+        }),
+      }),
+    }),
+    "bytedance",
+    "chosen",
+    "llm",
+    expect.any(String),
+  );
+  await waitFor(() => expect(reasoningField(dialog())).toHaveValue("default"));
+});
+
+test("changing the model id in manual mode detects nothing", async () => {
+  const dialog = openSavedLlmModel(detail(bytedance), { reasoning_effort: "high" });
+
+  const id = dialog().getByRole("textbox", { name: "Model ID" });
+  fireEvent.change(id, { target: { value: "other-model" } });
+  fireEvent.blur(id);
+
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+  expect(mocks.testModel).not.toHaveBeenCalled();
+});
+
+test("a save that is not a detection leaves other models' recorded steps out", async () => {
+  const view = detail(bytedance);
+  letSavesApply(view, bytedance);
+  // Another load of the config, as the app gets it: a new object each time.
+  mocks.config = {
+    audio: { provider: "" },
+    llm: {
+      provider: "deepseek",
+      bytedance: { models: [{ id: "chosen" }] },
+      qwen: { models: [{ id: "q-model", params: { auto_reasoning_effort: "low" } }] },
+    },
+  };
+  fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
+  fireEvent.click(screen.getByRole("button", { name: "配置 chosen" }));
+
+  // "使用模型" saves the whole config. The step qwen's model had recorded stays the backend's.
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "使用模型" }));
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+  expect(mocks.save.mock.calls[0][0].llm).toEqual({
+    provider: "bytedance",
+    default_model: "chosen",
+    bytedance: { models: [{ id: "chosen" }] },
+    qwen: { models: [{ id: "q-model" }] },
+  });
+});
+
+test("a rebind's own save does not cancel its detection when other steps come back", async () => {
+  const request = pendingAnswer<{ output: string; elapsed_ms: number; reasoning_step?: string }>();
+  mocks.testModel.mockImplementationOnce(() => request.promise);
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view, undefined, bytedance, [
+    { id: "chosen", params: { auto_reasoning_effort: "low" } },
+    { id: "other", params: { auto_reasoning_effort: "low" } },
+  ]);
+  // Like the backend: every save puts the recorded step of an untouched entry back, and
+  // answers over IPC, which is after the detection has started.
+  mocks.save.mockImplementation(async (next) => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const models = next.llm.bytedance.models.map((model: { id: string }) =>
+      model.id === "other" ? { ...model, params: { auto_reasoning_effort: "low" } } : model,
+    );
+    mocks.config = {
+      ...next,
+      llm: { ...next.llm, bytedance: { ...next.llm.bytedance, models } },
+    };
+  });
+
+  rebind(dialog, "other-model");
+  await waitFor(() => expect(mocks.testModel).toHaveBeenCalledOnce());
+  // The save's refresh has brought "other" and its step back by now. That is not a change
+  // of what is being detected.
+  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledOnce());
+  await waitFor(() => expect(reasoningField(dialog())).toBeInTheDocument());
+  expect(dialog().getByRole("textbox", { name: "Model ID" })).toHaveValue("other-model");
+  expect(mocks.cancelTest).not.toHaveBeenCalled();
+
+  request.answer({ output: "Hello", elapsed_ms: 1000, reasoning_step: "default" });
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
+  expect(mocks.save.mock.calls[1][0].llm.bytedance.models).toEqual([
+    { id: "chosen", model_id: "other-model", params: { auto_reasoning_effort: "default" } },
+    { id: "other" },
+  ]);
+});
+
+test("clearing the request string looks the model's own id up in the catalog", async () => {
+  const view = detail(openrouter);
+  letSavesApply(view, openrouter);
+  mocks.listModels.mockResolvedValue({
+    data: [{ id: "chosen", reasoning: { mandatory: true, supported_efforts: ["low"] } }],
+  });
+  const dialog = openSavedLlmModel(view, undefined, openrouter, [
+    { id: "chosen", model_id: "vendor/override" },
+  ]);
+  expect(dialog().getByRole("textbox", { name: "Model ID" })).toHaveValue("vendor/override");
+
+  rebind(dialog, "");
 
   await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
-  // The later save is built from the entry that still carries the chosen tier.
-  expect(mocks.save.mock.calls[1][0].llm.bytedance.models).toEqual([
-    { id: "chosen", params: { reasoning_effort: "high", temperature: 0.6 } },
+  expect(mocks.save.mock.calls[0][0].llm.openrouter.models).toEqual([{ id: "chosen" }]);
+  // What the catalog says about the model the entry asks for now, without a request.
+  expect(mocks.save.mock.calls[1][0].llm.openrouter.models).toEqual([
+    { id: "chosen", params: { auto_reasoning_effort: "low" } },
   ]);
-
-  written?.();
-  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledTimes(2));
-  expect(slider).toHaveValue("4");
+  expect(mocks.testModel).not.toHaveBeenCalled();
 });
 
-test("a tier chosen again stays while the earlier choice is still being saved", async () => {
-  const view = detail(bytedance);
-  const dialog = openSavedLlmModel(view);
-  // Both saves are held; the earlier one is let go first.
-  const letGo: Array<() => void> = [];
-  for (let save = 0; save < 2; save++) {
-    mocks.save.mockImplementationOnce(async (next) => {
-      await new Promise<void>((resolve) => {
-        letGo[save] = resolve;
-      });
-      mocks.config = next;
-    });
-  }
-  const slider = dialog().getByRole("slider", { name: "推理" });
+test("a catalog answer that arrives after the model was removed stores nothing", async () => {
+  const view = detail(openrouter);
+  letSavesApply(view, openrouter);
+  const lookup = pendingAnswer<{ data: unknown }>();
+  mocks.listModels.mockImplementationOnce(() => lookup.promise);
+  const dialog = openSavedLlmModel(view, undefined, openrouter);
+  rebind(dialog, "new-model");
+  await waitFor(() => expect(mocks.listModels).toHaveBeenCalledOnce());
 
-  pressReasoning(slider);
-  fireEvent.pointerMove(slider, { clientX: stopX(4) });
-  fireEvent.pointerUp(slider);
-  pressReasoning(slider);
-  fireEvent.pointerMove(slider, { clientX: stopX(6) });
-  fireEvent.pointerUp(slider);
+  // The lookup is still running when the model goes away.
+  fireEvent.click(dialog().getByRole("button", { name: "移除" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
+  lookup.answer({
+    data: [{ id: "new-model", reasoning: { mandatory: true, supported_efforts: ["low"] } }],
+  });
+  await settleAnswers();
+
+  // Nothing brings the removed model back.
   expect(mocks.save).toHaveBeenCalledTimes(2);
-
-  // The first save comes back with "high"; the thumb stays on the later choice.
-  letGo[0]?.();
-  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledOnce());
-  expect(slider).toHaveValue("6");
-
-  letGo[1]?.();
-  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledTimes(2));
-  expect(slider).toHaveValue("6");
+  expect(mocks.save.mock.calls[1][0].llm.openrouter.models).toEqual([]);
 });
 
-test("switching reasoning back to automatic removes the manual tier", async () => {
+test("a catalog answer for a model the entry no longer asks for is dropped", async () => {
+  const view = detail(openrouter);
+  letSavesApply(view, openrouter);
+  const lookup = pendingAnswer<{ data: unknown }>();
+  mocks.listModels.mockImplementationOnce(() => lookup.promise);
+  const dialog = openSavedLlmModel(view, undefined, openrouter);
+  rebind(dialog, "first-model");
+  await waitFor(() => expect(mocks.listModels).toHaveBeenCalledOnce());
+  // Asked for again before the first lookup answers. The catalog knows nothing about this one.
+  rebind(dialog, "second-model");
+  await waitFor(() => expect(mocks.testModel).toHaveBeenCalledOnce());
+
+  lookup.answer({
+    data: [{ id: "first-model", reasoning: { mandatory: true, supported_efforts: ["low"] } }],
+  });
+  await settleAnswers();
+
+  expect(mocks.save.mock.calls.map(([next]) => next.llm.openrouter.models)).toEqual([
+    [{ id: "chosen", model_id: "first-model" }],
+    [{ id: "chosen", model_id: "second-model" }],
+  ]);
+});
+
+test("a catalog lookup that does not answer does not hold up adding past ten seconds", async () => {
+  vi.useFakeTimers();
+  try {
+    mocks.listModels.mockImplementation(
+      () =>
+        new Promise(() => {
+          /* never answers */
+        }),
+    );
+    const dialog = openNewLlmModel("new-model", "New LLM", openrouter);
+    fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9_999);
+    });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(mocks.save.mock.calls[0][0].llm.openrouter.models).toEqual([
+      { id: "new-model", name: "New LLM" },
+    ]);
+    expect(mocks.testModel).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("the catalog lookup and the request behind it share the ten seconds", async () => {
+  vi.useFakeTimers();
+  try {
+    // The catalog takes six seconds to say nothing about the model.
+    mocks.listModels.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          setTimeout(() => resolve({ data: [{ id: "new-model" }] }), 6_000);
+        }),
+    );
+    mocks.testModel.mockImplementation(
+      () =>
+        new Promise(() => {
+          /* never answers */
+        }),
+    );
+    const dialog = openNewLlmModel("new-model", "New LLM", openrouter);
+    fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6_000);
+    });
+    expect(mocks.testModel).toHaveBeenCalledOnce();
+
+    // Four seconds are left to the request, not ten.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_999);
+    });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(mocks.save.mock.calls[0][0].llm.openrouter.models).toEqual([
+      { id: "new-model", name: "New LLM" },
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("switching to manual keeps the shown step and typing another one saves it", async () => {
+  const dialog = openSavedLlmModel(detail(bytedance));
+
+  fireEvent.click(dialog().getByRole("button", { name: "手动" }));
+
+  // "off" is what automatic asked for, so it is what manual starts from.
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
+    { id: "chosen", params: { reasoning_effort: "none" } },
+  ]);
+  const field = reasoningField(dialog());
+  expect(field).toHaveValue("none");
+  expect(field).not.toHaveAttribute("readonly");
+  expect(dialog().getByRole("button", { name: "手动" })).toHaveAttribute("aria-pressed", "true");
+
+  // Case and surrounding space do not make another tier.
+  typeTier(field, " High ");
+
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
+  expect(mocks.save.mock.calls[1][0].llm.bytedance.models).toEqual([
+    { id: "chosen", params: { reasoning_effort: "high" } },
+  ]);
+  expect(reasoningField(dialog())).toHaveValue("high");
+});
+
+test("a typed value that is not one of the seven tiers is dropped with a hint", async () => {
+  const dialog = openSavedLlmModel(detail(bytedance), { reasoning_effort: "low" });
+
+  typeTier(reasoningField(dialog()), "ultra");
+
+  expect(
+    await screen.findByText("推理档位只能是：none, minimal, low, medium, high, xhigh, max"),
+  ).toBeInTheDocument();
+  expect(mocks.save).not.toHaveBeenCalled();
+  expect(reasoningField(dialog())).toHaveValue("low");
+});
+
+test("the same tier typed with another spelling is shown as stored", async () => {
+  const dialog = openSavedLlmModel(detail(bytedance), { reasoning_effort: "low" });
+
+  typeTier(reasoningField(dialog()), "LOW");
+
+  expect(mocks.save).not.toHaveBeenCalled();
+  expect(reasoningField(dialog())).toHaveValue("low");
+});
+
+test("switching back to automatic removes the manual tier", async () => {
   const dialog = openSavedLlmModel(detail(bytedance), {
     reasoning_effort: "high",
     temperature: 0.2,
   });
-  expect(dialog().getByRole("slider", { name: "推理" })).toHaveValue("4");
+  expect(reasoningField(dialog())).toHaveValue("high");
   expect(dialog().getByRole("button", { name: "手动" })).toHaveAttribute("aria-pressed", "true");
 
   fireEvent.click(dialog().getByRole("button", { name: "自动" }));
@@ -693,29 +1269,25 @@ test("switching reasoning back to automatic removes the manual tier", async () =
     { id: "chosen", params: { temperature: 0.2 } },
   ]);
   expect(dialog().getByRole("button", { name: "自动" })).toHaveAttribute("aria-pressed", "true");
+  expect(reasoningField(dialog())).toHaveValue("none");
+  expect(reasoningField(dialog())).toHaveAttribute("readonly");
 });
 
 test.each([
-  { step: "low", thumb: "2", label: "low" },
-  // "on" and "default" have no stop of their own: the thumb stays on "off".
-  { step: "on", thumb: "0", label: "开启" },
-  { step: "default", thumb: "0", label: "模型默认" },
-])("automatic mode names the recorded step $step without ever saving it", async ({
+  { step: "low", shown: "low" },
+  { step: "on", shown: "on" },
+  { step: "default", shown: "default" },
+])("automatic mode shows the recorded step $step as it is and never saves it", async ({
   step,
-  thumb,
-  label,
+  shown,
 }) => {
   const dialog = openSavedLlmModel(detail(bytedance), {
     auto_reasoning_effort: step,
     temperature: 0.2,
   });
-  const slider = dialog().getByRole("slider", { name: "推理" });
-  expect(slider).toHaveValue(thumb);
-  expect(slider).toHaveAttribute("aria-valuetext", label);
-  expect(dialog().getByText(label)).toBeInTheDocument();
+  expect(reasoningField(dialog())).toHaveValue(shown);
+  expect(reasoningField(dialog())).toHaveAttribute("readonly");
   expect(dialog().getByRole("button", { name: "自动" })).toHaveAttribute("aria-pressed", "true");
-  // Nothing under the slider repeats the mode.
-  expect(dialog().getAllByText("自动")).toHaveLength(1);
 
   // Editing an unrelated parameter sends the entry back without the backend's field.
   const temperature = dialog().getByRole("spinbutton", { name: "温度" });
@@ -728,15 +1300,100 @@ test.each([
   ]);
 });
 
-test("a successful LLM test names the reasoning step it requested", async () => {
-  mocks.testModel.mockResolvedValue({
-    output: "Hello",
-    elapsed_ms: 1000,
-    reasoning_step: "low",
+/** Hold the next save until the returned function is called. */
+function holdNextSave() {
+  let written: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    written = resolve;
   });
-  const dialog = openSavedLlmModel(detail(bytedance));
-  fireEvent.click(dialog().getByRole("button", { name: "测试" }));
-  expect(await screen.findByText("模型请求成功（本次请求：low）")).toBeInTheDocument();
+  mocks.save.mockImplementationOnce(async (next) => {
+    await held;
+    mocks.config = next;
+  });
+  return () => written?.();
+}
+
+test("a typed tier shows at once and stays until its save settles", async () => {
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view, { reasoning_effort: "low" });
+  const written = holdNextSave();
+
+  typeTier(reasoningField(dialog()), "high");
+  // The commit and the page's update land in one render: no step back to the saved tier.
+  expect(reasoningField(dialog())).toHaveValue("high");
+  expect(dialog().getByRole("button", { name: "手动" })).toHaveAttribute("aria-pressed", "true");
+
+  written();
+  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledOnce());
+  expect(reasoningField(dialog())).toHaveValue("high");
+});
+
+test("a tier that could not be saved goes back to the saved one", async () => {
+  const dialog = openSavedLlmModel(detail(bytedance), { reasoning_effort: "low" });
+  mocks.save.mockRejectedValueOnce(new Error("write failed"));
+
+  typeTier(reasoningField(dialog()), "high");
+  expect(reasoningField(dialog())).toHaveValue("high");
+
+  await waitFor(() => expect(reasoningField(dialog())).toHaveValue("low"));
+  expect(dialog().getByRole("button", { name: "手动" })).toHaveAttribute("aria-pressed", "true");
+});
+
+test("a tier still being saved is kept by a later edit of the same model", async () => {
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view);
+  // Switching to manual is the first save; the tier below is the one put on hold.
+  fireEvent.click(dialog().getByRole("button", { name: "手动" }));
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+  const written = holdNextSave();
+
+  typeTier(reasoningField(dialog()), "high");
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
+
+  // Another parameter of the same model is edited before that save comes back.
+  const temperature = dialog().getByRole("spinbutton", { name: "温度" });
+  fireEvent.change(temperature, { target: { value: "0.6" } });
+  fireEvent.blur(temperature);
+
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(3));
+  // The later save is built from the entry that still carries the typed tier.
+  expect(mocks.save.mock.calls[2][0].llm.bytedance.models).toEqual([
+    { id: "chosen", params: { reasoning_effort: "high", temperature: 0.6 } },
+  ]);
+
+  written();
+  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledTimes(3));
+  expect(reasoningField(dialog())).toHaveValue("high");
+});
+
+test("a tier chosen again stays while the earlier choice is still being saved", async () => {
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view);
+  fireEvent.click(dialog().getByRole("button", { name: "手动" }));
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+  // Both tier saves are held; the earlier one is let go first.
+  const letGo: Array<() => void> = [];
+  for (let save = 0; save < 2; save++) {
+    mocks.save.mockImplementationOnce(async (next) => {
+      await new Promise<void>((resolve) => {
+        letGo[save] = resolve;
+      });
+      mocks.config = next;
+    });
+  }
+
+  typeTier(reasoningField(dialog()), "high");
+  typeTier(reasoningField(dialog()), "max");
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(3));
+
+  // The first tier save comes back with "high"; the field stays on the later choice.
+  letGo[0]?.();
+  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledTimes(2));
+  expect(reasoningField(dialog())).toHaveValue("max");
+
+  letGo[1]?.();
+  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledTimes(3));
+  expect(reasoningField(dialog())).toHaveValue("max");
 });
 
 test.each([

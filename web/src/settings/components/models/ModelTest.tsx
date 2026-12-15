@@ -15,31 +15,38 @@ export interface ModelTestTarget {
   showToast: (message: string, tone: "success" | "error") => void;
 }
 
-/** Name a reasoning step as the settings page shows it: a tier reads as its own value. */
-export function reasoningRequestLabel(step: string, t: TFunction): string {
-  if (step === "on") return t("ui.models.reasoning_request_on");
-  if (step === "default") return t("ui.models.reasoning_request_default");
-  return step;
-}
+/** How long settling the automatic step may hold up adding a model. */
+export const DETECTION_TIMEOUT_MS = 10_000;
 
 /** The success toast, naming what the accepted LLM request asked for. */
-function successMessage(step: string | null | undefined, t: TFunction): string {
+function successMessage(step: string | undefined, t: TFunction): string {
   if (!step) return t("ui.models.test_success");
-  return `${t("ui.models.test_success")}${t("ui.models.test_reasoning_step", {
-    step: reasoningRequestLabel(step, t),
-  })}`;
+  return `${t("ui.models.test_success")}${t("ui.models.test_reasoning_step", { step })}`;
 }
 
-export function useModelTest(target: ModelTestTarget | undefined) {
+/** Whether a request reached the provider, so that it succeeded or failed. */
+type Outcome = { ok: true; step?: string } | { ok: false };
+
+export function useModelTest(
+  target: ModelTestTarget | undefined,
+  /** Receives the reasoning step of each successful request that names one. */
+  onReasoningStep?: (step: string) => void,
+) {
   const { t } = useTranslation();
   const [testing, setTesting] = useState(false);
+  /** The step of the last successful request, with the entry it was sent for. */
+  const [settled, setSettled] = useState<{ signature: string; step: string } | null>(null);
   const active = useRef<{ id: string; signature: string } | null>(null);
   const signature = () =>
-    JSON.stringify([target?.providerId, target?.modelId, target?.getConfig()], (_key, value) =>
-      value && typeof value === "object" && !Array.isArray(value)
+    JSON.stringify([target?.providerId, target?.modelId, target?.getConfig()], (key, value) => {
+      // A recorded step is written by requests, not read by them, and a save
+      // puts the steps of other entries back: neither may cancel a running
+      // detection.
+      if (key === "auto_reasoning_effort") return undefined;
+      return value && typeof value === "object" && !Array.isArray(value)
         ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
-        : value,
-    );
+        : value;
+    });
 
   const cancel = useCallback(() => {
     const request = active.current;
@@ -56,10 +63,11 @@ export function useModelTest(target: ModelTestTarget | undefined) {
     }
   });
 
-  const run = async () => {
-    if (!target || target.disabled || active.current) return;
-    const request = { id: crypto.randomUUID(), signature: signature() };
-    active.current = request;
+  /** Send the request for the entry as it is now. Undefined when it was not sent. */
+  const request = async (): Promise<Outcome | undefined> => {
+    if (!target || target.disabled || active.current) return undefined;
+    const sent = { id: crypto.randomUUID(), signature: signature() };
+    active.current = sent;
     setTesting(true);
     try {
       const result = await testModel(
@@ -67,23 +75,81 @@ export function useModelTest(target: ModelTestTarget | undefined) {
         target.providerId,
         target.modelId,
         target.capability,
-        request.id,
+        sent.id,
       );
-      if (active.current === request) {
-        target.showToast(successMessage(result.reasoning_step, t), "success");
-      }
+      if (active.current !== sent) return undefined;
+      if (result.reasoning_step)
+        setSettled({ signature: sent.signature, step: result.reasoning_step });
+      return { ok: true, step: result.reasoning_step ?? undefined };
     } catch (failure) {
-      if (active.current === request) target.showToast(errText(failure), "error");
+      const current = active.current === sent;
+      if (current) target.showToast(errText(failure), "error");
+      return current ? { ok: false } : undefined;
     } finally {
-      if (active.current === request) {
+      if (active.current === sent) {
         active.current = null;
         setTesting(false);
       }
     }
   };
 
+  const run = async () => {
+    const outcome = await request();
+    if (!target || !outcome?.ok) return;
+    target.showToast(successMessage(outcome.step, t), "success");
+    if (outcome.step) onReasoningStep?.(outcome.step);
+  };
+
+  /**
+   * Find the reasoning step the automatic mode should start from, with the
+   * same requests the "测试" button sends. A result for the entry exactly as
+   * it is now is reused. `budgetMs` is what is left of the time a detection may
+   * take. Undefined when no request succeeded.
+   */
+  const probe = async (budgetMs = DETECTION_TIMEOUT_MS): Promise<string | undefined> => {
+    if (!target) return undefined;
+    if (settled?.signature === signature()) return settled.step;
+    /** The time ran out: the model goes on without its step. */
+    const giveUp = (requestInFlight: boolean) => {
+      // `cancel` forgets the request, so its own cleanup will not run: put
+      // the button back here, or the dialog stays on "testing".
+      if (requestInFlight) {
+        cancel();
+        setTesting(false);
+      }
+      target.showToast(t("ui.models.reasoning_detect_timeout"), "error");
+      return undefined;
+    };
+    // The catalog lookup before this may have spent the whole budget. Nothing
+    // was sent then, and a request of the user's own is left alone.
+    if (budgetMs <= 0) return giveUp(false);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const outcome = await Promise.race([
+        request(),
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), budgetMs);
+        }),
+      ]);
+      if (outcome === "timeout") return giveUp(true);
+      if (!outcome?.ok) return undefined;
+      if (outcome.step) {
+        target.showToast(t("ui.models.reasoning_detected", { step: outcome.step }), "success");
+        onReasoningStep?.(outcome.step);
+      }
+      return outcome.step;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  /** The step of a request that succeeded for the entry as it is now, if any. */
+  const settledStep = target && settled?.signature === signature() ? settled.step : undefined;
+
   return {
     testing,
+    settledStep,
+    probe,
     button: target ? (
       <Button
         variant="ghost"

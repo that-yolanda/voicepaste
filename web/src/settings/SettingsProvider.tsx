@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import type { ConfigPayload, SettingsData } from "@/settings/bridge";
 import { getData, saveConfigObject } from "@/settings/bridge";
 import { clonePlain } from "@/settings/lib/clone";
+import { withoutAutoReasoningSteps } from "@/settings/lib/providers";
 import type { ParsedConfig } from "@/settings/types/config";
 
 interface SettingsContextValue {
@@ -83,7 +84,9 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     (updates: Partial<ConfigPayload>) => {
       const pending = saveChainRef.current.then(async () => {
         const nextConfig = mergeConfig(configRef.current ?? {}, updates);
-        await saveConfigObject(nextConfig);
+        // The steps the backend recorded for the automatic reasoning mode are
+        // its to write: a page that edits something else leaves them out.
+        await saveConfigObject(withoutAutoReasoningSteps(nextConfig));
         await load();
       });
       saveChainRef.current = pending.catch(() => {});

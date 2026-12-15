@@ -66,13 +66,15 @@ export const REASONING_EFFORTS = [
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 /**
- * Step the backend's automatic reasoning chain last succeeded on. `on` asks
- * the provider to enable reasoning without a tier; `default` sends no
- * reasoning parameter. Both are internal to the backend and never a manual
- * choice.
+ * Step the automatic reasoning mode works with besides "off": `low` asks for
+ * the lowest tier, `on` for reasoning without a tier (SiliconFlow) and
+ * `default` sends no reasoning parameter. Never a manual choice.
  */
 export const AUTO_REASONING_STEPS = ["low", "on", "default"] as const;
 export type AutoReasoningStep = (typeof AUTO_REASONING_STEPS)[number];
+
+/** The step an automatic mode starts from: "off", or one of the steps above. */
+export type AutoReasoningDecision = "none" | AutoReasoningStep;
 
 export function isReasoningEffort(value: unknown): value is ReasoningEffort {
   return typeof value === "string" && (REASONING_EFFORTS as readonly string[]).includes(value);
@@ -82,6 +84,20 @@ export function isAutoReasoningStep(value: unknown): value is AutoReasoningStep 
   return typeof value === "string" && (AUTO_REASONING_STEPS as readonly string[]).includes(value);
 }
 
+/** The tier a manual entry names, ignoring surrounding space and letter case. */
+export function parseReasoningEffort(text: string): ReasoningEffort | undefined {
+  const value = text.trim().toLowerCase();
+  return isReasoningEffort(value) ? value : undefined;
+}
+
+/** One entry of a provider's online model list. Only OpenRouter describes reasoning. */
+export interface RemoteModel {
+  id: string;
+  name?: string;
+  /** OpenRouter: `{ mandatory, supported_efforts, default_effort, default_enabled }`. */
+  reasoning?: unknown;
+}
+
 /** Per-model LLM inference parameter overrides (only user-set values). */
 export interface LlmModelParams {
   /** Manual tier. Absent means the backend decides automatically. */
@@ -89,6 +105,12 @@ export interface LlmModelParams {
   temperature?: number;
   max_tokens?: number;
   top_p?: number;
+  /**
+   * Step the automatic mode starts from. The backend records it after a
+   * polish; the settings page sends it only in the save that follows a
+   * detection it ran itself, so a stale page never overwrites a newer value.
+   */
+  auto_reasoning_effort?: AutoReasoningStep;
 }
 
 /** One entry of a provider's positive LLM model list in config.yaml. */

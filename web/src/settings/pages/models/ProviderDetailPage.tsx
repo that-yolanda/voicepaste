@@ -66,37 +66,46 @@ import {
   asRecord,
   asrCredentialDefault,
   asrCredentialValues,
+  catalogAutoStep,
   llmCredentialValues,
   localizedProviderFields,
   resolveDefaultLlmModel,
   sharedCredentialValues,
+  viewBaseRequestId,
   viewRequestId,
   visibleAsrModels,
   visibleLlmModels,
   withAsrCredential,
   withAsrModelVisible,
+  withAutoReasoningStep,
   withDefaultLlmModel,
   withDoubaoBaseUrl,
   withLlmCredential,
   withLlmModels,
+  withoutAutoReasoningSteps,
   withoutProvider,
-  withReasoningEffort,
   withSharedCredential,
 } from "@/settings/lib/providers";
 import { useSettings } from "@/settings/SettingsProvider";
 import type {
+  AutoReasoningDecision,
   CapabilityKind,
   CredentialField,
   LlmModelEntry,
-  ReasoningEffort,
   RegistryModel,
   RegistryProvider,
+  RemoteModel,
 } from "@/settings/types/models";
 
 type Config = Record<string, unknown>;
 type ModelModalState =
   | { kind: "asr"; model: RegistryModel }
-  | { kind: "llm"; entryId: string }
+  | {
+      kind: "llm";
+      entryId: string;
+      /** The model was just added and still needs its reasoning step. */
+      detect?: boolean;
+    }
   | null;
 
 interface ProviderDetailPageProps {
@@ -127,11 +136,16 @@ export function ProviderDetailPage({
   const { settings, refresh } = useSettings();
   const { toast, showToast } = useToast();
 
-  const config = (settings?.parsedConfig || {}) as Config;
+  const loaded = (settings?.parsedConfig || {}) as Config;
+  // A save sends a recorded reasoning step only for a model whose step was
+  // just detected. Saves are built from a copy without them. What the models
+  // recorded is read from the loaded config, and the backend puts its own
+  // record back.
+  const config = withoutAutoReasoningSteps(loaded);
   const testConfig = useRef(config);
-  const sourceConfig = useRef(config);
-  if (sourceConfig.current !== config) {
-    sourceConfig.current = config;
+  const sourceConfig = useRef(loaded);
+  if (sourceConfig.current !== loaded) {
+    sourceConfig.current = loaded;
     testConfig.current = config;
   }
   const [tab, setTab] = useState<CapabilityKind>(provider.capabilities[0] ?? "asr");
@@ -142,13 +156,11 @@ export function ProviderDetailPage({
     setRemoteModels([]);
   };
   const [modelModal, setModelModal] = useState<ModelModalState>(null);
-  /** Reasoning tier of the latest edit made in the LLM model modal, kept until that edit's save settles. */
-  const [chosenTier, setChosenTier] = useState<{
-    id: string;
-    tier: ReasoningEffort | undefined;
-    seq: number;
-  } | null>(null);
-  const tierEdits = useRef(0);
+  /** The LLM model modal's latest edit, kept until that edit's save settles. */
+  const [pendingEdit, setPendingEdit] = useState<{ entry: LlmModelEntry; seq: number } | null>(
+    null,
+  );
+  const edits = useRef(0);
   const [addModelOpen, setAddModelOpen] = useState(false);
   const [newModel, setNewModel] = useState<LlmModelEntry | null>(null);
   const [newAsrModel, setNewAsrModel] = useState<{
@@ -159,7 +171,7 @@ export function ProviderDetailPage({
   } | null>(null);
   const [savingModel, setSavingModel] = useState(false);
   const [removeProviderOpen, setRemoveProviderOpen] = useState(false);
-  const [remoteModels, setRemoteModels] = useState<Array<{ id: string; name?: string }>>([]);
+  const [remoteModels, setRemoteModels] = useState<RemoteModel[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
   const modelFetchSequence = useRef(0);
 
@@ -205,8 +217,8 @@ export function ProviderDetailPage({
     [models, provider.id],
   );
   const llmModels = useMemo(
-    () => visibleLlmModels(asRecord(config.llm), provider.id, models),
-    [config.llm, provider.id, models],
+    () => visibleLlmModels(asRecord(loaded.llm), provider.id, models),
+    [loaded.llm, provider.id, models],
   );
   const hiddenLlmPresets = useMemo(() => {
     const all = models.filter((m) => m.provider === provider.id && m.category === "llm");
@@ -226,22 +238,38 @@ export function ProviderDetailPage({
 
   /* ---------- actions ---------- */
 
+  /** The provider's online model list; undefined when it could not be read. */
+  const loadModels = async (capability: CapabilityKind): Promise<RemoteModel[] | undefined> => {
+    const result =
+      capability === "llm" ? await listLlmModels(provider.id) : await listAsrModels(provider.id);
+    if ("selectionCleared" in result && result.selectionCleared) await refresh();
+    return Array.isArray(result.data) ? result.data.filter((m) => typeof m.id === "string") : [];
+  };
+
   const fetchModels = async (capability: CapabilityKind) => {
     const sequence = ++modelFetchSequence.current;
     setFetchingModels(true);
     try {
-      const result =
-        capability === "llm" ? await listLlmModels(provider.id) : await listAsrModels(provider.id);
-      if ("selectionCleared" in result && result.selectionCleared) await refresh();
+      const list = await loadModels(capability);
       if (sequence !== modelFetchSequence.current) return;
-      setRemoteModels(
-        Array.isArray(result.data) ? result.data.filter((m) => typeof m.id === "string") : [],
-      );
+      setRemoteModels(list ?? []);
     } catch (error) {
       if (sequence === modelFetchSequence.current) showToast(errText(error), "error");
     } finally {
       if (sequence === modelFetchSequence.current) setFetchingModels(false);
     }
+  };
+
+  /**
+   * What the provider's model catalog says about the automatic reasoning step
+   * of `requestId`. Only OpenRouter describes reasoning; undefined means a
+   * detection request has to answer.
+   */
+  const catalogStep = async (requestId: string): Promise<AutoReasoningDecision | undefined> => {
+    if (provider.id !== "openrouter") return undefined;
+    const list =
+      remoteModels.length > 0 ? remoteModels : await loadModels("llm").catch(() => undefined);
+    return catalogAutoStep(list?.find((model) => model.id === requestId)?.reasoning);
   };
 
   const removeProvider = async () => {
@@ -297,15 +325,12 @@ export function ProviderDetailPage({
           return { view, entry };
         })()
       : null;
-  // A save reloads the whole config before the edit comes back, which would pull
-  // the reasoning slider back to its old stop for a moment. Until the reload
-  // carries the edit, the modal works from the entry with the chosen tier.
+  // A save reloads the whole config before the edit comes back, which would
+  // show the entry as it was saved for a moment. Until the reload carries the
+  // edit, the modal works from the entry that was last submitted.
   const shownEntry =
-    modelEntry && chosenTier?.id === modelEntry.entry.id
-      ? {
-          ...modelEntry.entry,
-          params: withReasoningEffort(modelEntry.entry.params, chosenTier.tier),
-        }
+    pendingEdit && pendingEdit.entry.id === modelEntry?.entry.id
+      ? pendingEdit.entry
       : modelEntry?.entry;
   const newModelId = newModel?.id.trim() ?? "";
   const duplicateNewModelId = llmModels.some(
@@ -784,6 +809,9 @@ export function ProviderDetailPage({
           entry={shownEntry}
           showReasoning={provider.id !== "custom_openai"}
           autoReasoningStep={modelEntry.view.autoReasoningStep}
+          catalogStep={catalogStep}
+          detectOnOpen={modelModal?.kind === "llm" && modelModal.detect === true}
+          showToast={showToast}
           onModelIdHelp={() => showToast(t("ui.models.model_id_description"), "success")}
           isCurrent={currentLlm?.id === modelEntry.entry.id}
           onSetDefault={() =>
@@ -801,26 +829,20 @@ export function ProviderDetailPage({
               ? localizedModelFields(modelEntry.view.preset, i18n.language).name
               : undefined
           }
-          requestDefault={viewRequestId(modelEntry.view)}
+          // What the entry asks for when it has no request string of its own: a
+          // dialog that clears the field looks this one up, not the old value.
+          requestDefault={viewBaseRequestId(modelEntry.view)}
           isCustom={!modelEntry.view.preset}
           onClose={() => setModelModal(null)}
           onChange={(entry) => {
-            const seq = ++tierEdits.current;
-            setChosenTier({ id: entry.id, tier: entry.params?.reasoning_effort, seq });
-            const entries = llmModels.map((v) =>
-              v.id === entry.id
-                ? entry
-                : ({
-                    id: v.id,
-                    name: v.name,
-                    model_id: v.modelIdOverride,
-                    params: v.params,
-                  } as LlmModelEntry),
-            );
-            void changeLlmModels(entries).then(() => {
+            const seq = ++edits.current;
+            setPendingEdit({ entry, seq });
+            void changeLlmModels(
+              llmModels.map((v) => (v.id === entry.id ? entry : toEntry(v))),
+            ).then(
               // A later edit may have replaced it; that one is still being saved.
-              setChosenTier((current) => (current?.seq === seq ? null : current));
-            });
+              () => setPendingEdit((current) => (current?.seq === seq ? null : current)),
+            );
           }}
           onRemove={() => {
             setModelModal(null);
@@ -843,7 +865,10 @@ export function ProviderDetailPage({
           requestDefault=""
           isCustom
           isNew
+          duplicate={duplicateNewModelId}
           showReasoning={provider.id !== "custom_openai"}
+          catalogStep={catalogStep}
+          showToast={showToast}
           saving={savingModel}
           testTarget={{
             providerId: provider.id,
@@ -863,22 +888,16 @@ export function ProviderDetailPage({
             if (!savingModel) setNewModel(null);
           }}
           onChange={setNewModel}
-          onAdd={(useModel) => {
-            const id = newModelId;
-            const name = newModel.name?.trim();
-            if (!id || !name || savingModel) return;
-            if (duplicateNewModelId) {
-              showToast(t("ui.models.duplicate_model"), "error");
-              return;
-            }
+          onAdd={(added, useModel) => {
+            if (savingModel) return;
             const next = withLlmModels(
               config,
               provider.id,
-              [...llmModels.map(toEntry), { ...newModel, id, name }],
+              [...llmModels.map(toEntry), added],
               models,
             );
             setSavingModel(true);
-            void save(useModel ? withDefaultLlmModel(next, provider.id, id) : next)
+            void save(useModel ? withDefaultLlmModel(next, provider.id, added.id) : next)
               .then((success) => {
                 if (success) setNewModel(null);
               })
@@ -1024,8 +1043,18 @@ export function ProviderDetailPage({
             return;
           }
           if (llmModels.some((model) => viewRequestId(model) === id)) return;
-          void changeLlmModels([...llmModels.map(toEntry), { id, name }]).then((success) => {
-            if (success) setModelModal({ kind: "llm", entryId: id });
+          // The catalog may already say where the automatic reasoning starts.
+          const decided =
+            provider.id === "openrouter"
+              ? catalogAutoStep(remoteModels.find((model) => model.id === id)?.reasoning)
+              : undefined;
+          const added: LlmModelEntry = {
+            id,
+            name,
+            params: withAutoReasoningStep(undefined, decided),
+          };
+          void changeLlmModels([...llmModels.map(toEntry), added]).then((success) => {
+            if (success) setModelModal({ kind: "llm", entryId: id, detect: decided === undefined });
           });
         }}
       />

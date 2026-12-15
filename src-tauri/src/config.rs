@@ -567,13 +567,16 @@ fn param<'a>(entry: &'a serde_norway::Value, key: &str) -> Option<&'a serde_norw
     entry.get("params").and_then(|params| params.get(key))
 }
 
-/// `auto_reasoning_effort` is backend-owned, so the settings UI never sends it
-/// back. When the UI saves the whole config from a snapshot taken before the
-/// backend recorded a result, restore the stored result from disk.
+/// `auto_reasoning_effort` is recorded by the backend after a polish. The
+/// settings page sends it back only in the save that follows a detection it
+/// ran itself; every other save leaves it out. So when the UI saves the whole
+/// config from a snapshot taken before a result was recorded, restore the
+/// stored result from disk.
 ///
 /// The result is only reused while nothing that could invalidate it changed:
 /// the entry's manual tier (in either direction, so picking a tier, returning
-/// to automatic and resetting all drop it) and the provider's base URL.
+/// to automatic and resetting all drop it), the model it requests and the
+/// provider's base URL.
 fn preserve_auto_reasoning(incoming: &mut serde_norway::Value, on_disk: &serde_norway::Value) {
     for provider in crate::llm::LLM_PROVIDERS {
         if llm_base_url(incoming, provider) != llm_base_url(on_disk, provider) {
@@ -603,8 +606,9 @@ fn preserve_auto_reasoning(incoming: &mut serde_norway::Value, on_disk: &serde_n
             let Some(step) = param(stored_entry, "auto_reasoning_effort") else {
                 continue;
             };
-            let manual_changed =
-                param(entry, "reasoning_effort") != param(stored_entry, "reasoning_effort");
+            let manual_changed = param(entry, "reasoning_effort")
+                != param(stored_entry, "reasoning_effort")
+                || entry.get("model_id") != stored_entry.get("model_id");
             if manual_changed || param(entry, "auto_reasoning_effort").is_some() {
                 continue;
             }
@@ -1649,8 +1653,9 @@ impl ConfigManager {
         use crate::errors::{AppError, AppErrorCode};
         let _guard = self.hotkey_updates.lock().unwrap();
         let mut config = config.clone();
-        // `auto_reasoning_effort` is backend-owned and absent from what the
-        // settings UI sends back; keep the stored result unless the entry changed.
+        // The settings page leaves `auto_reasoning_effort` out of what it sends
+        // back, except right after a detection; keep the stored result unless
+        // the entry changed.
         if let Ok(on_disk) = self.get_editable_config() {
             preserve_auto_reasoning(&mut config, &on_disk);
         }
@@ -3643,6 +3648,27 @@ mod reasoning_tests {
     }
 
     #[test]
+    fn a_changed_model_id_drops_the_recorded_step() {
+        let config = |model: &str, params: &str| {
+            serde_norway::from_str::<serde_norway::Value>(&format!(
+                "llm:\n  provider: qwen\n  qwen:\n    api_key: k\n    models:\n      - id: m1\n        model_id: {model}\n        params: {params}\n"
+            ))
+            .unwrap()
+        };
+        let on_disk = config("model-a", "{auto_reasoning_effort: low}");
+
+        // The same model still answers the request.
+        let mut same = config("model-a", "{}");
+        preserve_auto_reasoning(&mut same, &on_disk);
+        assert_eq!(recorded_auto_step(&same).as_deref(), Some("low"));
+
+        // The entry now requests another model, which the step says nothing about.
+        let mut other = config("model-b", "{}");
+        preserve_auto_reasoning(&mut other, &on_disk);
+        assert_eq!(recorded_auto_step(&other), None);
+    }
+
+    #[test]
     fn an_entry_that_already_carries_a_step_is_left_alone() {
         let on_disk = config_with("{auto_reasoning_effort: low}", "");
         let mut incoming = config_with("{auto_reasoning_effort: default}", "");
@@ -3718,5 +3744,24 @@ mod reasoning_tests {
 
         assert_eq!(params_on_disk(&data).auto_reasoning_effort, None);
         assert_eq!(params_on_disk(&data).reasoning_effort, Some(Off));
+    }
+
+    #[test]
+    fn saving_a_step_detected_by_the_settings_page_keeps_it() {
+        let (data, _resources, manager) = manager_with_model(None);
+        // What the page sends right after a detection: the entry with the step.
+        let mut config = manager.load_config().unwrap();
+        let models = config.llm.qwen.as_mut().unwrap().models.as_mut().unwrap();
+        models[0].params = Some(LlmModelParams {
+            auto_reasoning_effort: Some(Low),
+            temperature: Some(0.2),
+            ..Default::default()
+        });
+
+        manager
+            .save_config(&serde_norway::to_value(config).unwrap())
+            .unwrap();
+
+        assert_eq!(params_on_disk(&data).auto_reasoning_effort, Some(Low));
     }
 }

@@ -4,25 +4,34 @@ import {
   allVisibleLlmModels,
   asRecord,
   asrCredentialValues,
+  catalogAutoStep,
   catalogProviders,
   DEFAULT_ADDED_PROVIDERS,
   deriveAddedProviders,
   llmCredentialValues,
   presetRequestId,
   resolveDefaultLlmModel,
+  viewBaseRequestId,
+  viewRequestId,
   visibleAsrModels,
   visibleLlmModels,
   visibleProviders,
   withAddedProvider,
   withAsrCredential,
   withAsrModelVisible,
+  withAutoReasoningStep,
   withDefaultLlmModel,
   withLlmCredential,
   withLlmModels,
+  withoutAutoReasoningSteps,
   withoutProvider,
   withReasoningEffort,
 } from "@/settings/lib/providers";
-import type { RegistryModel, RegistryProvider } from "@/settings/types/models";
+import {
+  parseReasoningEffort,
+  type RegistryModel,
+  type RegistryProvider,
+} from "@/settings/types/models";
 
 const rec = (value: unknown): Record<string, Record<string, unknown>> =>
   (value && typeof value === "object" ? (value as never) : {}) as never;
@@ -218,6 +227,128 @@ describe("llm model lists", () => {
     // Nothing valid is left to send, so no parameters are carried at all.
     expect(withReasoningEffort({ reasoning_effort: "high" }, undefined)).toBeUndefined();
     expect(withReasoningEffort(undefined, undefined)).toBeUndefined();
+  });
+
+  test("a manual tier drops a recorded step, whichever way the mode goes", () => {
+    expect(withReasoningEffort({ auto_reasoning_effort: "low" }, "high")).toEqual({
+      reasoning_effort: "high",
+    });
+    expect(withReasoningEffort({ auto_reasoning_effort: "low" }, undefined)).toBeUndefined();
+  });
+
+  test("a detected step is stored unless the detection settled on off or nothing", () => {
+    expect(withAutoReasoningStep({ temperature: 0.2 }, "low")).toEqual({
+      temperature: 0.2,
+      auto_reasoning_effort: "low",
+    });
+    expect(withAutoReasoningStep({ temperature: 0.2 }, "default")).toEqual({
+      temperature: 0.2,
+      auto_reasoning_effort: "default",
+    });
+    // Off is where the backend starts anyway; an unknown step is not a result.
+    expect(withAutoReasoningStep({ temperature: 0.2 }, "none")).toEqual({ temperature: 0.2 });
+    expect(withAutoReasoningStep({ auto_reasoning_effort: "low" }, "none")).toBeUndefined();
+    expect(withAutoReasoningStep({ auto_reasoning_effort: "on" }, "ultra")).toBeUndefined();
+  });
+
+  test("an ordinary save leaves recorded steps out and touches nothing else", () => {
+    const recorded = {
+      id: "a",
+      model_id: "vendor/a",
+      params: { auto_reasoning_effort: "low", temperature: 0.2 },
+    };
+    const config = {
+      app: { theme: "dark" },
+      llm: {
+        provider: "bytedance",
+        bytedance: {
+          api_key: "secret",
+          models: [
+            recorded,
+            { id: "b", params: { auto_reasoning_effort: "default" } },
+            { id: "c", params: { reasoning_effort: "high" } },
+            { id: "d" },
+          ],
+        },
+        qwen: { models: [{ id: "q", params: { auto_reasoning_effort: "on" } }] },
+        // Old custom gateways and sections without models keep their shape.
+        custom_openai: { url: "https://example.test/v1", models: [{ id: "g" }] },
+      },
+    };
+    expect(withoutAutoReasoningSteps(config)).toEqual({
+      app: { theme: "dark" },
+      llm: {
+        provider: "bytedance",
+        bytedance: {
+          api_key: "secret",
+          models: [
+            { id: "a", model_id: "vendor/a", params: { temperature: 0.2 } },
+            { id: "b" },
+            { id: "c", params: { reasoning_effort: "high" } },
+            { id: "d" },
+          ],
+        },
+        qwen: { models: [{ id: "q" }] },
+        custom_openai: { url: "https://example.test/v1", models: [{ id: "g" }] },
+      },
+    });
+    // The loaded config is not modified in place, and one without steps is returned as is.
+    expect(recorded.params.auto_reasoning_effort).toBe("low");
+    const plain = { app: {}, llm: { bytedance: { models: [{ id: "a" }] } } };
+    expect(withoutAutoReasoningSteps(plain)).toBe(plain);
+    expect(withoutAutoReasoningSteps({})).toEqual({});
+  });
+
+  test("the request string falls back to the preset's default, not to the override", () => {
+    const [preset] = visibleLlmModels({}, "bytedance", MODELS);
+    // A preset asks for its default model, which need not be its own id.
+    expect(viewBaseRequestId(preset)).toBe("doubao-seed-1-6-250615");
+    expect(viewBaseRequestId({ ...preset, modelIdOverride: "other-model" })).toBe(
+      "doubao-seed-1-6-250615",
+    );
+    // Without a preset the entry's id is what the provider is asked for.
+    const own = { id: "vendor/own", modelIdOverride: "other-model" };
+    expect(viewBaseRequestId(own)).toBe("vendor/own");
+    expect(viewRequestId(own)).toBe("other-model");
+  });
+
+  test.each([
+    ["nothing at all", undefined, undefined],
+    ["no reasoning field", {}, undefined],
+    ["off allowed", { mandatory: false }, "none"],
+    ["off listed", { mandatory: false, supported_efforts: ["high", "low", "none"] }, "none"],
+    ["off allowed, any tier accepted", { mandatory: false, supported_efforts: null }, "none"],
+    [
+      "mandatory, low supported",
+      { mandatory: true, supported_efforts: ["max", "high", "low"] },
+      "low",
+    ],
+    // No list means the model has no tiers to choose from, so none is asked for.
+    ["mandatory, no tiers to choose", { mandatory: true }, "default"],
+    ["mandatory, any tier accepted", { mandatory: true, supported_efforts: null }, "low"],
+    [
+      "mandatory, no low",
+      { mandatory: true, supported_efforts: ["xhigh", "high", "medium"] },
+      "default",
+    ],
+    ["a list without off", { mandatory: false, supported_efforts: ["high"] }, "default"],
+    [
+      "values the app does not know",
+      { mandatory: true, supported_efforts: ["ultra", "low"] },
+      "low",
+    ],
+  ])("the catalog decides the automatic step from %s", (_name, reasoning, expected) => {
+    expect(catalogAutoStep(reasoning)).toBe(expected);
+  });
+
+  test("a typed tier ignores case and surrounding space", () => {
+    expect(parseReasoningEffort(" Low ")).toBe("low");
+    expect(parseReasoningEffort("XHIGH")).toBe("xhigh");
+    // Anything else is not a tier, including what only the automatic mode uses.
+    expect(parseReasoningEffort("on")).toBeUndefined();
+    expect(parseReasoningEffort("default")).toBeUndefined();
+    expect(parseReasoningEffort("ultra")).toBeUndefined();
+    expect(parseReasoningEffort("")).toBeUndefined();
   });
 
   test("default resolution mirrors backend priority", () => {

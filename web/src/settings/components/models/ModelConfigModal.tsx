@@ -5,13 +5,14 @@
  *   advanced collapsed), matching the previous ModelCard expand panel minus
  *   credential fields (those live in the provider credential card).
  * - LlmModelConfigModal: model id / display name + inference params
- *   (temperature / max_tokens / top_p, only user-set values are sent).
+ *   (reasoning, temperature / max_tokens / top_p, only user-set values are
+ *   sent).
  *
  * Header: remove; footer: test, reset and model selection.
  */
 
-import { ChevronsUp, Info, RotateCcw, Trash2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { ChevronsUp, Info, LoaderCircle, RotateCcw, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/settings/components/Button";
 import { Collapse } from "@/settings/components/Collapse";
@@ -20,12 +21,11 @@ import { Input } from "@/settings/components/Input";
 import { Modal } from "@/settings/components/Modal";
 import { renderControl } from "@/settings/components/models/FieldControl";
 import {
+  DETECTION_TIMEOUT_MS,
   type ModelTestTarget,
-  reasoningRequestLabel,
   useModelTest,
 } from "@/settings/components/models/ModelTest";
 import { SegmentedControl } from "@/settings/components/SegmentedControl";
-import { Slider } from "@/settings/components/Slider";
 import { SectionItem, SectionItemList } from "@/settings/layout/PageLayout";
 import { DOUBAO_LANGUAGE_CODES, languageName } from "@/settings/lib/languages";
 import {
@@ -37,13 +37,15 @@ import {
   type MergedField,
   resolveFieldMeta,
 } from "@/settings/lib/model";
-import { withReasoningEffort } from "@/settings/lib/providers";
+import { withAutoReasoningStep, withReasoningEffort } from "@/settings/lib/providers";
 import {
+  type AutoReasoningDecision,
   type AutoReasoningStep,
+  isReasoningEffort,
   type LlmModelEntry,
   type LlmModelParams,
+  parseReasoningEffort,
   REASONING_EFFORTS,
-  type ReasoningEffort,
   type RegistryModel,
 } from "@/settings/types/models";
 
@@ -59,9 +61,12 @@ function patchFromFlatKey(flatKey: string, value: unknown): Record<string, unkno
 export function ModelAddActions({
   onAdd,
   disabled,
+  busy,
 }: {
   onAdd: (useModel: boolean) => void;
   disabled: boolean;
+  /** Progress shown in place of "add and use" while the model is being added. */
+  busy?: string;
 }) {
   const { t } = useTranslation();
   return (
@@ -70,7 +75,8 @@ export function ModelAddActions({
         {t("ui.models.add_model")}
       </Button>
       <Button variant="accent" disabled={disabled} onClick={() => onAdd(true)}>
-        {t("ui.models.add_and_use_model")}
+        {busy ? <LoaderCircle size={14} className="animate-spin" /> : null}
+        {busy ?? t("ui.models.add_and_use_model")}
       </Button>
     </div>
   );
@@ -247,7 +253,7 @@ export function AsrModelConfigModal({
    ====================================================================== */
 
 const PARAM_FIELDS: {
-  key: Exclude<keyof LlmModelParams, "reasoning_effort">;
+  key: "temperature" | "max_tokens" | "top_p";
   label: string;
   min: number;
   max: number;
@@ -273,6 +279,21 @@ const PARAM_FIELDS: {
   { key: "top_p", label: "ui.models.param_top_p", min: 0, max: 1, step: 0.05, placeholder: "—" },
 ];
 
+/** What `work` resolves to, or undefined when it has not resolved by `deadline`. */
+async function byDeadline<T>(work: Promise<T>, deadline: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), Math.max(0, deadline - Date.now()));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 interface LlmModelConfigModalProps {
   /** Current entry values (id / name / model_id override / params). */
   entry: LlmModelEntry;
@@ -282,18 +303,33 @@ interface LlmModelConfigModalProps {
   requestDefault: string;
   isCustom: boolean;
   showReasoning: boolean;
-  /** Step the backend's automatic reasoning chain last settled on, if any. */
+  /** Step the automatic mode starts from, when one is recorded for the model. */
   autoReasoningStep?: AutoReasoningStep;
+  /**
+   * Judges the automatic step from the provider's model catalog, without a
+   * request. Resolves to undefined when the catalog says nothing about the
+   * model, which leaves the question to a detection request.
+   */
+  catalogStep?: (requestId: string) => Promise<AutoReasoningDecision | undefined>;
   isNew?: boolean;
+  /** A new entry whose request string is already used by another model. */
+  duplicate?: boolean;
+  /**
+   * Find the automatic reasoning step as soon as the dialog opens: for a model
+   * that was just added without one.
+   */
+  detectOnOpen?: boolean;
   saving?: boolean;
   onClose: () => void;
   onChange: (entry: LlmModelEntry) => void;
   onRemove?: () => void;
-  onAdd?: (useModel: boolean) => void;
+  /** Adds the entry as it stands, once its automatic reasoning step is settled. */
+  onAdd?: (entry: LlmModelEntry, useModel: boolean) => void;
   onModelIdHelp?: () => void;
   isCurrent?: boolean;
   onSetDefault?: () => void;
   testTarget?: ModelTestTarget;
+  showToast: (message: string, tone: "success" | "error") => void;
 }
 
 export function LlmModelConfigModal({
@@ -303,7 +339,10 @@ export function LlmModelConfigModal({
   isCustom,
   showReasoning,
   autoReasoningStep,
+  catalogStep,
   isNew = false,
+  duplicate = false,
+  detectOnOpen = false,
   saving = false,
   onClose,
   onChange,
@@ -313,9 +352,57 @@ export function LlmModelConfigModal({
   isCurrent,
   onSetDefault,
   testTarget,
+  showToast,
 }: LlmModelConfigModalProps) {
   const { t } = useTranslation();
-  const test = useModelTest(testTarget);
+  // Requests resolve after re-renders: what follows them must read the entry
+  // as it is by then, not the one from the render that sent the request.
+  const latest = useRef({ entry, onChange });
+  latest.current.entry = entry;
+  latest.current.onChange = onChange;
+  const [detecting, setDetecting] = useState(false);
+  // True from the moment "add" starts settling the reasoning step until the
+  // entry is handed over. The dialog must not close in between, and the form
+  // is locked: what gets added is what was on screen when "add" was clicked.
+  const [adding, setAdding] = useState(false);
+  const addStarted = useRef(false);
+  // Bumped to drop a tier that was typed but is not one of the seven: the
+  // field then shows the saved tier again.
+  const [tierField, setTierField] = useState(0);
+  // A detection outlives the render that started it. What follows it must not
+  // land on a dialog that has closed.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  /** The model the entry asks the provider for. */
+  const requestsModel = (value: LlmModelEntry) =>
+    isNew ? value.id.trim() : (value.model_id ?? requestDefault);
+
+  /** Whether a detection started for `model` still speaks for the entry as it stands. */
+  const detectionIsCurrent = (model: string) =>
+    mounted.current && requestsModel(latest.current.entry) === model;
+
+  /** Store the step a detection settled on, so the next request starts there. */
+  const recordAutoStep = (step: string) => {
+    const current = latest.current.entry;
+    if (!mounted.current || current.params?.reasoning_effort) return;
+    const params = withAutoReasoningStep(current.params, step);
+    if (JSON.stringify(params) === JSON.stringify(current.params)) return;
+    latest.current.onChange({ ...current, params });
+  };
+  const test = useModelTest(testTarget, recordAutoStep);
+
+  const manualTier = entry.params?.reasoning_effort;
+  // Automatic mode names what the next request asks for: the recorded step,
+  // else the step a request has just settled on, else "off", where the
+  // backend's chain always starts.
+  const autoStep = entry.params?.auto_reasoning_effort ?? autoReasoningStep ?? test.settledStep;
+  const shownStep = manualTier ?? autoStep ?? "none";
 
   const setParams = (key: (typeof PARAM_FIELDS)[number]["key"], raw: string) => {
     const trimmed = raw.trim();
@@ -330,21 +417,123 @@ export function LlmModelConfigModal({
     onChange({ ...entry, params: Object.keys(next).length > 0 ? next : undefined });
   };
 
-  const manualTier = entry.params?.reasoning_effort;
-  // Automatic mode parks the thumb where the next manual choice would start:
-  // at "low" while that is what is being requested, otherwise at "off".
-  const sliderTier = (): ReasoningEffort =>
-    manualTier ?? (autoReasoningStep === "low" ? "low" : "none");
-  const setReasoning = (tier: ReasoningEffort | undefined) =>
+  const setMode = (mode: "auto" | "manual") => {
+    // Manual without a tier of its own starts from the lowest one.
+    const tier = isReasoningEffort(shownStep) ? shownStep : "low";
+    onChange({
+      ...entry,
+      params: withReasoningEffort(entry.params, mode === "auto" ? undefined : tier),
+    });
+  };
+
+  const commitTier = (text: string) => {
+    const tier = parseReasoningEffort(text);
+    if (!tier) {
+      setTierField((value) => value + 1);
+      showToast(t("ui.models.reasoning_invalid", { tiers: REASONING_EFFORTS.join(", ") }), "error");
+      return;
+    }
+    if (tier === manualTier) {
+      // Only the spelling differs ("Low "): show the tier as it is stored.
+      if (text !== tier) setTierField((value) => value + 1);
+      return;
+    }
     onChange({ ...entry, params: withReasoningEffort(entry.params, tier) });
-  // Says what the next request asks for, whichever mode chose it. An automatic
-  // "on" or "default" has no stop of its own, so the thumb stays on "off".
-  const tierLabel = reasoningRequestLabel(manualTier ?? autoReasoningStep ?? "none", t);
+  };
+
+  /**
+   * Settle the automatic step: the catalog decides when it can, else a
+   * detection request. Both share one budget, so that a slow catalog never
+   * holds up adding a model for long.
+   */
+  const detectAutoStep = async (requestId: string): Promise<string | undefined> => {
+    const deadline = Date.now() + DETECTION_TIMEOUT_MS;
+    const fromCatalog = await byDeadline(
+      catalogStep?.(requestId) ?? Promise.resolve(undefined),
+      deadline,
+    );
+    // The lookup gave the entry time to ask for another model, or the dialog to close.
+    if (!detectionIsCurrent(requestId)) return undefined;
+    if (fromCatalog) {
+      recordAutoStep(fromCatalog);
+      return fromCatalog;
+    }
+    setDetecting(true);
+    try {
+      return await test.probe(deadline - Date.now());
+    } finally {
+      setDetecting(false);
+    }
+  };
+  /** The latest `detectAutoStep`, for the effect below that runs once. */
+  const detectRef = useRef<((requestId: string) => Promise<string | undefined>) | null>(null);
+  detectRef.current = detectAutoStep;
+
+  // The model the entry requests: its own override, else the preset's default.
+  const requestId = entry.model_id ?? requestDefault;
+  const detectedOnOpen = useRef(false);
+  useEffect(() => {
+    // A model added straight from the provider's list has no step yet. Once per
+    // dialog: a later edit of the model ID runs its own detection.
+    if (!detectOnOpen || detectedOnOpen.current) return;
+    detectedOnOpen.current = true;
+    if (showReasoning && !latest.current.entry.params?.reasoning_effort) {
+      void detectRef.current?.(requestId);
+    }
+  }, [detectOnOpen, requestId, showReasoning]);
+
+  const changeModelId = (value: string) => {
+    if (isNew) {
+      // A step found so far belongs to the model that was typed before.
+      onChange({ ...entry, id: value, params: withAutoReasoningStep(entry.params, undefined) });
+      return;
+    }
+    const next = { ...entry, model_id: value.trim() || undefined };
+    // The entry that was just submitted, before the save brings it back.
+    latest.current.entry = next;
+    onChange(next);
+    // A recorded step was found for the model requested before: replace it.
+    if (showReasoning && !next.params?.reasoning_effort) {
+      void detectAutoStep(next.model_id ?? requestDefault);
+    }
+  };
+
+  const add = async (useModel: boolean) => {
+    if (!onAdd || addStarted.current) return;
+    const id = entry.id.trim();
+    const name = entry.name?.trim();
+    if (!id || !name) return;
+    if (duplicate) {
+      showToast(t("ui.models.duplicate_model"), "error");
+      return;
+    }
+    addStarted.current = true;
+    setAdding(true);
+    try {
+      let added: LlmModelEntry = { ...entry, id, name };
+      // A manual tier is sent as chosen, and a step found earlier in this
+      // dialog is still good for the model as it stands now.
+      if (
+        showReasoning &&
+        !entry.params?.reasoning_effort &&
+        !entry.params?.auto_reasoning_effort
+      ) {
+        const step = await detectAutoStep(id);
+        added = { ...added, params: withAutoReasoningStep(added.params, step) };
+      }
+      onAdd(added, useModel);
+    } finally {
+      addStarted.current = false;
+      setAdding(false);
+    }
+  };
 
   return (
     <Modal
       open
-      onClose={onClose}
+      onClose={() => {
+        if (!saving && !adding) onClose();
+      }}
       title={t(isNew ? "ui.models.add_model_custom" : "ui.models.model_config")}
       headerAction={
         onRemove && (
@@ -374,8 +563,9 @@ export function LlmModelConfigModal({
           )}
           {isNew && onAdd && (
             <ModelAddActions
-              onAdd={onAdd}
-              disabled={saving || test.testing || !entry.id.trim() || !entry.name?.trim()}
+              onAdd={(useModel) => void add(useModel)}
+              disabled={saving || adding || test.testing || !entry.id.trim() || !entry.name?.trim()}
+              busy={detecting ? t("ui.models.reasoning_detecting") : undefined}
             />
           )}
           {!isNew && onSetDefault && (
@@ -402,6 +592,7 @@ export function LlmModelConfigModal({
                 className="w-full"
                 value={entry.name ?? ""}
                 placeholder={isNew ? t("ui.models.model_name_placeholder") : entry.id}
+                disabled={adding}
                 onChange={(v) => onChange({ ...entry, name: isNew ? v : v.trim() || undefined })}
                 commitOnBlur={!isNew}
               />
@@ -430,11 +621,8 @@ export function LlmModelConfigModal({
               className="w-full"
               value={isNew ? entry.id : (entry.model_id ?? "")}
               placeholder={isNew ? t("ui.models.model_id_placeholder") : requestDefault}
-              onChange={(v) =>
-                onChange(
-                  isNew ? { ...entry, id: v } : { ...entry, model_id: v.trim() || undefined },
-                )
-              }
+              disabled={adding}
+              onChange={changeModelId}
               commitOnBlur={!isNew}
             />
           }
@@ -444,26 +632,40 @@ export function LlmModelConfigModal({
             title={t("ui.models.param_reasoning")}
             tooltip={t("ui.models.param_reasoning.tooltip")}
             action={
-              <div className="flex w-full items-center gap-3">
-                <Slider
-                  aria-label={t("ui.models.param_reasoning")}
-                  className="min-w-0 flex-1"
-                  steps={REASONING_EFFORTS}
-                  value={sliderTier()}
-                  label={tierLabel}
-                  // A drag in automatic mode is a manual choice: it switches the mode.
-                  onChange={(tier) => setReasoning(tier as ReasoningEffort)}
-                />
+              <div className="flex items-center gap-3">
                 <SegmentedControl
                   label={t("ui.models.param_reasoning")}
                   options={[
-                    { value: "auto", label: t("ui.models.reasoning_mode_auto") },
-                    { value: "manual", label: t("ui.models.reasoning_mode_manual") },
+                    { value: "auto", label: t("ui.models.reasoning_mode_auto"), disabled: adding },
+                    {
+                      value: "manual",
+                      label: t("ui.models.reasoning_mode_manual"),
+                      disabled: adding,
+                    },
                   ]}
                   value={manualTier ? "manual" : "auto"}
-                  // Switching to manual without dragging adopts the tier under the thumb.
-                  onChange={(mode) => setReasoning(mode === "auto" ? undefined : sliderTier())}
+                  onChange={(mode) => setMode(mode as "auto" | "manual")}
                 />
+                {manualTier ? (
+                  <Input
+                    key={`manual-${tierField}`}
+                    aria-label={t("ui.models.param_reasoning")}
+                    className="w-28 shrink-0"
+                    value={manualTier}
+                    placeholder={t("ui.models.reasoning_placeholder")}
+                    disabled={adding}
+                    onChange={commitTier}
+                    commitOnBlur
+                  />
+                ) : (
+                  // The step the next request starts from; not something to type over.
+                  <input
+                    aria-label={t("ui.models.param_reasoning")}
+                    className="h-8 w-28 shrink-0 rounded-md border border-border bg-input-bg px-3 text-sm text-text-muted focus:outline-none"
+                    value={shownStep}
+                    readOnly
+                  />
+                )}
               </div>
             }
           />
@@ -483,6 +685,7 @@ export function LlmModelConfigModal({
                 step={field.step}
                 placeholder={field.placeholder}
                 value={entry.params?.[field.key] ?? ""}
+                disabled={adding}
                 onChange={(v) => setParams(field.key, v)}
                 commitOnBlur={!isNew}
               />
