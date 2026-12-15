@@ -224,6 +224,9 @@ struct VisibleModel {
     id: String,
     /// String sent as `model` in the request body.
     request_id: String,
+    /// The entry's own request string as stored. The request string is this
+    /// one when it is set, and comes from the registry otherwise.
+    model_id: Option<String>,
     params: Option<LlmModelParams>,
 }
 
@@ -232,6 +235,7 @@ impl From<&VisibleModel> for ResolvedModel {
         Self {
             entry_id: model.id.clone(),
             request_id: model.request_id.clone(),
+            model_id: model.model_id.clone(),
             params: model.params.clone(),
         }
     }
@@ -270,6 +274,7 @@ fn visible_models(
                     .or_else(|| preset_request_id(registry, provider, &e.id))
                     .unwrap_or_else(|| e.id.clone()),
                 id: e.id.clone(),
+                model_id: e.model_id.clone(),
                 params: e.params.clone(),
             })
             .collect();
@@ -282,6 +287,7 @@ fn visible_models(
             id: m.id.clone(),
             request_id: preset_request_id(registry, provider, &m.id)
                 .unwrap_or_else(|| m.id.clone()),
+            model_id: None,
             params: None,
         })
         .collect()
@@ -321,6 +327,7 @@ fn canonical_provider(provider: &str) -> &str {
 struct ResolvedModel {
     entry_id: String,
     request_id: String,
+    model_id: Option<String>,
     params: Option<LlmModelParams>,
 }
 
@@ -511,6 +518,10 @@ struct ResolvedLlm {
     provider: String,
     /// Id of the model entry in `llm.<provider>.models`.
     entry_id: String,
+    /// The entry's own request string as stored, when it has one.
+    model_id: Option<String>,
+    /// Base URL the provider is called at, as `provider_base_url` spells it.
+    base_url: String,
     url: String,
     api_key: String,
     model: String,
@@ -526,6 +537,7 @@ fn resolve_endpoint(config: &LlmConfig, registry: &ModelRegistry) -> Result<Reso
     let ResolvedModel {
         entry_id,
         request_id: model,
+        model_id,
         params,
     } = resolve_active_model(config, registry, provider_id)?;
 
@@ -557,6 +569,8 @@ fn resolve_endpoint(config: &LlmConfig, registry: &ModelRegistry) -> Result<Reso
     Ok(ResolvedLlm {
         provider: provider_id.to_string(),
         entry_id,
+        model_id,
+        base_url: provider_base_url(provider_id, &provider_url),
         url,
         api_key,
         model,
@@ -1042,8 +1056,14 @@ fn record_auto_reasoning(
     let Some(settled) = step.auto_step() else {
         return;
     };
-    match persist_to.remember_auto_reasoning(&resolved.provider, &resolved.entry_id, expected, settled)
-    {
+    match persist_to.remember_auto_reasoning(
+        &resolved.provider,
+        &resolved.entry_id,
+        resolved.model_id.as_deref(),
+        &resolved.base_url,
+        expected,
+        settled,
+    ) {
         Ok(true) => crate::log_rec!(
             info,
             "LLM automatic reasoning settled on \"{}\" for {}; recorded",

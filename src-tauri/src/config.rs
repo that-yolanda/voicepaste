@@ -576,16 +576,7 @@ fn param<'a>(entry: &'a serde_norway::Value, key: &str) -> Option<&'a serde_norw
 /// to automatic and resetting all drop it) and the provider's base URL.
 fn preserve_auto_reasoning(incoming: &mut serde_norway::Value, on_disk: &serde_norway::Value) {
     for provider in crate::llm::LLM_PROVIDERS {
-        let base_url = |config: &serde_norway::Value| {
-            crate::llm::provider_base_url(
-                provider,
-                llm_provider_section(config, provider)
-                    .and_then(|section| section.get("url"))
-                    .and_then(serde_norway::Value::as_str)
-                    .unwrap_or_default(),
-            )
-        };
-        if base_url(incoming) != base_url(on_disk) {
+        if llm_base_url(incoming, provider) != llm_base_url(on_disk, provider) {
             continue;
         }
         let Some(stored) = llm_model_entries(on_disk, provider) else {
@@ -620,6 +611,18 @@ fn preserve_auto_reasoning(incoming: &mut serde_norway::Value, on_disk: &serde_n
             set_param(entry, "auto_reasoning_effort", step.clone());
         }
     }
+}
+
+/// Base URL a raw config calls a provider at, spelled the same for a blank
+/// URL and for the default it stands for.
+fn llm_base_url(config: &serde_norway::Value, provider: &str) -> String {
+    crate::llm::provider_base_url(
+        provider,
+        llm_provider_section(config, provider)
+            .and_then(|section| section.get("url"))
+            .and_then(serde_norway::Value::as_str)
+            .unwrap_or_default(),
+    )
 }
 
 /// Set `params.<key>` on a model entry, creating `params` when absent. Does
@@ -1834,21 +1837,33 @@ impl ConfigManager {
     /// Record the step the automatic reasoning chain succeeded on, so the next
     /// polish starts there instead of repeating a rejected request.
     ///
+    /// `model_id` and `base_url` say what the request was sent for: the
+    /// entry's own request string as stored, and the endpoint as
+    /// `llm_base_url` spells it.
+    ///
     /// Returns `false` without writing when there is nothing to record: the
-    /// entry is gone, the user has picked a manual tier since, or the stored
-    /// step no longer equals `expected` (the value seen when the request
-    /// began). The comparison happens under the config lock, so an in-flight
-    /// request cannot restore a result the user has just cleared.
+    /// entry is gone or now asks for another model or endpoint, the user has
+    /// picked a manual tier since, or the stored step no longer equals
+    /// `expected` (the value seen when the request began). The comparison
+    /// happens under the config lock, so an in-flight request cannot restore a
+    /// result the user has just cleared.
     pub(crate) fn remember_auto_reasoning(
         &self,
         provider: &str,
         entry_id: &str,
+        model_id: Option<&str>,
+        base_url: &str,
         expected: Option<AutoReasoningStep>,
         step: AutoReasoningStep,
     ) -> Result<bool, crate::errors::AppError> {
         use crate::errors::{AppError, AppErrorCode};
         let _guard = self.hotkey_updates.lock().unwrap();
         let mut raw = self.get_editable_config()?;
+        // A step found at another endpoint says nothing about the model the
+        // entry asks for now.
+        if llm_base_url(&raw, provider) != base_url {
+            return Ok(false);
+        }
         let Some(index) = llm_entry_index(&raw, provider, entry_id) else {
             return Ok(false);
         };
@@ -1862,6 +1877,10 @@ impl ConfigManager {
         else {
             return Ok(false);
         };
+        // The same goes for a step found for another model.
+        if entry.get("model_id").and_then(serde_norway::Value::as_str) != model_id {
+            return Ok(false);
+        }
         if param(entry, "reasoning_effort").is_some() {
             return Ok(false);
         }
@@ -3385,7 +3404,7 @@ mod reasoning_tests {
         let (data, resources, manager) = manager_with_model(None);
 
         let recorded = manager
-            .remember_auto_reasoning("qwen", "m1", None, Low)
+            .remember_auto_reasoning("qwen", "m1", None, QWEN_DEFAULT_URL, None, Low)
             .unwrap();
 
         assert!(recorded);
@@ -3410,7 +3429,7 @@ mod reasoning_tests {
             ("../qwen", "m1"),
         ] {
             assert!(!manager
-                .remember_auto_reasoning(provider, entry, None, Low)
+                .remember_auto_reasoning(provider, entry, None, QWEN_DEFAULT_URL, None, Low)
                 .unwrap());
         }
         assert_eq!(stored_params(&manager).auto_reasoning_effort, None);
@@ -3424,7 +3443,7 @@ mod reasoning_tests {
         }));
 
         let recorded = manager
-            .remember_auto_reasoning("qwen", "m1", None, Low)
+            .remember_auto_reasoning("qwen", "m1", None, QWEN_DEFAULT_URL, None, Low)
             .unwrap();
 
         assert!(!recorded);
@@ -3442,22 +3461,87 @@ mod reasoning_tests {
         // A request began seeing no stored step; meanwhile another one settled on "low".
         let (data, _resources, manager) = manager_with_model(None);
         manager
-            .remember_auto_reasoning("qwen", "m1", None, Low)
+            .remember_auto_reasoning("qwen", "m1", None, QWEN_DEFAULT_URL, None, Low)
             .unwrap();
 
         // The first request must not overwrite that newer result...
         assert!(!manager
-            .remember_auto_reasoning("qwen", "m1", None, AutoReasoningStep::Default)
+            .remember_auto_reasoning(
+                "qwen",
+                "m1",
+                None,
+                QWEN_DEFAULT_URL,
+                None,
+                AutoReasoningStep::Default
+            )
             .unwrap());
         assert_eq!(params_on_disk(&data).auto_reasoning_effort, Some(Low));
         // ...but a request that began from the stored step may move on from it.
         assert!(manager
-            .remember_auto_reasoning("qwen", "m1", Some(Low), AutoReasoningStep::Default)
+            .remember_auto_reasoning(
+                "qwen",
+                "m1",
+                None,
+                QWEN_DEFAULT_URL,
+                Some(Low),
+                AutoReasoningStep::Default
+            )
             .unwrap());
         assert_eq!(
             params_on_disk(&data).auto_reasoning_effort,
             Some(AutoReasoningStep::Default)
         );
+    }
+
+    #[test]
+    fn recording_is_skipped_when_the_entry_now_asks_for_another_model() {
+        // The request began for the model the entry asked for then...
+        let (data, _resources, manager) = manager_with_model(None);
+        let mut config = manager.load_config().unwrap();
+        // ...and meanwhile the entry was pointed at another one.
+        config.llm.qwen.as_mut().unwrap().models.as_mut().unwrap()[0].model_id =
+            Some("other-model".into());
+        manager
+            .save_config(&serde_norway::to_value(config).unwrap())
+            .unwrap();
+
+        assert!(!manager
+            .remember_auto_reasoning("qwen", "m1", None, QWEN_DEFAULT_URL, None, Low)
+            .unwrap());
+        assert_eq!(params_on_disk(&data).auto_reasoning_effort, None);
+
+        // A request that began for the model the entry asks for now is recorded.
+        assert!(manager
+            .remember_auto_reasoning(
+                "qwen",
+                "m1",
+                Some("other-model"),
+                QWEN_DEFAULT_URL,
+                None,
+                Low
+            )
+            .unwrap());
+        assert_eq!(params_on_disk(&data).auto_reasoning_effort, Some(Low));
+    }
+
+    #[test]
+    fn recording_is_skipped_when_the_endpoint_changed_meanwhile() {
+        let (data, _resources, manager) = manager_with_model(None);
+        let mut config = manager.load_config().unwrap();
+        config.llm.qwen.as_mut().unwrap().url = "https://other.example/v1/".into();
+        manager
+            .save_config(&serde_norway::to_value(config).unwrap())
+            .unwrap();
+
+        // Found at the default endpoint, which is no longer where the provider is called.
+        assert!(!manager
+            .remember_auto_reasoning("qwen", "m1", None, QWEN_DEFAULT_URL, None, Low)
+            .unwrap());
+        // The URL is compared as the request spells it, without its trailing slash.
+        assert!(manager
+            .remember_auto_reasoning("qwen", "m1", None, "https://other.example/v1", None, Low)
+            .unwrap());
+        assert_eq!(params_on_disk(&data).auto_reasoning_effort, Some(Low));
     }
 
     #[test]
@@ -3590,7 +3674,7 @@ mod reasoning_tests {
     fn saving_settings_through_the_manager_keeps_the_recorded_step() {
         let (data, _resources, manager) = manager_with_model(None);
         manager
-            .remember_auto_reasoning("qwen", "m1", None, Low)
+            .remember_auto_reasoning("qwen", "m1", None, QWEN_DEFAULT_URL, None, Low)
             .unwrap();
         // The UI rebuilds the model list from what it displays: the tier and the
         // other parameters, not the backend's field.
@@ -3619,7 +3703,7 @@ mod reasoning_tests {
     fn saving_a_manually_picked_tier_clears_the_recorded_step() {
         let (data, _resources, manager) = manager_with_model(None);
         manager
-            .remember_auto_reasoning("qwen", "m1", None, Low)
+            .remember_auto_reasoning("qwen", "m1", None, QWEN_DEFAULT_URL, None, Low)
             .unwrap();
         let mut config = manager.load_config().unwrap();
         let models = config.llm.qwen.as_mut().unwrap().models.as_mut().unwrap();
