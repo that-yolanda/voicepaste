@@ -949,17 +949,15 @@ pub async fn add_asr_model(
     Ok(serde_json::json!({ "ok": true, "id": model.id }))
 }
 
-/// Remove a model the user added from the online catalog. Built-in entries
-/// are rejected (they are hidden via config visibility instead).
+/// Remove a model the user added from the online catalog, together with its
+/// selection. Built-in entries are rejected (they are hidden via config
+/// visibility instead).
 #[tauri::command]
 pub async fn remove_asr_model(
     state: State<'_, AppState>,
     model_id: String,
 ) -> Result<serde_json::Value, AppError> {
     state.config_manager.remove_custom_asr_model(&model_id)?;
-    state
-        .config_manager
-        .clear_asr_selection_if(|config| config.audio_provider() == model_id)?;
     Ok(serde_json::json!({ "ok": true }))
 }
 

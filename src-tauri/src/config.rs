@@ -1797,8 +1797,9 @@ impl ConfigManager {
         self.write_config(&raw)
     }
 
-    /// Remove a model the user added from the online catalog. Its settings
-    /// under `audio.<id>` are kept, so adding it again brings them back.
+    /// Remove a model the user added from the online catalog, and its
+    /// selection when it was the active model. Its settings under `audio.<id>`
+    /// are kept, so adding it again brings them back.
     pub(crate) fn remove_custom_asr_model(
         &self,
         model_id: &str,
@@ -1822,6 +1823,11 @@ impl ConfigManager {
         };
         custom_models.remove(index);
         write_custom_asr_models(&mut raw, &custom_models)?;
+        // Its selection goes with it, in the same write: two writes could
+        // leave the app pointed at a model that no longer exists.
+        if raw["audio"]["provider"].as_str() == Some(model_id) {
+            raw["audio"]["provider"] = "".into();
+        }
         self.write_config(&raw)
     }
 
@@ -2834,6 +2840,27 @@ mod provider_layer_tests {
             raw["audio"][model.id.as_str()]["language"].as_str(),
             Some("ja")
         );
+        // It was the active model, so nothing is left pointing at it.
+        assert_eq!(raw["audio"]["provider"].as_str(), Some(""));
+    }
+
+    #[test]
+    fn removing_a_catalog_model_leaves_the_selection_of_another_model_alone() {
+        let (_data, _resources, manager) = manager_with_registry();
+        let first = catalog_model("openrouter-first", "vendor/first");
+        let second = catalog_model("openrouter-second", "vendor/second");
+        manager
+            .save_new_asr_model(&first, serde_norway::Mapping::new(), true)
+            .unwrap();
+        manager
+            .save_new_asr_model(&second, serde_norway::Mapping::new(), true)
+            .unwrap();
+
+        manager.remove_custom_asr_model(&first.id).unwrap();
+
+        let saved = manager.load_config().unwrap();
+        assert_eq!(saved.custom_asr_models(), vec![second.clone()]);
+        assert_eq!(saved.audio_provider(), second.id);
     }
 
     #[test]
