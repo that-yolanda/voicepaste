@@ -3,7 +3,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SettingsData } from "@/settings/bridge";
 
-const mocks = vi.hoisted(() => ({ getData: vi.fn(), saveConfigObject: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  getData: vi.fn(),
+  saveConfigObject: vi.fn(),
+  onWindowFocus: vi.fn(),
+}));
 vi.mock("@/settings/bridge", () => mocks);
 
 import { SettingsProvider, useSettings } from "@/settings/SettingsProvider";
@@ -64,5 +68,32 @@ describe("settings initialization", () => {
         app: { theme: "dark", language: "en" },
       }),
     );
+  });
+});
+
+describe("config written outside the window", () => {
+  it("reloads the config when the window is focused again, not when it loses focus", async () => {
+    let focused: (value: boolean) => void = () => {};
+    mocks.onWindowFocus.mockImplementation((listener: (value: boolean) => void) => {
+      focused = listener;
+      return () => {};
+    });
+    mocks.getData.mockResolvedValue({ parsedConfig: { app: { theme: "light" } } });
+    render(
+      <SettingsProvider>
+        <Harness />
+      </SettingsProvider>,
+    );
+    await screen.findByText("light");
+
+    // A polish recorded a reasoning step while the user was in another app.
+    mocks.getData.mockResolvedValue({ parsedConfig: { app: { theme: "dark" } } });
+    await act(async () => focused(false));
+    expect(screen.getByText("light")).toBeInTheDocument();
+    expect(mocks.getData).toHaveBeenCalledOnce();
+
+    await act(async () => focused(true));
+    expect(screen.getByText("dark")).toBeInTheDocument();
+    expect(mocks.getData).toHaveBeenCalledTimes(2);
   });
 });

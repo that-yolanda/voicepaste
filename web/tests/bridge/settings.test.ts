@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // --- Mock @tauri-apps/api (use vi.hoisted to avoid hoisting issues) ---
-const { mockInvoke, mockListen } = vi.hoisted(() => ({
+const { mockInvoke, mockListen, mockFocusChanged } = vi.hoisted(() => ({
   mockInvoke: vi.fn<(cmd: string, args?: unknown) => Promise<unknown>>(() => Promise.resolve()),
   mockListen: vi.fn(() => Promise.resolve(() => {})),
+  mockFocusChanged: vi.fn<(handler: (event: { payload: boolean }) => void) => Promise<() => void>>(
+    () => Promise.resolve(() => {}),
+  ),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -12,6 +15,10 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 vi.mock("@tauri-apps/api/event", () => ({
   listen: mockListen,
+}));
+
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({ onFocusChanged: mockFocusChanged }),
 }));
 
 import { invoke } from "@tauri-apps/api/core";
@@ -40,6 +47,7 @@ import {
   onEvent,
   onModelDownloadProgress,
   onUpdateProgress,
+  onWindowFocus,
   openExternalUrl,
   openHelpGuide,
   recordAutoReasoningStep,
@@ -251,6 +259,24 @@ describe("settings bridge — event listeners", () => {
   it("onModelDownloadProgress calls listen with model:download:progress", () => {
     onModelDownloadProgress(() => {});
     expect(listen).toHaveBeenCalledWith("model:download:progress", expect.any(Function));
+  });
+
+  it("onWindowFocus follows the window's focus and stops on cleanup", async () => {
+    let changed: ((event: { payload: boolean }) => void) | undefined;
+    const unlisten = vi.fn();
+    mockFocusChanged.mockImplementationOnce((handler) => {
+      changed = handler;
+      return Promise.resolve(unlisten);
+    });
+    const listener = vi.fn();
+
+    const stop = onWindowFocus(listener);
+    changed?.({ payload: true });
+    changed?.({ payload: false });
+    expect(listener.mock.calls).toEqual([[true], [false]]);
+
+    stop();
+    await vi.waitFor(() => expect(unlisten).toHaveBeenCalledOnce());
   });
 });
 

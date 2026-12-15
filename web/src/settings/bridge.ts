@@ -11,6 +11,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import i18next from "i18next";
 import type { FeedbackEnvironment, FeedbackPayload } from "@/settings/lib/feedback";
 import type { HistoryPage } from "@/settings/types/history";
@@ -335,6 +336,21 @@ export function onEvent(listener: (event: SettingsEvent) => void): () => void {
     if (active && listener) {
       listener(event.payload);
     }
+  });
+  return () => {
+    active = false;
+    unlisten.then((fn) => fn());
+  };
+}
+
+/**
+ * Calls `listener` whenever the settings window gains (`true`) or loses focus.
+ * The backend writes the config while the window is in the background too.
+ */
+export function onWindowFocus(listener: (focused: boolean) => void): () => void {
+  let active = true;
+  const unlisten = getCurrentWindow().onFocusChanged((event) => {
+    if (active) listener(event.payload);
   });
   return () => {
     active = false;

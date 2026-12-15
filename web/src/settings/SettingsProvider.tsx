@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ConfigPayload, SettingsData } from "@/settings/bridge";
-import { getData, saveConfigObject } from "@/settings/bridge";
+import { getData, onWindowFocus, saveConfigObject } from "@/settings/bridge";
 import { clonePlain } from "@/settings/lib/clone";
 import type { ParsedConfig } from "@/settings/types/config";
 
@@ -78,6 +78,16 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // The backend writes the config while this window is in the background too,
+  // as when a polish records a reasoning step: pick that up when the user returns.
+  useEffect(
+    () =>
+      onWindowFocus((focused) => {
+        if (focused) void refresh();
+      }),
+    [refresh],
+  );
 
   const scheduleSave = useCallback(
     (updates: Partial<ConfigPayload>) => {

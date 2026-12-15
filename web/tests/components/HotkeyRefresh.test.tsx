@@ -14,6 +14,7 @@ vi.mock("@/settings/bridge", () => ({
   getHistoryPage: async () => ({ items: [], hasMore: false }),
   getMicrophoneStatus: async () => ({ status: "granted" }),
   onPreviewEnded: () => () => {},
+  onWindowFocus: () => () => {},
 }));
 vi.mock("@/settings/layout/Sidebar", () => ({
   Sidebar: ({ onNavigate }: { onNavigate: (id: string) => void }) => (
