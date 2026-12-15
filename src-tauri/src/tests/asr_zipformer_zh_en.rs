@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use sherpa_onnx::OnlineRecognizer;
 
 use crate::asr::sherpa_onnx::online::{build_online_hotwords_buf, build_online_recognizer};
-use crate::model::{self, ModelEntry};
+use crate::model::{self, ModelEntry, ModelRegistry};
 
 /// The model under test.
 const MODEL_ID: &str = "sherpa-onnx-streaming-zipformer-zh-en";
@@ -51,7 +51,10 @@ fn fixture(name: &str) -> PathBuf {
 /// Returns `None` (and prints a SKIP note) when the model is not present.
 fn find_model() -> Option<(PathBuf, ModelEntry)> {
     let data_dir = app_data_dir();
-    let registry = model::bundled_registry(&data_dir);
+    // The bundled registry: the data dir may still hold a copy an older
+    // version left behind, which says nothing about what the app loads now.
+    let registry: ModelRegistry =
+        serde_json::from_str(include_str!("../../../registry.json")).unwrap();
     let entry = registry.models.iter().find(|m| m.id == MODEL_ID).cloned()?;
 
     let model_dir = model::model_path(&data_dir, MODEL_ID);

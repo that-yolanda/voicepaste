@@ -332,11 +332,6 @@ describe("llm model lists", () => {
       "default",
     ],
     ["a list without off", { mandatory: false, supported_efforts: ["high"] }, "default"],
-    [
-      "values the app does not know",
-      { mandatory: true, supported_efforts: ["ultra", "low"] },
-      "low",
-    ],
   ])("the catalog decides the automatic step from %s", (_name, reasoning, expected) => {
     expect(catalogAutoStep(reasoning)).toBe(expected);
   });

@@ -402,7 +402,7 @@ pub struct ProviderConfig {
 /// Manual reasoning tier a user can pick for a polishing model. The `none`
 /// tier turns reasoning off; the other values are ordered from weakest to
 /// strongest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
     None,
@@ -497,8 +497,9 @@ pub struct LlmModelParams {
         skip_serializing_if = "Option::is_none"
     )]
     pub reasoning_effort: Option<ReasoningEffort>,
-    /// Step the automatic chain last succeeded on. Written by the backend only;
-    /// the settings UI reads it for display and never sends it back.
+    /// Step the automatic chain last succeeded on. The backend records it
+    /// after a polish; of the settings page, only the save that follows a
+    /// detection it ran itself carries it.
     #[serde(
         default,
         deserialize_with = "lenient_reasoning",
@@ -547,16 +548,16 @@ fn llm_model_entries<'a>(
         .as_sequence()
 }
 
-/// Index of the LLM model entry `entry_id` under `llm.<provider>.models`.
-/// `provider` must be a known key: `llm.provider` is user-editable and is
-/// never used to build a path.
-fn llm_entry_index(config: &serde_norway::Value, provider: &str, entry_id: &str) -> Option<usize> {
-    if !crate::llm::LLM_PROVIDERS.contains(&provider) {
-        return None;
-    }
-    llm_model_entries(config, provider)?
-        .iter()
-        .position(|entry| entry.get("id").and_then(serde_norway::Value::as_str) == Some(entry_id))
+/// The same list, for writing.
+fn llm_model_entries_mut<'a>(
+    config: &'a mut serde_norway::Value,
+    provider: &str,
+) -> Option<&'a mut serde_norway::Sequence> {
+    config
+        .get_mut("llm")?
+        .get_mut(provider)?
+        .get_mut("models")?
+        .as_sequence_mut()
 }
 
 fn auto_step_of(value: &serde_norway::Value) -> Option<AutoReasoningStep> {
@@ -585,12 +586,7 @@ fn preserve_auto_reasoning(incoming: &mut serde_norway::Value, on_disk: &serde_n
         let Some(stored) = llm_model_entries(on_disk, provider) else {
             continue;
         };
-        let Some(entries) = incoming
-            .get_mut("llm")
-            .and_then(|llm| llm.get_mut(provider))
-            .and_then(|section| section.get_mut("models"))
-            .and_then(serde_norway::Value::as_sequence_mut)
-        else {
+        let Some(entries) = llm_model_entries_mut(incoming, provider) else {
             continue;
         };
         for entry in entries {
@@ -1653,9 +1649,6 @@ impl ConfigManager {
         use crate::errors::{AppError, AppErrorCode};
         let _guard = self.hotkey_updates.lock().unwrap();
         let mut config = config.clone();
-        // The settings page leaves `auto_reasoning_effort` out of what it sends
-        // back, except right after a detection; keep the stored result unless
-        // the entry changed.
         if let Ok(on_disk) = self.get_editable_config() {
             preserve_auto_reasoning(&mut config, &on_disk);
         }
@@ -1862,6 +1855,10 @@ impl ConfigManager {
         step: AutoReasoningStep,
     ) -> Result<bool, crate::errors::AppError> {
         use crate::errors::{AppError, AppErrorCode};
+        // `provider` names a config section: only a built-in one is written.
+        if !crate::llm::LLM_PROVIDERS.contains(&provider) {
+            return Ok(false);
+        }
         let _guard = self.hotkey_updates.lock().unwrap();
         let mut raw = self.get_editable_config()?;
         // A step found at another endpoint says nothing about the model the
@@ -1869,17 +1866,11 @@ impl ConfigManager {
         if llm_base_url(&raw, provider) != base_url {
             return Ok(false);
         }
-        let Some(index) = llm_entry_index(&raw, provider, entry_id) else {
-            return Ok(false);
-        };
-        let Some(entry) = raw
-            .get_mut("llm")
-            .and_then(|llm| llm.get_mut(provider))
-            .and_then(|section| section.get_mut("models"))
-            .and_then(serde_norway::Value::as_sequence_mut)
-            .and_then(|models| models.get_mut(index))
-            .filter(|entry| entry.is_mapping())
-        else {
+        let Some(entry) = llm_model_entries_mut(&mut raw, provider).and_then(|models| {
+            models.iter_mut().find(|entry| {
+                entry.get("id").and_then(serde_norway::Value::as_str) == Some(entry_id)
+            })
+        }) else {
             return Ok(false);
         };
         // The same goes for a step found for another model.
@@ -1894,9 +1885,7 @@ impl ConfigManager {
         }
         let value = serde_norway::to_value(step)
             .map_err(|e| AppError::new(AppErrorCode::ConfigInvalid).with_detail(e.to_string()))?;
-        if set_param(entry, "auto_reasoning_effort", value).is_none() {
-            return Ok(false);
-        }
+        set_param(entry, "auto_reasoning_effort", value);
         // This path runs unattended: never let a value the typed config cannot
         // read reach the file, or `read_config_from_disk` would fall back to
         // defaults for every field.
@@ -1926,9 +1915,12 @@ impl ConfigManager {
     }
 
     pub fn remember_polish_prompt(&self, id: &str) -> Result<(), crate::errors::AppError> {
+        // Read and write under the same lock: a save landing between the two
+        // would be overwritten by this change of a single field.
+        let _guard = self.hotkey_updates.lock().unwrap();
         let mut config = self.get_editable_config()?;
         config["app"]["last_polish_prompt_id"] = serde_norway::Value::String(id.into());
-        self.save_config(&config)
+        self.write_config(&config)
     }
 
     /// Get config as editable YAML value (reads from disk for settings UI).
@@ -3330,16 +3322,19 @@ mod reasoning_tests {
     }
 
     #[test]
-    fn every_manual_tier_round_trips_through_yaml() {
-        for tier in [
-            ReasoningEffort::None,
-            ReasoningEffort::Minimal,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::XHigh,
-            ReasoningEffort::Max,
+    fn every_manual_tier_goes_by_its_own_name() {
+        for (tier, name) in [
+            (ReasoningEffort::None, "none"),
+            (ReasoningEffort::Minimal, "minimal"),
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::Medium, "medium"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::XHigh, "xhigh"),
+            (ReasoningEffort::Max, "max"),
         ] {
+            // Providers are asked by name, YAML holds it, lenient parsing reads it.
+            assert_eq!(tier.as_str(), name);
+            assert_eq!(name.parse::<ReasoningEffort>().unwrap(), tier);
             let yaml = serde_norway::to_string(&LlmModelParams {
                 reasoning_effort: Some(tier),
                 ..Default::default()
@@ -3405,7 +3400,7 @@ mod reasoning_tests {
     // ── recording the settled step ─────────────────────────────────────────
 
     #[test]
-    fn recording_the_settled_step_creates_the_parameters_and_replaces_the_file_atomically() {
+    fn a_recorded_step_reaches_the_file_and_survives_a_restart() {
         let (data, resources, manager) = manager_with_model(None);
 
         let recorded = manager
@@ -3547,18 +3542,6 @@ mod reasoning_tests {
             .remember_auto_reasoning("qwen", "m1", None, "https://other.example/v1", None, Low)
             .unwrap());
         assert_eq!(params_on_disk(&data).auto_reasoning_effort, Some(Low));
-    }
-
-    #[test]
-    fn saving_the_whole_config_replaces_the_file_without_leaving_a_staging_file() {
-        let (data, _resources, manager) = manager_with_model(None);
-        let mut config = manager.get_editable_config().unwrap();
-        config["app"]["language"] = "en".into();
-
-        manager.save_config(&config).unwrap();
-
-        assert_eq!(manager.load_config().unwrap().app.language, "en");
-        assert!(!data.path().join("config.yaml.tmp").exists());
     }
 
     // ── keeping the recorded step when the settings page saves ─────────────

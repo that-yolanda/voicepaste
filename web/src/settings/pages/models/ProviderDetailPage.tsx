@@ -315,14 +315,7 @@ export function ProviderDetailPage({
     modelModal?.kind === "llm"
       ? (() => {
           const view = llmModels.find((v) => v.id === modelModal.entryId);
-          if (!view) return null;
-          const entry: LlmModelEntry = {
-            id: view.id,
-            name: view.name,
-            model_id: view.modelIdOverride,
-            params: view.params,
-          };
-          return { view, entry };
+          return view ? { view, entry: toEntry(view) } : null;
         })()
       : null;
   // A save reloads the whole config before the edit comes back, which would
@@ -847,14 +840,7 @@ export function ProviderDetailPage({
           onRemove={() => {
             setModelModal(null);
             void changeLlmModels(
-              llmModels
-                .filter((v) => v.id !== modelEntry.entry.id)
-                .map((v) => ({
-                  id: v.id,
-                  name: v.name,
-                  model_id: v.modelIdOverride,
-                  params: v.params,
-                })),
+              llmModels.filter((v) => v.id !== modelEntry.entry.id).map(toEntry),
             );
           }}
         />
@@ -1026,13 +1012,7 @@ export function ProviderDetailPage({
               if (success && model) setModelModal({ kind: "asr", model });
             });
           } else {
-            const entries: LlmModelEntry[] = llmModels.map((v) => ({
-              id: v.id,
-              name: v.name,
-              model_id: v.modelIdOverride,
-              params: v.params,
-            }));
-            void changeLlmModels([...entries, { id: modelId }]).then((success) => {
+            void changeLlmModels([...llmModels.map(toEntry), { id: modelId }]).then((success) => {
               if (success) setModelModal({ kind: "llm", entryId: modelId });
             });
           }

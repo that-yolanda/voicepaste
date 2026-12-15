@@ -8,7 +8,7 @@
 //! prompt templates, hotwords and usage statistics.
 //!
 //! ## Design
-//! - Runs before registry refresh and `ConfigManager::new`.
+//! - Runs before `ConfigManager::new`.
 //! - `.migration_state` guards only the one-time Electron import.
 //! - `config_version` guards independent, sequential config schema upgrades.
 //! - Conversion stays here; runtime services consume the converted format.

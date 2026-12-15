@@ -390,7 +390,8 @@ export function LlmModelConfigModal({
   /** Store the step a detection settled on, so the next request starts there. */
   const recordAutoStep = (step: string) => {
     const current = latest.current.entry;
-    if (!mounted.current || current.params?.reasoning_effort) return;
+    // A gateway of unknown dialect has no reasoning setting to keep a step.
+    if (!mounted.current || !showReasoning || current.params?.reasoning_effort) return;
     const params = withAutoReasoningStep(current.params, step);
     if (JSON.stringify(params) === JSON.stringify(current.params)) return;
     latest.current.onChange({ ...current, params });

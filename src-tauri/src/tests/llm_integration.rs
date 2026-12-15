@@ -2,13 +2,8 @@
 //!
 //! Run with: `cargo test --features llm-integration`
 //!
-//! Prerequisites:
-//!   Set environment variables for the provider you want to test:
-//!   - LLM_PROVIDER (e.g. "openai", "deepseek", "ollama")
-//!   - LLM_API_KEY (not needed for ollama)
-//!   - LLM_MODEL (optional, uses provider default if omitted)
-//!
-//! The `live_` tests exercise the reasoning fallback against one real model:
+//! The `live_` tests exercise the reasoning fallback against one real model.
+//! Each one returns early, as a pass, unless the variables it needs are set:
 //!   - LLM_PROVIDER: provider id (required), e.g. "qwen" or "openrouter"
 //!   - LLM_API_KEY: key for the provider (not needed for ollama)
 //!   - LLM_MODEL: request model id (required)
@@ -32,35 +27,6 @@ use crate::config::{
 use crate::errors::AppErrorCode;
 use crate::llm::{self, LlmPurpose, PolishOutcome};
 use crate::model::ModelRegistry;
-
-/// Read LLM config from environment variables.
-fn llm_config_from_env() -> Result<(String, String, String), String> {
-    let provider = env::var("LLM_PROVIDER").unwrap_or_else(|_| "ollama".to_string());
-    let api_key = env::var("LLM_API_KEY").unwrap_or_default();
-    let model = env::var("LLM_MODEL").unwrap_or_default();
-
-    if provider != "ollama" && api_key.is_empty() {
-        return Err("LLM_API_KEY not set".to_string());
-    }
-
-    Ok((provider, api_key, model))
-}
-
-#[test]
-fn test_llm_config_from_env() {
-    // This test verifies the env-reading helper itself.
-    // It should succeed with or without actual API keys.
-    match env::var("LLM_API_KEY") {
-        Ok(key) if !key.is_empty() => {
-            let (provider, api_key, _model) = llm_config_from_env().expect("Should parse env vars");
-            assert!(!provider.is_empty());
-            assert!(!api_key.is_empty());
-        }
-        _ => {
-            eprintln!("SKIP: LLM_API_KEY not set, skipping real API test");
-        }
-    }
-}
 
 /// A non-empty environment variable.
 fn var(name: &str) -> Option<String> {
@@ -160,9 +126,11 @@ fn stored_step(manager: &ConfigManager) -> Option<AutoReasoningStep> {
     .find_map(|params| params.auto_reasoning_effort)
 }
 
+/// A real polish in automatic mode, with the config `manager` has on disk.
 async fn polish(run: &LiveRun, manager: &ConfigManager) -> PolishOutcome {
+    let config = manager.load_config().unwrap();
     llm::polish_transcript(
-        &run.config,
+        &config,
         &[],
         Some("prompt-general"),
         &[],
@@ -175,8 +143,9 @@ async fn polish(run: &LiveRun, manager: &ConfigManager) -> PolishOutcome {
 
 /// A real polish in automatic mode. When `LLM_EXPECT_AUTO_STEP` is set the
 /// model is known to refuse "off": the polish must settle on that step and
-/// record it, and a restart must keep using it. Without the variable "off" is
-/// accepted and nothing may be recorded.
+/// record it, and a polish after a restart must go through with the recorded
+/// step read back from disk. Without the variable "off" is accepted and
+/// nothing may be recorded.
 #[tokio::test]
 async fn live_polish_runs_the_automatic_chain() {
     let Some(run) = live_run(None) else {
@@ -201,7 +170,9 @@ async fn live_polish_runs_the_automatic_chain() {
         ),
     }
 
-    // A fresh manager, as after a restart, keeps the recorded step.
+    // A fresh manager, as after a restart, works from the recorded step. That
+    // it is what the first request asks for is pinned by the wiremock tests of
+    // `call_llm`; here both requests end in the same reply.
     let restarted = ConfigManager::new(run.data.path(), run.resources.path());
     assert!(
         matches!(polish(&run, &restarted).await, PolishOutcome::Polished(_)),

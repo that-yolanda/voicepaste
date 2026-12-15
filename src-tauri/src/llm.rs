@@ -230,17 +230,6 @@ struct VisibleModel {
     params: Option<LlmModelParams>,
 }
 
-impl From<&VisibleModel> for ResolvedModel {
-    fn from(model: &VisibleModel) -> Self {
-        Self {
-            entry_id: model.id.clone(),
-            request_id: model.request_id.clone(),
-            model_id: model.model_id.clone(),
-            params: model.params.clone(),
-        }
-    }
-}
-
 /// Request model string for a registry preset (registry id → vendor string,
 /// e.g. doubao-seed-1-6 → doubao-seed-1-6-250615).
 fn preset_request_id(registry: &ModelRegistry, provider: &str, model_id: &str) -> Option<String> {
@@ -320,37 +309,6 @@ fn canonical_provider(provider: &str) -> &str {
     } else {
         provider
     }
-}
-
-/// The active model of a provider: which config entry it is, the string sent
-/// as `model`, and the entry's parameter overrides.
-struct ResolvedModel {
-    entry_id: String,
-    request_id: String,
-    model_id: Option<String>,
-    params: Option<LlmModelParams>,
-}
-
-/// Resolve the active model for a provider into its request string and
-/// per-model parameter overrides.
-///
-/// Use `llm.default_model` when it names a visible model, otherwise use the
-/// first visible model of the active provider.
-fn resolve_active_model(
-    config: &LlmConfig,
-    registry: &ModelRegistry,
-    provider: &str,
-) -> Result<ResolvedModel, AppError> {
-    let visible = visible_models(config, registry, provider);
-    if let Some(id) = config.default_model.as_deref() {
-        if let Some(found) = visible.iter().find(|v| v.id == id) {
-            return Ok(found.into());
-        }
-    }
-    visible
-        .first()
-        .map(Into::into)
-        .ok_or_else(|| llm_config_error(provider, "model"))
 }
 
 /// Validate that LLM configuration has the minimum required fields. The error
@@ -532,14 +490,15 @@ struct ResolvedLlm {
 /// falling back to the provider defaults for blank fields.
 fn resolve_endpoint(config: &LlmConfig, registry: &ModelRegistry) -> Result<ResolvedLlm, AppError> {
     let provider_id = canonical_provider(&config.provider);
-    let defaults = get_provider_defaults(provider_id);
 
-    let ResolvedModel {
-        entry_id,
-        request_id: model,
-        model_id,
-        params,
-    } = resolve_active_model(config, registry, provider_id)?;
+    // The active model is `llm.default_model` when it names a visible model,
+    // otherwise the first visible model of the provider.
+    let visible = visible_models(config, registry, provider_id);
+    let active = visible
+        .iter()
+        .find(|model| Some(model.id.as_str()) == config.default_model.as_deref())
+        .or(visible.first())
+        .ok_or_else(|| llm_config_error(provider_id, "model"))?;
 
     let provider_cfg = provider_config(config, provider_id);
     let custom_section_present = provider_id == "custom_openai" && config.custom_openai.is_some();
@@ -554,27 +513,23 @@ fn resolve_endpoint(config: &LlmConfig, registry: &ModelRegistry) -> Result<Reso
         .or_else(|| config.api_key.clone())
         .unwrap_or_default();
 
-    // The configured URL is the API base; the request path is appended below.
-    let base_url = if provider_url.trim().is_empty() {
-        if defaults.default_url.is_empty() {
-            return Err(llm_config_error(provider_id, "url"));
-        }
-        defaults.default_url.to_string()
-    } else {
-        provider_url.trim().trim_end_matches('/').to_string()
-    };
-
+    // The configured URL is the API base, else the provider's default; the
+    // request path is appended below.
+    let base_url = provider_base_url(provider_id, &provider_url);
+    if base_url.is_empty() {
+        return Err(llm_config_error(provider_id, "url"));
+    }
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
 
     Ok(ResolvedLlm {
         provider: provider_id.to_string(),
-        entry_id,
-        model_id,
-        base_url: provider_base_url(provider_id, &provider_url),
+        entry_id: active.id.clone(),
+        model_id: active.model_id.clone(),
+        base_url,
         url,
         api_key,
-        model,
-        params,
+        model: active.request_id.clone(),
+        params: active.params.clone(),
     })
 }
 
@@ -1694,11 +1649,11 @@ mod tests {
     fn every_provider_spells_every_step_in_its_own_dialect() {
         use ReasoningEffort::{Low, Medium, None as Off};
         use ReasoningStep::{Default, On, Tier};
-        // (provider, [(step, expected reasoning fields)]).
+        // (providers sharing a dialect, [(step, the reasoning fields sent)]).
         // "default" and every step a provider cannot express send nothing.
         let table = [
             (
-                "openai",
+                &["openai", "gemini", "ollama"][..],
                 vec![
                     (Tier(Off), json!({ "reasoning_effort": "none" })),
                     (Tier(Low), json!({ "reasoning_effort": "low" })),
@@ -1706,23 +1661,7 @@ mod tests {
                 ],
             ),
             (
-                "gemini",
-                vec![
-                    (Tier(Off), json!({ "reasoning_effort": "none" })),
-                    (Tier(Low), json!({ "reasoning_effort": "low" })),
-                    (Tier(Medium), json!({ "reasoning_effort": "medium" })),
-                ],
-            ),
-            (
-                "ollama",
-                vec![
-                    (Tier(Off), json!({ "reasoning_effort": "none" })),
-                    (Tier(Low), json!({ "reasoning_effort": "low" })),
-                    (Tier(Medium), json!({ "reasoning_effort": "medium" })),
-                ],
-            ),
-            (
-                "deepseek",
+                &["deepseek", "bytedance"][..],
                 vec![
                     (Tier(Off), json!({ "thinking": { "type": "disabled" } })),
                     (Tier(Low), json!({ "reasoning_effort": "low" })),
@@ -1730,15 +1669,7 @@ mod tests {
                 ],
             ),
             (
-                "bytedance",
-                vec![
-                    (Tier(Off), json!({ "thinking": { "type": "disabled" } })),
-                    (Tier(Low), json!({ "reasoning_effort": "low" })),
-                    (Tier(Medium), json!({ "reasoning_effort": "medium" })),
-                ],
-            ),
-            (
-                "qwen",
+                &["qwen"][..],
                 vec![
                     (Tier(Off), json!({ "enable_thinking": false })),
                     (
@@ -1752,7 +1683,7 @@ mod tests {
                 ],
             ),
             (
-                "openrouter",
+                &["openrouter"][..],
                 vec![
                     (Tier(Off), json!({ "reasoning": { "effort": "none" } })),
                     (Tier(Low), json!({ "reasoning": { "effort": "low" } })),
@@ -1761,7 +1692,7 @@ mod tests {
             ),
             // Switch-only: any tier above "off", and the "on" step, all enable.
             (
-                "siliconflow",
+                &["siliconflow"][..],
                 vec![
                     (Tier(Off), json!({ "enable_thinking": false })),
                     (Tier(Low), json!({ "enable_thinking": true })),
@@ -1771,28 +1702,30 @@ mod tests {
             ),
             // The compatibility layer ignores tiers: only "off" is expressible.
             (
-                "anthropic",
+                &["anthropic"][..],
                 vec![(Tier(Off), json!({ "thinking": { "type": "disabled" } }))],
             ),
-            ("custom_openai", vec![]),
+            (&["custom_openai"][..], vec![]),
         ];
         let every_step = [Tier(Off), Tier(Low), Tier(Medium), On, Default];
-        for (provider, spelled) in table {
-            for step in every_step {
-                let expected = spelled
-                    .iter()
-                    .find(|(candidate, _)| *candidate == step)
-                    .map(|(_, fields)| fields.clone())
-                    .unwrap_or_else(|| json!({}));
-                let body = build_request_body(provider, "new-model", "sys", "hi", None, step);
-                assert_eq!(
-                    reasoning_fields(&body),
-                    expected,
-                    "{provider}: {}",
-                    step.label()
-                );
-                // Sampling and output budget are independent of the reasoning step.
-                assert_eq!(body["max_tokens"], json!(LLM_MAX_TOKENS), "{provider}");
+        for (providers, spelled) in table {
+            for provider in providers {
+                for step in every_step {
+                    let expected = spelled
+                        .iter()
+                        .find(|(candidate, _)| *candidate == step)
+                        .map(|(_, fields)| fields.clone())
+                        .unwrap_or_else(|| json!({}));
+                    let body = build_request_body(provider, "new-model", "sys", "hi", None, step);
+                    assert_eq!(
+                        reasoning_fields(&body),
+                        expected,
+                        "{provider}: {}",
+                        step.label()
+                    );
+                    // Sampling and output budget are independent of the reasoning step.
+                    assert_eq!(body["max_tokens"], json!(LLM_MAX_TOKENS), "{provider}");
+                }
             }
         }
     }
@@ -1834,22 +1767,6 @@ mod tests {
             Some(Duration::from_millis(200))
         );
         assert_eq!(retry_backoff(1, Duration::ZERO), None);
-    }
-
-    #[test]
-    fn default_step_sends_nothing_on_any_provider() {
-        for provider in LLM_PROVIDERS.into_iter().chain(["custom_openai"]) {
-            let body = build_request_body(
-                provider,
-                "new-model",
-                "sys",
-                "hi",
-                None,
-                ReasoningStep::Default,
-            );
-            assert_eq!(reasoning_fields(&body), json!({}), "{provider}");
-            assert!(!ReasoningStep::Default.is_sent(provider));
-        }
     }
 
     #[test]
@@ -2234,18 +2151,8 @@ mod tests {
         use super::*;
         use crate::config::{AutoReasoningStep, ConfigManager, ReasoningEffort};
         use wiremock::{
-            matchers::{body_partial_json, method},
-            Mock, MockServer, ResponseTemplate,
+            matchers::body_partial_json, matchers::method, Mock, MockServer, ResponseTemplate,
         };
-
-        /// Matches request bodies that do not contain `text`.
-        struct Without(&'static str);
-
-        impl wiremock::Match for Without {
-            fn matches(&self, request: &wiremock::Request) -> bool {
-                !String::from_utf8_lossy(&request.body).contains(self.0)
-            }
-        }
 
         /// A successful completion carrying `text`.
         fn reply(text: &str) -> ResponseTemplate {
@@ -2257,6 +2164,38 @@ mod tests {
         /// HTTP 400 with the provider's explanation.
         fn refused(message: &str) -> ResponseTemplate {
             ResponseTemplate::new(400).set_body_json(json!({ "error": { "message": message } }))
+        }
+
+        /// Answer exactly `times` POSTs whose body carries `fields` with
+        /// `response`. An empty object stands for any request: mounted last, it
+        /// takes what the routes before it did not.
+        async fn on_body(
+            server: &MockServer,
+            fields: serde_json::Value,
+            response: ResponseTemplate,
+            times: u64,
+        ) {
+            Mock::given(method("POST"))
+                .and(body_partial_json(fields))
+                .respond_with(response)
+                .expect(times)
+                .mount(server)
+                .await;
+        }
+
+        /// Answer one POST at most, for a body that a later route answers too:
+        /// an exact expectation keeps matching once it is satisfied.
+        async fn on_body_at_most_once(
+            server: &MockServer,
+            fields: serde_json::Value,
+            response: ResponseTemplate,
+        ) {
+            Mock::given(method("POST"))
+                .and(body_partial_json(fields))
+                .respond_with(response)
+                .up_to_n_times(1)
+                .mount(server)
+                .await;
         }
 
         /// A config for `provider` whose only model is called at the mock server.
@@ -2290,155 +2229,118 @@ mod tests {
             call_llm(config, &empty_registry(), "hi", "polish", LlmPurpose::Test).await
         }
 
-        async fn request_bodies(server: &MockServer) -> Vec<serde_json::Value> {
+        /// Reasoning-related fields of every request the server received, in order.
+        async fn sent_reasoning(server: &MockServer) -> Vec<serde_json::Value> {
             server
                 .received_requests()
                 .await
                 .unwrap()
                 .iter()
-                .map(|request| serde_json::from_slice(&request.body).unwrap())
-                .collect()
-        }
-
-        /// Reasoning-related fields of each request the server received.
-        async fn sent_reasoning(server: &MockServer) -> Vec<serde_json::Value> {
-            request_bodies(server)
-                .await
-                .iter()
-                .map(reasoning_fields)
+                .map(|request| reasoning_fields(&serde_json::from_slice(&request.body).unwrap()))
                 .collect()
         }
 
         #[tokio::test]
-        async fn automatic_mode_steps_down_when_the_provider_refuses_off() {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(json!({"enable_thinking": false})))
-                .respond_with(refused(
-                    "The value of the enable_thinking parameter is restricted to True.",
-                ))
-                .expect(1)
-                .mount(&server)
-                .await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(
-                    json!({"enable_thinking": true, "reasoning_effort": "low"}),
-                ))
-                .respond_with(reply("ok"))
-                .expect(1)
-                .mount(&server)
-                .await;
+        async fn the_automatic_chain_walks_the_steps_of_its_provider() {
+            // (provider, saved step, [(what a request carries, how it is answered)],
+            // step the accepted request is reported as).
+            let off_qwen = json!({ "enable_thinking": false });
+            let low_qwen = json!({ "enable_thinking": true, "reasoning_effort": "low" });
+            let scenarios = [
+                // A tiered interface: "off" is refused, the lowest tier is taken.
+                (
+                    "qwen",
+                    None,
+                    vec![
+                        (off_qwen.clone(), refused("off is not allowed")),
+                        (low_qwen.clone(), reply("ok")),
+                    ],
+                    "low",
+                ),
+                // A tiered interface that refuses the lowest tier too: no parameter.
+                (
+                    "openrouter",
+                    None,
+                    vec![
+                        (
+                            json!({ "reasoning": { "effort": "none" } }),
+                            refused("reasoning is mandatory"),
+                        ),
+                        (
+                            json!({ "reasoning": { "effort": "low" } }),
+                            refused("no such tier"),
+                        ),
+                        (json!({}), reply("ok")),
+                    ],
+                    "default",
+                ),
+                // A switch-only interface: all it can do is turn reasoning on.
+                (
+                    "siliconflow",
+                    None,
+                    vec![
+                        (json!({ "enable_thinking": false }), refused("must be true")),
+                        (json!({ "enable_thinking": true }), reply("ok")),
+                    ],
+                    "on",
+                ),
+                // The compatibility layer ignores tiers: only "off" is expressible.
+                (
+                    "anthropic",
+                    None,
+                    vec![
+                        (
+                            json!({ "thinking": { "type": "disabled" } }),
+                            refused("not supported"),
+                        ),
+                        (json!({}), reply("ok")),
+                    ],
+                    "default",
+                ),
+                // A saved step is where the next request starts: "off" is not
+                // asked for again, and the chain only moves on from there.
+                (
+                    "qwen",
+                    Some(AutoReasoningStep::Low),
+                    vec![
+                        (low_qwen, refused("no longer a tier")),
+                        (json!({}), reply("ok")),
+                    ],
+                    "default",
+                ),
+                // A saved step this provider's chain cannot express counts as unset.
+                (
+                    "openai",
+                    Some(AutoReasoningStep::On),
+                    vec![(json!({ "reasoning_effort": "none" }), reply("ok"))],
+                    "none",
+                ),
+            ];
 
-            let reply = test_call(&server_config("qwen", &server, None))
-                .await
-                .unwrap();
+            for (provider, saved, routes, reported) in scenarios {
+                let server = MockServer::start().await;
+                for (fields, response) in &routes {
+                    on_body(&server, fields.clone(), response.clone(), 1).await;
+                }
+                let params = saved.map(|step| LlmModelParams {
+                    auto_reasoning_effort: Some(step),
+                    ..Default::default()
+                });
 
-            assert_eq!(reply.text, "ok");
-            assert_eq!(reply.reasoning_step, "low");
-            assert_eq!(
-                sent_reasoning(&server).await,
-                vec![
-                    json!({ "enable_thinking": false }),
-                    json!({ "enable_thinking": true, "reasoning_effort": "low" }),
-                ]
-            );
-        }
+                let answer = test_call(&server_config(provider, &server, params))
+                    .await
+                    .unwrap();
 
-        #[tokio::test]
-        async fn automatic_mode_omits_the_reasoning_parameter_when_low_is_refused_too() {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(json!({"reasoning": {"effort": "none"}})))
-                .respond_with(refused("Reasoning is mandatory for this endpoint"))
-                .expect(1)
-                .mount(&server)
-                .await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(json!({"reasoning": {"effort": "low"}})))
-                .respond_with(refused("Provider returned error"))
-                .expect(1)
-                .mount(&server)
-                .await;
-            Mock::given(method("POST"))
-                .and(Without("\"reasoning\""))
-                .respond_with(reply("ok"))
-                .expect(1)
-                .mount(&server)
-                .await;
-
-            let reply = test_call(&server_config("openrouter", &server, None))
-                .await
-                .unwrap();
-
-            assert_eq!(reply.reasoning_step, "default");
-            assert_eq!(
-                sent_reasoning(&server).await,
-                vec![
-                    json!({ "reasoning": { "effort": "none" } }),
-                    json!({ "reasoning": { "effort": "low" } }),
-                    json!({}),
-                ]
-            );
-        }
-
-        #[tokio::test]
-        async fn switch_only_provider_falls_back_to_on() {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(json!({"enable_thinking": false})))
-                .respond_with(refused("enable_thinking must be true"))
-                .expect(1)
-                .mount(&server)
-                .await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(json!({"enable_thinking": true})))
-                .respond_with(reply("ok"))
-                .expect(1)
-                .mount(&server)
-                .await;
-
-            let reply = test_call(&server_config("siliconflow", &server, None))
-                .await
-                .unwrap();
-
-            assert_eq!(reply.reasoning_step, "on");
-            assert_eq!(server.received_requests().await.unwrap().len(), 2);
-        }
-
-        #[tokio::test]
-        async fn anthropic_only_falls_back_to_no_parameter() {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(json!({"thinking": {"type": "disabled"}})))
-                .respond_with(refused(
-                    "thinking.type.disabled is not supported for this model",
-                ))
-                .expect(1)
-                .mount(&server)
-                .await;
-            Mock::given(method("POST"))
-                .and(Without("\"thinking\""))
-                .respond_with(reply("ok"))
-                .expect(1)
-                .mount(&server)
-                .await;
-
-            let reply = test_call(&server_config("anthropic", &server, None))
-                .await
-                .unwrap();
-
-            assert_eq!(reply.reasoning_step, "default");
-            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+                assert_eq!(answer.reasoning_step, reported, "{provider}");
+                let carried: Vec<_> = routes.iter().map(|(fields, _)| fields.clone()).collect();
+                assert_eq!(sent_reasoning(&server).await, carried, "{provider}");
+            }
         }
 
         #[tokio::test]
         async fn custom_gateway_never_sends_reasoning_and_never_falls_back() {
             let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .respond_with(refused("bad request"))
-                .expect(1)
-                .mount(&server)
-                .await;
+            on_body(&server, json!({}), refused("bad request"), 1).await;
 
             let error = test_call(&server_config("custom_openai", &server, None))
                 .await
@@ -2450,180 +2352,90 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn saved_step_skips_the_refused_request_and_only_moves_forward() {
-            let server = MockServer::start().await;
-            let saved = LlmModelParams {
-                auto_reasoning_effort: Some(AutoReasoningStep::Low),
-                ..Default::default()
-            };
-            Mock::given(method("POST"))
-                .and(body_partial_json(
-                    json!({"enable_thinking": true, "reasoning_effort": "low"}),
-                ))
-                .respond_with(refused("reasoning_effort must be one of: high, max"))
-                .up_to_n_times(1)
-                .mount(&server)
-                .await;
-            Mock::given(method("POST"))
-                .and(Without("\"enable_thinking\""))
-                .respond_with(reply("ok"))
-                .expect(1)
-                .mount(&server)
-                .await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(json!({"enable_thinking": false})))
-                .respond_with(reply("should not be asked for"))
-                .expect(0)
-                .mount(&server)
-                .await;
-
-            let reply = test_call(&server_config("qwen", &server, Some(saved)))
-                .await
-                .unwrap();
-
-            // Starts at the saved step and never goes back to the refused "off".
-            assert_eq!(reply.reasoning_step, "default");
-            assert_eq!(
-                sent_reasoning(&server).await,
-                vec![
-                    json!({ "enable_thinking": true, "reasoning_effort": "low" }),
-                    json!({}),
-                ]
-            );
-        }
-
-        #[tokio::test]
-        async fn saved_step_the_provider_chain_cannot_express_counts_as_unset() {
-            let server = MockServer::start().await;
-            // OpenAI's chain is off → low → default: it has no "on".
-            let saved = LlmModelParams {
-                auto_reasoning_effort: Some(AutoReasoningStep::On),
-                ..Default::default()
-            };
-            Mock::given(method("POST"))
-                .and(body_partial_json(json!({"reasoning_effort": "none"})))
-                .respond_with(reply("ok"))
-                .expect(1)
-                .mount(&server)
-                .await;
-
-            let reply = test_call(&server_config("openai", &server, Some(saved)))
-                .await
-                .unwrap();
-
-            assert_eq!(reply.reasoning_step, "none");
-        }
-
-        #[tokio::test]
         async fn transient_failure_repeats_the_same_request() {
             let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(json!({"enable_thinking": false})))
-                .respond_with(ResponseTemplate::new(500))
-                .up_to_n_times(1)
-                .mount(&server)
-                .await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(json!({"enable_thinking": false})))
-                .respond_with(reply("ok"))
-                .expect(1)
-                .mount(&server)
-                .await;
+            let off = json!({ "enable_thinking": false });
+            on_body_at_most_once(&server, off.clone(), ResponseTemplate::new(500)).await;
+            on_body(&server, off.clone(), reply("ok"), 1).await;
 
-            let reply = test_call(&server_config("qwen", &server, None))
+            let answer = test_call(&server_config("qwen", &server, None))
                 .await
                 .unwrap();
 
-            assert_eq!(reply.reasoning_step, "none");
-            assert_eq!(
-                sent_reasoning(&server).await,
-                vec![
-                    json!({ "enable_thinking": false }),
-                    json!({ "enable_thinking": false })
-                ]
-            );
+            assert_eq!(answer.reasoning_step, "none");
+            assert_eq!(sent_reasoning(&server).await, vec![off.clone(), off]);
         }
 
         #[tokio::test]
         async fn request_limit_stops_after_three_requests() {
+            // The route takes exactly three requests: a fourth would go unanswered.
             let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .respond_with(ResponseTemplate::new(500))
-                .mount(&server)
-                .await;
+            on_body(&server, json!({}), ResponseTemplate::new(500), 3).await;
 
             let error = test_call(&server_config("qwen", &server, None))
                 .await
                 .unwrap_err();
 
             assert_eq!(error.code, AppErrorCode::LlmServerError);
-            assert_eq!(server.received_requests().await.unwrap().len(), 3);
         }
 
         #[tokio::test]
         async fn manual_tier_refused_is_reported_without_fallback() {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(json!({"reasoning_effort": "low"})))
-                .respond_with(refused(
-                    "Unsupported value: 'reasoning_effort' does not support low",
-                ))
-                .expect(1)
-                .mount(&server)
+            // (provider, tier, what the request carries, tier named by the error)
+            for (provider, tier, carried, effort) in [
+                (
+                    "openai",
+                    ReasoningEffort::Low,
+                    json!({ "reasoning_effort": "low" }),
+                    "low",
+                ),
+                (
+                    "qwen",
+                    ReasoningEffort::None,
+                    json!({ "enable_thinking": false }),
+                    "none",
+                ),
+            ] {
+                let server = MockServer::start().await;
+                on_body(
+                    &server,
+                    carried,
+                    refused("Unsupported value: the tier is not accepted"),
+                    1,
+                )
                 .await;
 
-            let error = test_call(&server_config(
-                "openai",
-                &server,
-                manual(ReasoningEffort::Low),
-            ))
-            .await
-            .unwrap_err();
+                let error = test_call(&server_config(provider, &server, manual(tier)))
+                    .await
+                    .unwrap_err();
 
-            assert_eq!(error.code, AppErrorCode::LlmReasoningEffortRejected);
-            assert_eq!(error.params["effort"], "low");
-            // The provider's own wording rides along for the settings toast.
-            assert!(error
-                .detail
-                .as_deref()
-                .unwrap_or_default()
-                .contains("Unsupported value"));
-            assert_eq!(server.received_requests().await.unwrap().len(), 1);
-        }
-
-        #[tokio::test]
-        async fn manual_off_refused_names_the_off_tier() {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(json!({"enable_thinking": false})))
-                .respond_with(refused("enable_thinking is restricted to True"))
-                .expect(1)
-                .mount(&server)
-                .await;
-
-            let error = test_call(&server_config(
-                "qwen",
-                &server,
-                manual(ReasoningEffort::None),
-            ))
-            .await
-            .unwrap_err();
-
-            assert_eq!(error.code, AppErrorCode::LlmReasoningEffortRejected);
-            assert_eq!(error.params["effort"], "none");
+                assert_eq!(
+                    error.code,
+                    AppErrorCode::LlmReasoningEffortRejected,
+                    "{provider}"
+                );
+                assert_eq!(error.params["effort"], effort);
+                // The provider's own wording rides along for the settings toast.
+                assert!(error
+                    .detail
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("Unsupported value"));
+                // Sent as chosen: a refusal is neither retried nor stepped down.
+                assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            }
         }
 
         #[tokio::test]
         async fn manual_tier_with_a_missing_model_keeps_model_not_found() {
             let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(json!({"reasoning_effort": "low"})))
-                .respond_with(refused(
-                    "The model `x` does not exist or you do not have access to it.",
-                ))
-                .expect(1)
-                .mount(&server)
-                .await;
+            on_body(
+                &server,
+                json!({ "reasoning_effort": "low" }),
+                refused("The model `x` does not exist or you do not have access to it."),
+                1,
+            )
+            .await;
 
             let error = test_call(&server_config(
                 "openai",
@@ -2642,10 +2454,7 @@ mod tests {
             // The custom gateway never carries a reasoning parameter, so a
             // refusal there cannot be about the tier.
             let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .respond_with(refused("bad request"))
-                .mount(&server)
-                .await;
+            on_body(&server, json!({}), refused("bad request"), 1).await;
 
             let error = test_call(&server_config(
                 "custom_openai",
@@ -2710,20 +2519,21 @@ mod tests {
         #[tokio::test]
         async fn polish_records_the_settled_step_and_a_restart_reuses_it() {
             let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(json!({"enable_thinking": false})))
-                .respond_with(refused("enable_thinking is restricted to True"))
-                .up_to_n_times(1)
-                .mount(&server)
-                .await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(
-                    json!({"enable_thinking": true, "reasoning_effort": "low"}),
-                ))
-                .respond_with(reply("ok"))
-                .expect(2)
-                .mount(&server)
-                .await;
+            on_body(
+                &server,
+                json!({ "enable_thinking": false }),
+                refused("enable_thinking is restricted to True"),
+                1,
+            )
+            .await;
+            on_body(
+                &server,
+                json!({ "enable_thinking": true, "reasoning_effort": "low" }),
+                reply("ok"),
+                // Once per polish: the first one settles on "low", the next starts there.
+                2,
+            )
+            .await;
             let (data, resources, manager) = manager_with(&config_yaml(&server));
 
             assert!(
@@ -2754,12 +2564,7 @@ mod tests {
         #[tokio::test]
         async fn polish_success_on_off_records_nothing() {
             let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(json!({"enable_thinking": false})))
-                .respond_with(reply("ok"))
-                .expect(1)
-                .mount(&server)
-                .await;
+            on_body(&server, json!({ "enable_thinking": false }), reply("ok"), 1).await;
             let (data, _resources, manager) = manager_with(&config_yaml(&server));
 
             assert!(matches!(polish(&manager).await, PolishOutcome::Polished(_)));
@@ -2771,19 +2576,20 @@ mod tests {
         #[tokio::test]
         async fn settings_test_never_records_a_step() {
             let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(json!({"enable_thinking": false})))
-                .respond_with(refused("enable_thinking is restricted to True"))
-                .mount(&server)
-                .await;
-            Mock::given(method("POST"))
-                .and(body_partial_json(
-                    json!({"enable_thinking": true, "reasoning_effort": "low"}),
-                ))
-                .respond_with(reply("ok"))
-                .expect(1)
-                .mount(&server)
-                .await;
+            on_body(
+                &server,
+                json!({ "enable_thinking": false }),
+                refused("enable_thinking is restricted to True"),
+                1,
+            )
+            .await;
+            on_body(
+                &server,
+                json!({ "enable_thinking": true, "reasoning_effort": "low" }),
+                reply("ok"),
+                1,
+            )
+            .await;
             let (_data, _resources, manager) = manager_with(&config_yaml(&server));
 
             let config = manager.load_config().unwrap();

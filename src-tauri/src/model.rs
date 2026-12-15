@@ -675,12 +675,9 @@ mod tests {
     }
 
     // ── loading the registry ───────────────────────────────────────────────
-
-    /// An empty data dir and a resource dir without a registry, so the
-    /// embedded copy is what gets loaded.
-    fn dirs() -> (tempfile::TempDir, tempfile::TempDir) {
-        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap())
-    }
+    //
+    // `load_registry` takes no data directory, so a copy an older version left
+    // there cannot be read by construction; `migration` covers moving it.
 
     fn config_with_custom_models(custom_models: &str) -> AppConfig {
         let mut audio = std::collections::BTreeMap::new();
@@ -729,44 +726,6 @@ mod tests {
             added.default_config.as_ref().unwrap()["model"],
             "openai/whisper-large-v3"
         );
-    }
-
-    #[test]
-    fn loading_the_registry_leaves_the_data_directory_untouched() {
-        let (data, resources) = dirs();
-
-        load_registry(&AppConfig::default(), resources.path());
-
-        assert_eq!(fs::read_dir(data.path()).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn a_stale_copy_in_the_data_directory_is_ignored() {
-        // Older versions kept a copy of the registry in the data directory
-        // and only upgraded it when the bundled version number rose.
-        let (data, resources) = dirs();
-        let mut stale = bundled_registry(resources.path());
-        stale.models.retain(|model| model.id == "doubao-streaming");
-        stale.models.push(ModelEntry {
-            id: "openrouter-old".to_string(),
-            custom: true,
-            ..stale.models[0].clone()
-        });
-        fs::write(
-            data.path().join("registry.json"),
-            serde_json::to_string(&stale).unwrap(),
-        )
-        .unwrap();
-
-        let registry = load_registry(&AppConfig::default(), resources.path());
-
-        assert_eq!(registry.version, bundled_registry(resources.path()).version);
-        assert_eq!(
-            registry.models.len(),
-            bundled_registry(resources.path()).models.len()
-        );
-        // The old copy is left for the migration that moves its user-added models.
-        assert!(data.path().join("registry.json").exists());
     }
 
     #[test]

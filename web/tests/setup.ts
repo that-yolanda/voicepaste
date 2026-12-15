@@ -12,11 +12,6 @@ beforeEach(() => {
       disconnect() {}
     },
   );
-  // jsdom has no pointer capture; the slider asks the browser for it on every press.
-  Object.defineProperty(HTMLElement.prototype, "setPointerCapture", {
-    configurable: true,
-    value: vi.fn(),
-  });
 });
 
 // The suite asserts against rendered Chinese strings (~250 locators), so the
