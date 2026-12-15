@@ -6,22 +6,26 @@ The LLM module (`llm.rs`) provides AI-powered text polishing after ASR recogniti
 
 ## Provider System
 
-8 providers supported, each with pre-configured defaults:
+9 providers plus the custom OpenAI-compatible endpoint. A provider has a default
+URL and an authentication method; that is all that is configured per provider:
 
-| Provider | Default URL | Default Model | Auth Method |
-|----------|-------------|---------------|-------------|
-| `deepseek` | `https://api.deepseek.com/v1` | `deepseek-flash` | Bearer token |
-| `openai` | `https://api.openai.com/v1` | `gpt-6-luna` | Bearer token |
-| `anthropic` | `https://api.anthropic.com/v1` | `claude-haiku-5-5` | `x-api-key` + `anthropic-version` |
-| `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-3.5-flash-lite` | Query param `?key=` |
-| `openrouter` | `https://openrouter.ai/api/v1` | `openai/gpt-6-luna` | Bearer token |
-| `siliconflow` | `https://api.siliconflow.cn/v1` | `Qwen/Qwen3.5-4B` | Bearer token |
-| `ollama` | `http://localhost:11434/v1` | `qwen3.5:4b` | None (local) |
-| `openai_compatible` | _(user-configured)_ | _(user-configured)_ | Bearer token |
+| Provider | Default URL | Auth |
+|----------|-------------|------|
+| `bytedance` | `https://ark.cn-beijing.volces.com/api/v3` | Bearer token |
+| `qwen` | `https://maas.qianwenaiapi.com/compatible-mode/v1` | Bearer token |
+| `deepseek` | `https://api.deepseek.com/v1` | Bearer token |
+| `openai` | `https://api.openai.com/v1` | Bearer token |
+| `anthropic` | `https://api.anthropic.com/v1` | `x-api-key` + `anthropic-version` |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | Query param `?key=` |
+| `openrouter` | `https://openrouter.ai/api/v1` | Bearer token |
+| `siliconflow` | `https://api.siliconflow.cn/v1` | Bearer token |
+| `ollama` | `http://localhost:11434/v1` | None (local) |
+| `custom_openai` | user-configured, required | Bearer token |
 
-Defaults favor low-cost translation and transcript polishing. Saved model names take
-priority and are not automatically migrated. Ollama users must first download the
-default model with `ollama pull qwen3.5:4b`.
+No provider ships a default model. A provider's models are the entries of its
+`models` list in `config.yaml`, which the user adds from the provider's model
+list in settings; `llm.default_model` names the active one and an unset value
+means the first entry.
 
 Sampling parameters that a few models reject are still special-cased in
 `build_request_body`: GPT-6 Luna (OpenAI and OpenRouter), Claude Haiku 5.5, and
@@ -37,10 +41,16 @@ References: [OpenAI](https://developers.openai.com/api/docs/models/gpt-6-luna),
 ## Reasoning Strategy
 
 Polishing wants the least reasoning a model allows: reasoning slows the reply
-and can spend the whole output budget. The app keeps no table of what each
-model supports. It asks for "off" and steps down only when the provider
-refuses, then remembers the answer per model. Only the request dialect is
-provider-specific, so a new model from a known provider needs no change.
+and can spend the whole output budget. The order is fixed: ask for "off", then
+for `low`, then send no reasoning parameter and let the model use its default.
+A user who wants a specific tier picks it in manual mode.
+
+The app keeps no table of what each model supports. In automatic mode it asks
+for "off" and steps down only when the provider refuses, then remembers the
+answer per model. The settings page settles the step once when a model is
+added: from OpenRouter's catalog when it describes the model, with one request
+otherwise. Only the request dialect and that catalog rule are provider-specific,
+so a new model from a known provider needs no change.
 
 ### Per-model settings (`llm.<provider>.models[].params`)
 
@@ -96,6 +106,10 @@ cannot express sends nothing (`ReasoningStep::is_sent`).
 - Every request counts against the same limit: at most 3 per call, 45 seconds
   each, 90 seconds per polish and 45 seconds per settings test.
 - The automatic mode starts at the recorded step, and only moves forward from it.
+- When the budget runs out, or the last step is refused, the polish fails with
+  the last error. There is no separate wait limit: the recording then keeps the
+  text, the main hotkey retries, and Enter, or doing nothing for five seconds,
+  pastes the raw text. ESC discards it.
 - `finish_reason: "length"` is a failure (`llm.output_truncated`, or
   `llm.reasoning_truncated` when nothing was written), so a half-finished
   polish is never pasted.
@@ -143,26 +157,25 @@ field.
 - The page stores the step only when it is `low`, `on` or `default`. "Off" needs
   no step: it is where the chain starts anyway.
 - A test in automatic mode is a detection too, and its result is stored the
-  same way. Editing the model ID of a saved model drops the old step and detects
-  the new model once the field is left. Clearing the field goes back to the
-  model the entry names by itself.
+  same way. In automatic mode, editing the model ID of a saved model drops the
+  old step and detects the new model once the field is left. Clearing the field
+  goes back to the model the entry names by itself.
 - Models added before this existed are not detected in bulk. Their step is
   found by a test in automatic mode or by the first polish.
-- A recorded step is where the next request starts, and only a refusal moves it
-  down. To probe again from "off", switch to manual and back to automatic.
 
 ### Known limits
 
-- In automatic mode any 400/422 steps down, so an unrelated 400 followed by a
-  lucky "low" is remembered until the user picks a tier and returns to automatic.
+- A recorded step only ever moves down. Any 400/422 in automatic mode counts as
+  a refusal, so an unrelated 400 followed by a lucky "low" is remembered, and
+  so is a step that now asks for more reasoning than the model needs (a
+  provider that learned to switch reasoning off, or a catalog answer that was
+  too high). A test that finds "off" cannot clear it, and neither can reset
+  when there is no manual tier. To probe again from "off", pick a tier and
+  return to automatic.
 - A model that accepts "off" and keeps thinking is not detected.
 - The recorded step does not know the endpoint. A URL edited by hand keeps the
-  old step until the provider refuses it.
-- A recorded step is only ever moved down by a refusal. One that asks for more
-  reasoning than the model needs now (a provider that learned to switch
-  reasoning off, or a catalog answer that was too high) stays until the user
-  switches to manual and back to automatic. A test that finds "off" cannot
-  clear it either, and neither can reset when there is no manual tier.
+  old step until the provider refuses it; a URL changed in settings drops that
+  provider's recorded steps.
 - The catalog can be wrong about a model (`mistralai/mistral-large-4-0` in the
   table below). A step taken from it is corrected by the first polish, which
   steps down when the provider refuses; the field shows the catalog's answer
@@ -183,9 +196,8 @@ field.
 | The limits | `LLM_REQUEST_TIMEOUT`, `LLM_TOTAL_BUDGET`, `LLM_TEST_BUDGET`, `LLM_MAX_REQUESTS` |
 | What the settings page stores from a detection, or how it reads the catalog | `withAutoReasoningStep` and `catalogAutoStep` in `web/src/settings/lib/providers.ts` |
 | When the settings page detects a step | `LlmModelConfigModal` in `web/src/settings/components/models/ModelConfigModal.tsx`; the ten-second cap is `DETECTION_TIMEOUT_MS` in `ModelTest.tsx` |
-| Which saves may carry a recorded step | `withoutAutoReasoningSteps` in `web/src/settings/lib/providers.ts`, and `preserve_auto_reasoning` in `config.rs` |
+| Which saves may carry a recorded step, and what makes one stale | `preserve_auto_reasoning` in `config.rs`; `withoutAutoReasoningSteps` in `web/src/settings/lib/providers.ts` |
 | When a polish records a step | `remember_auto_reasoning` in `config.rs` |
-| What makes a recorded step stale | `preserve_auto_reasoning` in `config.rs` |
 
 ## Verifying the Reasoning Fallback
 
@@ -218,25 +230,28 @@ Release retests cover the recommended models and the known odd cases only:
 
 ## Configuration Layering
 
-Each provider has two levels of configuration that merge at runtime:
+The URL and the API key have two levels of configuration that merge at runtime:
 
-```
-LlmConfig
-├── provider: "deepseek"              # Active provider ID
-├── url: "..."                        # Top-level fallback URL
-├── api_key: "..."                    # Top-level fallback API key
-├── model: "..."                      # Top-level fallback model
-└── deepseek:                         # Provider-specific (takes priority)
-│   ├── url: ""
-│   ├── api_key: ""
-│   └── model: ""
-├── openai: { ... }
-├── anthropic: { ... }
-└── ...
+```yaml
+llm:
+  provider: deepseek          # Active provider; unset means bytedance
+  default_model: my-model     # Active model within it; unset means the first of its list
+  url: "..."                  # Top-level fallback URL
+  api_key: "..."              # Top-level fallback API key
+  deepseek:                   # Provider-specific (takes priority)
+    url: ""
+    api_key: ""
+    models:
+      - id: my-model          # Requested as `id`; `model_id` overrides it
+        params: { temperature: 0.3 }
 ```
 
 **Resolution rule**: provider-specific field → top-level field → provider default.  
 Empty strings count as "not set" and fall through to the next level.
+
+Models are not layered: a provider's `models` list is the whole truth, removals
+included, and the bundled registry holds no LLM presets. `openai_compatible` is
+still read as the former name of the custom endpoint and of its section.
 
 ## Text Polishing Flow
 
@@ -262,9 +277,10 @@ sequenceDiagram
         LLM-->>SM: Polished(text)
     end
 
-    alt LLM call failed
+    alt LLM call failed, budget included
         LLM-->>SM: Failed(error)
-        SM->>SM: Fallback to raw ASR text + warning hint
+        SM->>SM: Hold the text and show why, for a 5s decision window
+        Note over SM: Main hotkey retries · Enter or the timeout pastes the raw text · ESC discards
     end
 
     SM->>SM: clipboard.write_text(final_text)
@@ -284,7 +300,8 @@ Before recording starts with a prompt-specific hotkey, `validate_llm_config()` c
 - A non-empty URL (explicit or provider default)
 - A non-empty API key (except Ollama)
 
-If validation fails, the user sees a Chinese error message in the overlay and recording does not start.
+If validation fails, the overlay shows the error in the interface language and
+recording does not start.
 
 ### Hotword LLM Mode
 
@@ -305,7 +322,6 @@ Controls whether hotwords are appended to the LLM system prompt (useful when the
    ```rust
    "new_provider" => ProviderDefaults {
        default_url: "https://api.newprovider.com/v1",
-       default_model: "their-best-model",
    },
    ```
 
@@ -321,8 +337,9 @@ Controls whether hotwords are appended to the LLM system prompt (useful when the
 
 5. **Add auth logic** in `send_request()` if the provider uses non-standard authentication.
 
-6. **Registry data**: add a provider entry (`credentials.llm` field declarations +
-   `default_llm_url`) and its preset LLM models to the repository-root
-   `registry.json` — bundled data with no user copy — and the settings
-   UI (Model Services) picks them up without frontend code changes. Only a
-   provider with non-standard auth needs code (step 5).
+6. **Registry data**: add a provider entry to the repository-root
+   `registry.json` — bundled data with no user copy. Its `credentials.llm`
+   fields decide what the settings page asks for, and `default_llm_url` is
+   shown as the URL placeholder. Preset LLM models are optional; no bundled
+   provider has any, so models come from the user's list. Only a provider with
+   non-standard auth needs code (step 5).

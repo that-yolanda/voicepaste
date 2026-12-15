@@ -40,14 +40,9 @@ manual conversion to a supported API base URL; the upgrade does not silently
 change their meaning. Backups contain the same credentials as the config and
 must stay out of commits and public diagnostics.
 
-After the schema upgrade, the same entry point moves ASR models the user added from
-the online catalog out of the `registry.json` copy that earlier versions kept in the
-data directory and into `audio.custom_models` in `config.yaml`, then renames that copy
-to `registry.legacy.json` (a later copy becomes `registry.legacy.1.json`; earlier ones
-are kept). The registry itself is no longer copied to the data
-directory. This step is driven by the presence of the old file rather than by
-`config_version`: it repeats after a failure on the next launch and never stops
-startup. Details are in
+The same entry point then retires the `registry.json` copy that earlier
+versions kept in the data directory and moves the models the user added from
+the catalog into `config.yaml`. How that works is in
 [Configuration System](configuration.md#one-time-migration-from-the-old-user-copy).
 
 Retest both upgrade paths on a release build before publishing:
@@ -110,14 +105,11 @@ Tests live under `web/tests/`, organized by module:
 
 ```
 web/tests/
-├── bridge/
-│   ├── overlay.test.ts
-│   └── settings.test.ts
-└── lib/
-    ├── format.test.ts
-    ├── hotkey.test.ts
-    ├── hotwords.test.ts
-    └── model.test.ts
+├── bridge/       # IPC wrappers (overlay, settings)
+├── components/   # React components and pages
+├── i18n/         # error rendering
+├── lib/          # pure functions (format, hotkey, hotwords, providers, …)
+└── overlay/      # the Windows overlay app
 ```
 
 **Conventions:**

@@ -38,7 +38,7 @@ pnpm lint:ci            # CI strict mode (read-only)
 | ASR Engine System | [asr-engine.md](asr-engine.md) | Trait design, Doubao and ElevenLabs WebSocket integrations, sherpa-onnx architecture, VAD, adding models |
 | Frontend & IPC | [frontend-ipc.md](frontend-ipc.md) | React component tree, IPC bridge, event system, audio capture, overlay window, paste |
 | Configuration System | [configuration.md](configuration.md) | ConfigManager, config.yaml structure, model registry, hotwords, prompts |
-| LLM Text Polishing | [llm-integration.md](llm-integration.md) | Provider system (9 providers plus custom OpenAI-compatible endpoints), configuration layering, polishing flow |
+| LLM Text Polishing | [llm-integration.md](llm-integration.md) | Provider system (9 providers plus custom OpenAI-compatible endpoints), reasoning strategy, configuration layering, polishing flow |
 | Global Hotkey | [hotkey-system.md](hotkey-system.md) | keytap integration, toggle/hold modes, per-prompt hotkeys, frontend recording |
 | Testing & Release | [testing-and-release.md](testing-and-release.md) | Test strategy, conventions, build pipeline, signing, update channels, release workflow |
 
@@ -75,7 +75,7 @@ voicepaste/
 │   │   ├── paste.rs     #   Clipboard write + simulated paste
 │   │   ├── sound.rs     #   Sound playback (rodio)
 │   │   ├── config.rs    #   Config loading, prompts & YAML handling
-│   │   ├── migration.rs #   One-time 1.x → 2.x config migration
+│   │   ├── migration.rs #   One-time migrations: 1.x → 2.x config schema, old registry copy
 │   │   ├── platform.rs  #   macOS Dock visibility + app activation + settings window
 │   │   ├── commands.rs  #   Tauri IPC command handlers
 │   │   ├── updater.rs   #   Auto-update check & download/install
@@ -97,8 +97,9 @@ voicepaste/
 │   │   ├── overlay/     #     Overlay React app (index.tsx + state/layout hooks)
 │   │   ├── settings/    #     Settings React app (components/, pages/, lib/, types/)
 │   │   └── styles/      #     Shared CSS (app.css)
-│   └── tests/           #   Frontend unit tests (Vitest, organized as bridge/ + lib/)
+│   └── tests/           #   Frontend unit tests (Vitest, by area: bridge/ components/ i18n/ lib/ overlay/)
 ├── schemas/             #   JSON Schema files (hotwords, prompts, registry)
+├── registry.json        #   Bundled model registry (shipped as is, never copied to the app data directory)
 ├── docs/                #   Documentation
 ├── build/               #   Intermediate build artifacts (gitignored)
 ├── dist/                #   Final distribution artifacts (gitignored)

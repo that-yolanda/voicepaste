@@ -72,7 +72,16 @@ Layer 3 wins over Layer 2, which wins over Layer 1. Keys not present in a higher
 
 ```json
 {
-  "version": 13,
+  "version": …,                                   // descriptive only, see ModelRegistry below
+  "updated_at": …,
+  "providers": [
+    {
+      "id": "openrouter",                          // what the settings page shows for a provider
+      "capabilities": ["asr", "llm"],
+      "default_llm_url": "https://openrouter.ai/api/v1",
+      "credentials": { "llm": { "fields": [{ "key": "url" }, { "key": "api_key", "type": "password" }] } }
+    }
+  ],
   "defaults": {
     "asr": { "rate": 16000, "channel": 1, … },    // shared across all ASR models
     "vad": { "threshold": 0.5, … }                 // VAD-specific shared defaults
@@ -101,8 +110,8 @@ A `registry.json` left in the app data directory by an older version is not read
 To add a new config parameter (e.g., `enable_new_feature`):
 
 1. **`registry.json`**: Add the default value to `defaults.asr` (if shared across models) or to the specific model's `default_config` (if model-specific).
-2. **`web/src/lib/model.ts`**: Add an entry to `FIELD_META` with the field label, control type, and options.
-3. **`web/src/types/models.ts`**: Update TypeScript types if needed.
+2. **`web/src/settings/lib/model.ts`**: Add an entry to `FIELD_META` with the field label, control type, and options.
+3. **`web/src/settings/types/models.ts`**: Update TypeScript types if needed.
 4. **Rust consumer** (if the parameter is used by the backend): Read the value from the merged config JSON:
    - For doubao: add the field to `RequestConfig` / `DoubaoStreamingConfig`.
    - For sherpa-onnx: add a `json_*()` call in the model-specific builder (e.g., `online.rs`, `sense_voice.rs`).
@@ -158,11 +167,12 @@ Per-model configs are keyed by model ID (matching `registry.json`). Each model c
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `provider` | string | `"deepseek"` | Active provider |
-| `url` | string | `""` | Top-level fallback URL |
-| `api_key` | string | `""` | Top-level fallback API key |
-| `model` | string | `""` | Top-level fallback model |
-| `<provider>` | object | — | Provider-specific overrides (bytedance, qwen, deepseek, openai, anthropic, gemini, openrouter, siliconflow, ollama, openai_compatible) |
+| `provider` | string | `"bytedance"` | Active provider |
+| `default_model` | string | — | Active model within that provider; unset means the first of its `models` list |
+| `url` | string | `""` | Top-level fallback URL, used when the provider section leaves `url` blank |
+| `api_key` | string | `""` | Top-level fallback API key, used the same way |
+| `<provider>` | object | — | One section per provider, holding `url`, `api_key` and `models` (bytedance, qwen, deepseek, openai, anthropic, gemini, openrouter, siliconflow, ollama, custom_openai) |
+| `<provider>.models` | list | — | The provider's models, each `{id, name?, model_id?, params?}`. The list is the whole truth, removals included. `params.reasoning_effort` and `params.auto_reasoning_effort` are described under [Reasoning Strategy](llm-integration.md#reasoning-strategy) |
 
 Configuration layering: provider-specific fields override top-level fields. See [llm-integration.md](llm-integration.md) for details.
 
@@ -182,35 +192,36 @@ Callers that only need built-in entries (local models, VAD, punctuation, downloa
 ### ModelEntry Structure
 
 ```
-ModelEntry
+ModelEntry (one item of `models`)
 ├── id: "model-unique-id"
+├── provider: "bytedance" | "qwen" | "local_asr" | …
 ├── type: "online" | "offline"
 ├── category: "asr" | "vad" | "punctuation"
-├── engine: "volcengine" | "sherpa-onnx"
-├── name: "Display Name"
-├── description: "..."
+├── engine: "volcengine" | "elevenlabs" | "qwen-asr" | "sherpa-onnx"
+├── name / name_en, description / description_en
 ├── languages: ["zh", "en"]
 ├── capabilities:
 │   ├── streaming: bool
 │   ├── hotwords: bool
 │   ├── punctuation: bool
 │   └── itn: bool
-├── languages: ["zh", "en"]
 ├── [online only] requires_config: ["url", "app_id", ...]
 ├── [offline only] architecture: "transducer" | "sense_voice" | ...
 ├── [offline only] download_url: "https://..."
 ├── [offline only] file_size: 100 (MB)
 ├── [offline only] mem_size: 200 (MB)
 ├── [offline only] model_files: { "model": "model.onnx", ... }
-└── [offline only] default_config: { "num_threads": 4, ... }
+└── default_config: { "num_threads": 4, ... }      // model defaults, Layer 2 above
 ```
+
+`custom: true` marks a model the user added; no bundled entry has it, and `load_registry` sets it when it builds those entries.
 
 ### Model Resolution
 
 When `audio.provider` is set to a model ID, the engine:
 1. Loads the registry: bundled data plus the user-added models from `config.yaml`
 2. Finds the entry matching the ID
-3. Reads `entry.engine` to choose Doubao, ElevenLabs or sherpa-onnx
+3. Reads `entry.engine` to choose the engine: Volcengine (Doubao), ElevenLabs, Qwen ASR or sherpa-onnx
 4. For sherpa-onnx: reads `entry.architecture` and `entry.capabilities.streaming` to dispatch to the correct recognizer builder
 
 ### User-Added ASR Models
@@ -228,7 +239,7 @@ audio:
 ```
 
 - `ConfigManager::save_new_asr_model` writes the definition, the initial overrides and, when asked, the selection in one write. It refuses an id already owned by a built-in or another user-added model.
-- `ConfigManager::remove_custom_asr_model` removes the definition only; the overrides under `audio.<id>` stay. They apply again when the model is added back without new settings. Adding it back with a language or a temperature replaces them, as it would for a new model. Removing a provider does not touch the definitions either.
+- `ConfigManager::remove_custom_asr_model` removes the definition and, in the same write, the selection when the model was the active one. The overrides under `audio.<id>` stay. They apply again when the model is added back without new settings. Adding it back with a language or a temperature replaces them, as it would for a new model. Removing a provider does not touch the definitions either.
 - `load_registry` turns each definition back into a registry entry with `ModelEntry::from_custom`, so the settings UI, model resolution and model tests see user-added models like built-in ones. Everything but `id`, `name` and `model` comes from the catalog template `asr::openrouter::custom_entry`.
 - The `id` is kept verbatim wherever it is handled: the recording flow dispatches OpenRouter models on the `openrouter-` prefix of the id, and overrides and the selection are keyed by it.
 
