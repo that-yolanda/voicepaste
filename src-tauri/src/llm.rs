@@ -708,7 +708,6 @@ fn build_request_body(
     }
     if openai_luna
         || (provider_id == "openrouter" && model.starts_with("openai/gpt-6-luna"))
-        || (provider_id == "anthropic" && model.starts_with("claude-haiku-5-5"))
         || (provider_id == "gemini" && model.starts_with("gemini-3.5-flash-lite"))
     {
         body.as_object_mut().unwrap().remove("temperature");
@@ -733,6 +732,15 @@ fn build_request_body(
         if let Some(top_p) = params.top_p {
             body["top_p"] = json!(top_p);
         }
+    }
+
+    // Claude 4.7 and later refuse a `temperature` below 1 and a `top_p` other
+    // than 0.99, and only a table of models would tell them from the rest:
+    // Anthropic gets neither, whatever the entry asks for.
+    if provider_id == "anthropic" {
+        let body = body.as_object_mut().unwrap();
+        body.remove("temperature");
+        body.remove("top_p");
     }
 
     body
@@ -1649,11 +1657,28 @@ mod tests {
     }
 
     #[test]
-    fn haiku_requests_disable_thinking_and_omit_rejected_temperature() {
-        let body = build_request_body("anthropic", "claude-haiku-5-5", "sys", "hi", None, off());
-        assert_eq!(body["thinking"]["type"], json!("disabled"));
-        assert!(body.get("temperature").is_none());
-        assert_eq!(body["messages"][0]["content"], json!("sys"));
+    fn anthropic_models_send_neither_temperature_nor_top_p() {
+        // Claude 4.7 and later refuse both; older ones only lose a default.
+        for model in ["claude-sonnet-4-5", "claude-haiku-5-5", "claude-opus-5-5"] {
+            let body = build_request_body("anthropic", model, "sys", "hi", None, off());
+            assert_eq!(body["thinking"]["type"], json!("disabled"), "{model}");
+            assert!(body.get("temperature").is_none(), "{model}");
+            assert!(body.get("top_p").is_none(), "{model}");
+            assert_eq!(body["messages"][0]["content"], json!("sys"), "{model}");
+
+            // Not even when the entry asks for them.
+            let params = LlmModelParams {
+                temperature: Some(0.7),
+                max_tokens: Some(1024),
+                top_p: Some(0.9),
+                ..Default::default()
+            };
+            let body = build_request_body("anthropic", model, "sys", "hi", Some(&params), off());
+            assert!(body.get("temperature").is_none(), "{model}");
+            assert!(body.get("top_p").is_none(), "{model}");
+            // The output budget is not a sampling parameter.
+            assert_eq!(body["max_tokens"], json!(1024), "{model}");
+        }
     }
 
     #[test]

@@ -28,13 +28,17 @@ list in settings; `llm.default_model` names the active one and an unset value
 means the first entry.
 
 Sampling parameters that a few models reject are still special-cased in
-`build_request_body`: GPT-6 Luna (OpenAI and OpenRouter), Claude Haiku 5.5, and
-Gemini 3.5 Flash-Lite omit `temperature`, and OpenAI's Luna uses
-`max_completion_tokens`.
+`build_request_body`: GPT-6 Luna (OpenAI and OpenRouter) and Gemini 3.5
+Flash-Lite omit `temperature`, and OpenAI's Luna uses `max_completion_tokens`.
+Anthropic models send neither `temperature` nor `top_p`, the entry's values
+included: Claude 4.7 and later refuse both, and only a table of models would
+tell them from the rest. The settings page hides the two fields for Anthropic;
+one written into `config.yaml` by hand is ignored.
 
 References: [OpenAI](https://developers.openai.com/api/docs/models/gpt-6-luna),
 [OpenRouter](https://openrouter.ai/openai/gpt-6-luna),
 [Claude thinking](https://platform.claude.com/docs/en/build-with-claude/thinking),
+[Claude OpenAI SDK compatibility](https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk),
 [SiliconFlow](https://api-docs.siliconflow.cn/docs/api/chat-completions-post),
 [Gemini](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite).
 
@@ -212,6 +216,7 @@ field.
 | A provider gains or loses a tier or an "on" form | `automatic_chain`, `ReasoningStep::is_sent` and `as_sent`, `automatic_chain_only_offers_what_the_provider_can_express` |
 | Another provider gets a built-in dialect | `LLM_PROVIDERS`, `provider_config`, the two rows above |
 | The limits | `LLM_REQUEST_TIMEOUT`, `LLM_TOTAL_BUDGET`, `LLM_TEST_BUDGET`, `LLM_MAX_REQUESTS` |
+| A provider starts or stops taking a sampling parameter | The end of `build_request_body`, and `REFUSED_PARAMS` in `web/src/settings/components/models/ModelConfigModal.tsx` |
 | How the settings page reads the catalog | `catalogAutoStep` in `web/src/settings/lib/providers.ts` |
 | When the settings page detects a step | `LlmModelConfigModal` in `web/src/settings/components/models/ModelConfigModal.tsx`; the ten-second cap is `DETECTION_TIMEOUT_MS` in `ModelTest.tsx` |
 | What makes a recorded step stale, and what a save may carry | `preserve_auto_reasoning` in `config.rs` |

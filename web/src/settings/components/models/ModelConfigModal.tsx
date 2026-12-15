@@ -253,8 +253,10 @@ export function AsrModelConfigModal({
    LLM modelModal
    ====================================================================== */
 
+type ParamKey = "temperature" | "max_tokens" | "top_p";
+
 const PARAM_FIELDS: {
-  key: "temperature" | "max_tokens" | "top_p";
+  key: ParamKey;
   label: string;
   min: number;
   max: number;
@@ -287,6 +289,15 @@ const PARAM_FIELDS: {
 const TIERLESS_PROVIDERS: Record<string, "switch_only" | "off_only"> = {
   siliconflow: "switch_only",
   anthropic: "off_only",
+};
+
+/**
+ * Parameters a provider's interface cannot take, so the dialog does not offer
+ * them: current Claude models refuse both. The backend leaves them out of the
+ * request whatever the entry says.
+ */
+const REFUSED_PARAMS: Record<string, ParamKey[]> = {
+  anthropic: ["temperature", "top_p"],
 };
 
 /** What `work` resolves to, or undefined when it has not resolved by `deadline`. */
@@ -429,6 +440,9 @@ export function LlmModelConfigModal({
   const test = useModelTest(testTarget, recordAutoStep);
 
   const tierless = TIERLESS_PROVIDERS[providerId];
+  const paramFields = PARAM_FIELDS.filter(
+    (field) => !REFUSED_PARAMS[providerId]?.includes(field.key),
+  );
   const manualTier = entry.params?.reasoning_effort;
   // Automatic mode names what the next request asks for: the recorded step,
   // else the step a request has just settled on, else "off", where the
@@ -704,7 +718,7 @@ export function LlmModelConfigModal({
             }
           />
         )}
-        {PARAM_FIELDS.map((field) => (
+        {paramFields.map((field) => (
           <SectionItem
             key={field.key}
             title={t(field.label)}

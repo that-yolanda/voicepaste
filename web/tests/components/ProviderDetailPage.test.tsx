@@ -1091,6 +1091,21 @@ test.each([
   expect((await screen.findByRole("tooltip")).textContent).toContain(words);
 });
 
+test.each([
+  // Current Claude models refuse both sampling parameters.
+  ["anthropic", ["最大输出长度"]],
+  ["bytedance", ["温度", "最大输出长度", "Top P"]],
+])("%s offers only the parameters its interface takes", async (id, names) => {
+  const provider = providers.find((p) => p.id === id) as RegistryProvider;
+  const dialog = openSavedLlmModel(detail(provider), undefined, provider);
+
+  expect(
+    dialog()
+      .getAllByRole("spinbutton")
+      .map((field) => field.getAttribute("aria-label")),
+  ).toEqual(names);
+});
+
 test("a custom gateway has no reasoning row, so its test records no step", async () => {
   const gateway = providers.find((p) => p.id === "custom_openai") as RegistryProvider;
   mocks.testModel.mockResolvedValue({
