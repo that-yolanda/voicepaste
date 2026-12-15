@@ -1,6 +1,11 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
-import type { ConfigPayload, SettingsData } from "@/settings/bridge";
-import { getData, onWindowFocus, saveConfigObject } from "@/settings/bridge";
+import {
+  type ConfigPayload,
+  getData,
+  onWindowFocus,
+  type SettingsData,
+  saveConfigObject,
+} from "@/settings/bridge";
 import { clonePlain } from "@/settings/lib/clone";
 import type { ParsedConfig } from "@/settings/types/config";
 
@@ -10,6 +15,11 @@ interface SettingsContextValue {
   loading: boolean;
   error: boolean;
   scheduleSave: (updates: Partial<ConfigPayload>) => Promise<void>;
+  /**
+   * Saves the whole config as `build` makes it from the latest loaded one, for
+   * a change a merge cannot say, such as a removal.
+   */
+  replaceConfig: (build: (latest: ConfigPayload) => ConfigPayload) => Promise<void>;
   refresh: () => Promise<void>;
 }
 
@@ -48,9 +58,9 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const configRef = useRef<ConfigPayload | null>(null);
-  // Serialize saves so rapid successive edits (e.g. toggling several options)
-  // never drop an update: each save waits for the previous load to refresh
-  // configRef before merging the next patch.
+  // Saves run one at a time, and each is built from the config the one before
+  // it loaded. Two edits made in quick succession would otherwise both be
+  // built from the same screen, and the later save would drop the earlier edit.
   const saveChainRef = useRef<Promise<void>>(Promise.resolve());
 
   const load = useCallback(async () => {
@@ -89,21 +99,28 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     [refresh],
   );
 
-  const scheduleSave = useCallback(
-    (updates: Partial<ConfigPayload>) => {
+  const replaceConfig = useCallback(
+    (build: (latest: ConfigPayload) => ConfigPayload) => {
       const pending = saveChainRef.current.then(async () => {
-        const nextConfig = mergeConfig(configRef.current ?? {}, updates);
-        await saveConfigObject(nextConfig);
+        await saveConfigObject(build(configRef.current ?? {}));
         await load();
       });
+      // A save that failed must not hold back the ones queued behind it.
       saveChainRef.current = pending.catch(() => {});
       return pending;
     },
     [load],
   );
 
+  const scheduleSave = useCallback(
+    (updates: Partial<ConfigPayload>) => replaceConfig((latest) => mergeConfig(latest, updates)),
+    [replaceConfig],
+  );
+
   return (
-    <SettingsContext value={{ settings, config, loading, error, scheduleSave, refresh }}>
+    <SettingsContext
+      value={{ settings, config, loading, error, scheduleSave, replaceConfig, refresh }}
+    >
       {children}
     </SettingsContext>
   );

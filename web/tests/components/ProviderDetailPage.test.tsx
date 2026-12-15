@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   config: {} as Record<string, unknown>,
   save: vi.fn(),
   refresh: vi.fn(),
+  replace: vi.fn(),
   listModels: vi.fn(),
   listAsrModels: vi.fn(),
   addAsrModel: vi.fn(),
@@ -22,7 +23,11 @@ const mocks = vi.hoisted(() => ({
   openExternal: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("@/settings/SettingsProvider", () => ({
-  useSettings: () => ({ settings: { parsedConfig: mocks.config }, refresh: mocks.refresh }),
+  useSettings: () => ({
+    settings: { parsedConfig: mocks.config },
+    refresh: mocks.refresh,
+    replaceConfig: mocks.replace,
+  }),
 }));
 vi.mock("@/settings/bridge", () => ({
   saveConfigObject: mocks.save,
@@ -80,6 +85,17 @@ beforeEach(() => {
     },
   };
   mocks.refresh.mockResolvedValue(undefined);
+  // Whole-config saves as the settings provider runs them: one at a time, and
+  // each built from the config the one before it loaded.
+  let queue = Promise.resolve();
+  mocks.replace.mockImplementation((build: (current: Record<string, unknown>) => unknown) => {
+    const pending = queue.then(async () => {
+      await mocks.save(build(mocks.config));
+      await mocks.refresh();
+    });
+    queue = pending.catch(() => {});
+    return pending;
+  });
   mocks.listModels.mockReset();
   mocks.listModels.mockResolvedValue({ data: [{ id: "model-a" }] });
   mocks.addAsrModel.mockReset();
@@ -223,7 +239,7 @@ test("removing a catalog ASR model removes it from the configured models", async
   expect(mocks.refresh).toHaveBeenCalled();
 });
 
-test("the model footer can set the LLM provider and model without another save", () => {
+test("the model footer can set the LLM provider and model without another save", async () => {
   mocks.config.llm = { provider: "deepseek", bytedance: { models: [{ id: "chosen" }] } };
   detail(bytedance);
   fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
@@ -236,6 +252,7 @@ test("the model footer can set the LLM provider and model without another save",
   expect(reset.parentElement).toContainElement(useModel);
   expect(dialog.queryByRole("button", { name: "保存" })).not.toBeInTheDocument();
   fireEvent.click(useModel);
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
   expect(mocks.save.mock.calls.at(-1)?.[0].llm).toMatchObject({
     provider: "bytedance",
     default_model: "chosen",
@@ -275,11 +292,12 @@ test("other dialogs close through the backdrop without a header close button", (
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 
-test("ASR can be selected in its dialog while undownloaded models cannot be selected or tested", () => {
+test("ASR can be selected in its dialog while undownloaded models cannot be selected or tested", async () => {
   mocks.config.audio = { provider: "elevenlabs-realtime", models: ["doubao-streaming"] };
   detail(bytedance);
   fireEvent.click(screen.getByRole("button", { name: /配置 豆包/ }));
   fireEvent.click(screen.getByRole("button", { name: "使用模型" }));
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
   expect(mocks.save.mock.calls.at(-1)?.[0].audio.provider).toBe("doubao-streaming");
   cleanup();
   const model = models.find(
@@ -408,13 +426,14 @@ test("ASR usage badge follows the selected model and provider tests are absent",
   expect(screen.queryByText("当前使用")).not.toBeInTheDocument();
 });
 
-test("Volcengine exposes distinct ASR and LLM addresses with their defaults", () => {
+test("Volcengine exposes distinct ASR and LLM addresses with their defaults", async () => {
   detail(bytedance);
   const url = screen.getByRole("textbox");
   expect(url).toHaveValue("wss://openspeech.bytedance.com/api/v3/sauc");
   expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
   fireEvent.change(url, { target: { value: "wss://example.com/sauc" } });
   fireEvent.blur(url);
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
   expect(mocks.save.mock.calls.at(-1)?.[0].audio.credentials.bytedance.url_base).toBe(
     "wss://example.com/sauc",
   );
@@ -423,6 +442,7 @@ test("Volcengine exposes distinct ASR and LLM addresses with their defaults", ()
   expect(llmUrl).toHaveValue("https://ark.cn-beijing.volces.com/api/v3");
   fireEvent.change(llmUrl, { target: { value: "https://example.com/v1" } });
   fireEvent.blur(llmUrl);
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
   expect(mocks.save.mock.calls.at(-1)?.[0].llm.bytedance.url).toBe("https://example.com/v1");
 });
 
@@ -1501,13 +1521,12 @@ test("a tier still being saved is kept by a later edit of the same model", async
   fireEvent.change(temperature, { target: { value: "0.6" } });
   fireEvent.blur(temperature);
 
+  written();
   await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(3));
-  // The later save is built from the entry that still carries the typed tier.
+  // The later save is built on the one that carries the typed tier.
   expect(mocks.save.mock.calls[2][0].llm.bytedance.models).toEqual([
     { id: "chosen", params: { reasoning_effort: "high", temperature: 0.6 } },
   ]);
-
-  written();
   await waitFor(() => expect(mocks.refresh).toHaveBeenCalledTimes(3));
   expect(reasoningField(dialog())).toHaveValue("high");
 });
@@ -1522,16 +1541,43 @@ test("a tier chosen again stays while the earlier choice is still being saved", 
 
   typeTier(reasoningField(dialog()), "high");
   typeTier(reasoningField(dialog()), "max");
-  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(3));
+  // The second tier save waits behind the first, so two have reached the backend.
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
 
   // The first tier save comes back with "high"; the field stays on the later choice.
   letHighSave();
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(3));
   await waitFor(() => expect(mocks.refresh).toHaveBeenCalledTimes(2));
   expect(reasoningField(dialog())).toHaveValue("max");
 
   letMaxSave();
   await waitFor(() => expect(mocks.refresh).toHaveBeenCalledTimes(3));
   expect(reasoningField(dialog())).toHaveValue("max");
+  expect(mocks.save.mock.calls[2][0].llm.bytedance.models).toEqual([
+    { id: "chosen", params: { reasoning_effort: "max" } },
+  ]);
+});
+
+test("a change made while another is still being saved keeps that one", async () => {
+  const entries: SavedEntry[] = [{ id: "kept" }, { id: "removed" }];
+  const dialog = openSavedLlmModel(detail(bytedance), undefined, bytedance, entries);
+
+  // A manual tier for the first model is still being written...
+  const written = holdNextSave();
+  fireEvent.click(dialog().getByRole("button", { name: "手动" }));
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+
+  // ...when the other model is removed.
+  fireEvent.keyDown(window, { key: "Escape" });
+  fireEvent.click(screen.getByRole("button", { name: "配置 removed" }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "移除" }));
+
+  written();
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
+  // The later save is built on the earlier one, so it carries both changes.
+  expect(mocks.save.mock.calls[1][0].llm.bytedance.models).toEqual([
+    { id: "kept", params: { reasoning_effort: "none" } },
+  ]);
 });
 
 test.each([
@@ -1591,7 +1637,7 @@ test("closing a new custom model discards its draft", async () => {
   expect(mocks.save).not.toHaveBeenCalled();
 });
 
-test("changing recognition mode migrates a legacy custom URL without losing its prefix", () => {
+test("changing recognition mode migrates a legacy custom URL without losing its prefix", async () => {
   mocks.config = {
     audio: {
       provider: "doubao-streaming",
@@ -1607,6 +1653,7 @@ test("changing recognition mode migrates a legacy custom URL without losing its 
   fireEvent.change(mode, {
     target: { value: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async" },
   });
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
   const audio = mocks.save.mock.calls.at(-1)?.[0].audio;
   expect(audio.credentials.bytedance.url_base).toBe("wss://example.test/sauc");
   expect(audio.credentials.bytedance.url).toBeUndefined();

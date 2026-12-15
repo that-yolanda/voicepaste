@@ -25,7 +25,6 @@ import {
   openExternalUrl,
   recordAutoReasoningStep,
   removeAsrModel as removeAsrModelEntry,
-  saveConfigObject,
 } from "@/settings/bridge";
 import { Badge } from "@/settings/components/Badge";
 import { Button } from "@/settings/components/Button";
@@ -68,6 +67,7 @@ import {
   asrCredentialDefault,
   asrCredentialValues,
   catalogAutoStep,
+  type LlmModelView,
   llmCredentialValues,
   localizedProviderFields,
   resolveDefaultLlmModel,
@@ -133,7 +133,7 @@ export function ProviderDetailPage({
   onBack,
 }: ProviderDetailPageProps) {
   const { t, i18n } = useTranslation();
-  const { settings, refresh } = useSettings();
+  const { settings, refresh, replaceConfig } = useSettings();
   const { toast, showToast } = useToast();
 
   const config = (settings?.parsedConfig || {}) as Config;
@@ -170,21 +170,31 @@ export function ProviderDetailPage({
   const [fetchingModels, setFetchingModels] = useState(false);
   const modelFetchSequence = useRef(0);
 
-  // Full-config save (removals must bypass scheduleSave's deep merge).
+  /**
+   * Save the whole config as `build` makes it from the latest loaded one: a
+   * removal cannot go through `scheduleSave`'s deep merge. The saves queue,
+   * so an edit made while another is still being saved is built on that one
+   * and not on a screen that has not caught up yet.
+   */
   const save = useCallback(
-    async (next: Config) => {
-      testConfig.current = next;
-      try {
-        await saveConfigObject(next as never);
-        await refresh();
-        return true;
-      } catch (error) {
-        showToast(errText(error), "error");
-        return false;
-      }
+    (build: (latest: Config) => Config) => {
+      // A test or "use model" asked for at once works from the edit, before
+      // the save brings the config back.
+      testConfig.current = build(testConfig.current);
+      return replaceConfig(build).then(
+        () => true,
+        (error) => {
+          showToast(errText(error), "error");
+          return false;
+        },
+      );
     },
-    [refresh, showToast],
+    [replaceConfig, showToast],
   );
+
+  /** Save the config with `audio` replaced by what `make` returns for a copy of it. */
+  const saveAudio = (make: (audio: Config) => Config) =>
+    save((latest) => ({ ...clonePlain(latest), audio: make(clonePlain(asRecord(latest.audio))) }));
 
   const { name: providerName } = localizedProviderFields(provider, i18n.language);
   const hasAsr = provider.capabilities.includes("asr");
@@ -269,13 +279,13 @@ export function ProviderDetailPage({
 
   const removeProvider = async () => {
     setRemoveProviderOpen(false);
-    if (await save(withoutProvider(config, provider.id, providers, models))) onBack();
+    if (await save((latest) => withoutProvider(latest, provider.id, providers, models))) onBack();
   };
 
   const removeAsrModel = async (model: RegistryModel) => {
     setModelModal(null);
     if (!model.custom && model.type !== "offline") {
-      await save(withAsrModelVisible(config, model.id, false, models));
+      await save((latest) => withAsrModelVisible(latest, model.id, false, models));
       return;
     }
     try {
@@ -287,9 +297,16 @@ export function ProviderDetailPage({
     await Promise.all([refresh(), model.custom ? onRegistryChange() : onDownloadedChange()]);
   };
 
-  const changeLlmModels = async (entries: LlmModelEntry[]) => {
-    return save(withLlmModels(config, provider.id, entries, models));
-  };
+  /** Save the provider's LLM models as `change` makes them from the saved ones. */
+  const changeLlmModels = (change: (views: LlmModelView[]) => LlmModelEntry[]) =>
+    save((latest) =>
+      withLlmModels(
+        latest,
+        provider.id,
+        change(visibleLlmModels(asRecord(latest.llm), provider.id, models)),
+        models,
+      ),
+    );
 
   /**
    * Have the backend record the automatic reasoning step a detection settled
@@ -419,20 +436,24 @@ export function ProviderDetailPage({
               }
               meta.placeholder = meta.placeholder ?? placeholder;
               const control = renderControl(meta, raw, (value) => {
-                const next =
-                  scope === "shared"
-                    ? withSharedCredential(
-                        config,
-                        provider.id,
-                        field.key as "url" | "api_key",
-                        String(value),
-                      )
-                    : scope === "llm"
-                      ? withLlmCredential(config, provider.id, field.key as "url", String(value))
-                      : isDoubaoUrl
-                        ? withDoubaoBaseUrl(config, String(value))
-                        : withAsrCredential(config, provider.id, field.key, String(value), models);
-                void save(next);
+                void save((latest) => {
+                  if (scope === "shared")
+                    return withSharedCredential(
+                      latest,
+                      provider.id,
+                      field.key as "url" | "api_key",
+                      String(value),
+                    );
+                  if (scope === "llm")
+                    return withLlmCredential(
+                      latest,
+                      provider.id,
+                      field.key as "url",
+                      String(value),
+                    );
+                  if (isDoubaoUrl) return withDoubaoBaseUrl(latest, String(value));
+                  return withAsrCredential(latest, provider.id, field.key, String(value), models);
+                });
               });
               return (
                 <SectionItem
@@ -715,10 +736,7 @@ export function ProviderDetailPage({
           onSetDefault={
             modelModal.model.category === "asr"
               ? () => {
-                  void save({
-                    ...testConfig.current,
-                    audio: { ...asRecord(testConfig.current.audio), provider: modelModal.model.id },
-                  });
+                  void saveAudio((audio) => ({ ...audio, provider: modelModal.model.id }));
                 }
               : undefined
           }
@@ -758,49 +776,47 @@ export function ProviderDetailPage({
           })()}
           asrDefaults={asrDefaults}
           onConfigChange={(modelId, patch) => {
-            const audio = clonePlain(asRecord(config.audio));
             if (modelModal.model.category === "vad") {
-              const defaults = asRecord(audio.asr_defaults);
-              const vad = { ...asRecord(defaults.vad), ...asRecord(patch.vad) };
-              void save({
-                ...clonePlain(config),
-                audio: { ...audio, asr_defaults: { ...defaults, vad } },
+              void saveAudio((audio) => {
+                const defaults = asRecord(audio.asr_defaults);
+                const vad = { ...asRecord(defaults.vad), ...asRecord(patch.vad) };
+                return { ...audio, asr_defaults: { ...defaults, vad } };
               });
               return;
             }
-            if (modelId === "doubao-streaming" && typeof patch.url === "string") {
-              const credentials = asRecord(audio.credentials);
-              const bytedance = { ...asRecord(credentials.bytedance) };
-              const legacyUrl = bytedance.url || asRecord(audio[modelId]).url;
-              if (!bytedance.url_base && typeof legacyUrl === "string") {
-                bytedance.url_base = legacyUrl.replace(/\/bigmodel_(async|nostream)\/?$/, "");
+            void saveAudio((audio) => {
+              if (modelId === "doubao-streaming" && typeof patch.url === "string") {
+                const credentials = asRecord(audio.credentials);
+                const bytedance = { ...asRecord(credentials.bytedance) };
+                const legacyUrl = bytedance.url || asRecord(audio[modelId]).url;
+                if (!bytedance.url_base && typeof legacyUrl === "string") {
+                  bytedance.url_base = legacyUrl.replace(/\/bigmodel_(async|nostream)\/?$/, "");
+                }
+                delete bytedance.url;
+                audio.credentials = { ...credentials, bytedance };
               }
-              delete bytedance.url;
-              audio.credentials = { ...credentials, bytedance };
-            }
-            const current = asRecord(audio[modelId]);
-            const next = isQwenModel(modelId) ? normalizeQwenSettings(current) : { ...current };
-            for (const [key, value] of Object.entries(patch)) {
-              if (isNested(value) && isRecordValue(next[key])) {
-                next[key] = { ...(next[key] as Config), ...(value as Config) };
-              } else {
-                next[key] = value;
+              const current = asRecord(audio[modelId]);
+              const next = isQwenModel(modelId) ? normalizeQwenSettings(current) : { ...current };
+              for (const [key, value] of Object.entries(patch)) {
+                if (isNested(value) && isRecordValue(next[key])) {
+                  next[key] = { ...(next[key] as Config), ...(value as Config) };
+                } else {
+                  next[key] = value;
+                }
               }
-            }
-            const nextAudio = { ...audio, [modelId]: next };
-            void save({ ...clonePlain(config), audio: nextAudio });
+              return { ...audio, [modelId]: next };
+            });
           }}
           onReset={(modelId) => {
-            const audio = { ...asRecord(config.audio) };
-            if (modelModal.model.category === "vad") {
-              const defaults = { ...asRecord(audio.asr_defaults) };
-              delete defaults.vad;
-              audio.asr_defaults = defaults;
-              void save({ ...clonePlain(config), audio });
-              return;
-            }
-            delete audio[modelId];
-            void save({ ...clonePlain(config), audio });
+            void saveAudio((audio) => {
+              if (modelModal.model.category === "vad") {
+                const defaults = { ...asRecord(audio.asr_defaults) };
+                delete defaults.vad;
+                return { ...audio, asr_defaults: defaults };
+              }
+              delete audio[modelId];
+              return audio;
+            });
           }}
           onRemove={(model) => void removeAsrModel(model)}
           removeLabel={
@@ -823,7 +839,7 @@ export function ProviderDetailPage({
           onModelIdHelp={() => showToast(t("ui.models.model_id_description"), "success")}
           isCurrent={currentLlm?.id === modelEntry.entry.id}
           onSetDefault={() =>
-            void save(withDefaultLlmModel(testConfig.current, provider.id, modelEntry.entry.id))
+            void save((latest) => withDefaultLlmModel(latest, provider.id, modelEntry.entry.id))
           }
           testTarget={{
             providerId: provider.id,
@@ -846,8 +862,8 @@ export function ProviderDetailPage({
           onChange={(entry) => {
             const seq = ++edits.current;
             setPendingEdit({ entry, seq });
-            return changeLlmModels(
-              llmModels.map((v) => (v.id === entry.id ? entry : toEntry(v))),
+            return changeLlmModels((views) =>
+              views.map((v) => (v.id === entry.id ? entry : toEntry(v))),
             ).then((saved) => {
               // A later edit may have replaced it; that one is still being saved.
               setPendingEdit((current) => (current?.seq === seq ? null : current));
@@ -856,8 +872,8 @@ export function ProviderDetailPage({
           }}
           onRemove={() => {
             setModelModal(null);
-            void changeLlmModels(
-              llmModels.filter((v) => v.id !== modelEntry.entry.id).map(toEntry),
+            void changeLlmModels((views) =>
+              views.filter((v) => v.id !== modelEntry.entry.id).map(toEntry),
             );
           }}
         />
@@ -894,17 +910,20 @@ export function ProviderDetailPage({
           onChange={setNewModel}
           onAdd={async (added, useModel, step) => {
             if (savingModel) return;
-            const next = withLlmModels(
-              config,
-              provider.id,
-              [...llmModels.map(toEntry), added],
-              models,
-            );
             setSavingModel(true);
             try {
-              const saved = await save(
-                useModel ? withDefaultLlmModel(next, provider.id, added.id) : next,
-              );
+              const saved = await save((latest) => {
+                const next = withLlmModels(
+                  latest,
+                  provider.id,
+                  [
+                    ...visibleLlmModels(asRecord(latest.llm), provider.id, models).map(toEntry),
+                    added,
+                  ],
+                  models,
+                );
+                return useModel ? withDefaultLlmModel(next, provider.id, added.id) : next;
+              });
               // The model is saved now, so the step found for it can be recorded.
               if (saved && step) await recordStep(added.id, added.model_id, step);
               if (saved) setNewModel(null);
@@ -1030,14 +1049,18 @@ export function ProviderDetailPage({
         }}
         onRestorePreset={(modelId) => {
           if (tab === "asr") {
-            void save(withAsrModelVisible(config, modelId, true, models)).then((success) => {
-              const model = models.find((entry) => entry.id === modelId);
-              if (success && model) setModelModal({ kind: "asr", model });
-            });
+            void save((latest) => withAsrModelVisible(latest, modelId, true, models)).then(
+              (success) => {
+                const model = models.find((entry) => entry.id === modelId);
+                if (success && model) setModelModal({ kind: "asr", model });
+              },
+            );
           } else {
-            void changeLlmModels([...llmModels.map(toEntry), { id: modelId }]).then((success) => {
-              if (success) setModelModal({ kind: "llm", entryId: modelId });
-            });
+            void changeLlmModels((views) => [...views.map(toEntry), { id: modelId }]).then(
+              (success) => {
+                if (success) setModelModal({ kind: "llm", entryId: modelId });
+              },
+            );
           }
         }}
         onAddCustom={(id, name) => {
@@ -1051,11 +1074,13 @@ export function ProviderDetailPage({
             provider.id === "openrouter"
               ? catalogAutoStep(remoteModels.find((model) => model.id === id)?.reasoning)
               : undefined;
-          void changeLlmModels([...llmModels.map(toEntry), { id, name }]).then(async (success) => {
-            if (!success) return;
-            if (decided && decided !== "none") await recordStep(id, undefined, decided);
-            setModelModal({ kind: "llm", entryId: id, detect: decided === undefined });
-          });
+          void changeLlmModels((views) => [...views.map(toEntry), { id, name }]).then(
+            async (success) => {
+              if (!success) return;
+              if (decided && decided !== "none") await recordStep(id, undefined, decided);
+              setModelModal({ kind: "llm", entryId: id, detect: decided === undefined });
+            },
+          );
         }}
       />
 

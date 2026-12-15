@@ -10,7 +10,6 @@ import {
   getModelRegistry,
   type ModelDownloadProgress,
   onModelDownloadProgress,
-  saveConfigObject,
 } from "@/settings/bridge";
 import { Badge } from "@/settings/components/Badge";
 import { Button } from "@/settings/components/Button";
@@ -55,7 +54,7 @@ const ASR_DEFAULTS_ID = "asr_defaults";
 
 export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTarget | null }) {
   const { t, i18n } = useTranslation();
-  const { settings, refresh } = useSettings();
+  const { settings, replaceConfig } = useSettings();
   const { toast, showToast } = useToast();
   const config = (settings?.parsedConfig || {}) as Config;
 
@@ -146,18 +145,21 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
     [runtimeDefaults, audio],
   );
 
+  /**
+   * Save the whole config as `build` makes it from the latest loaded one. The
+   * saves queue, so an edit made while another is still being saved is built
+   * on that one and not on a screen that has not caught up yet.
+   */
   const save = useCallback(
-    async (next: Config) => {
-      try {
-        await saveConfigObject(next as never);
-        await refresh();
-        return true;
-      } catch (error) {
-        showToast(errText(error), "error");
-        return false;
-      }
-    },
-    [refresh, showToast],
+    (build: (latest: Config) => Config) =>
+      replaceConfig(build).then(
+        () => true,
+        (error) => {
+          showToast(errText(error), "error");
+          return false;
+        },
+      ),
+    [replaceConfig, showToast],
   );
 
   /* ---------- derived ---------- */
@@ -211,21 +213,29 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
 
   const saveAsrDefaults = useCallback(
     async (updates: Record<string, unknown>) => {
-      const current = isRecord(audio[ASR_DEFAULTS_ID]) ? clonePlain(audio[ASR_DEFAULTS_ID]) : {};
-      const next = { ...current, ...updates };
-      if (updates.provider) next.provider = String(updates.provider).toLowerCase();
-      await save({ ...clonePlain(config), audio: { ...audio, [ASR_DEFAULTS_ID]: next } });
+      await save((latest) => {
+        const audio = asRecord(latest.audio);
+        const defaults = { ...asRecord(audio[ASR_DEFAULTS_ID]), ...updates };
+        if (updates.provider) defaults.provider = String(updates.provider).toLowerCase();
+        return { ...clonePlain(latest), audio: { ...audio, [ASR_DEFAULTS_ID]: defaults } };
+      });
     },
-    [audio, config, save],
+    [save],
   );
 
   const saveAsrVadDefaults = useCallback(
     async (updates: Record<string, unknown>) => {
-      const current = isRecord(audio[ASR_DEFAULTS_ID]) ? clonePlain(audio[ASR_DEFAULTS_ID]) : {};
-      const currentVad = isRecord(current.vad) ? current.vad : {};
-      await saveAsrDefaults({ vad: { ...currentVad, ...updates } });
+      await save((latest) => {
+        const audio = asRecord(latest.audio);
+        const defaults = asRecord(audio[ASR_DEFAULTS_ID]);
+        const vad = { ...asRecord(defaults.vad), ...updates };
+        return {
+          ...clonePlain(latest),
+          audio: { ...audio, [ASR_DEFAULTS_ID]: { ...defaults, vad } },
+        };
+      });
     },
-    [audio, saveAsrDefaults],
+    [save],
   );
 
   return (
@@ -244,7 +254,10 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
                 label: `${localizedProviderFields(provider, i18n.language).name} / ${localizedModelFields(model, i18n.language).name}`,
               }))}
               onChange={(modelId) =>
-                void save({ ...clonePlain(config), audio: { ...audio, provider: modelId } })
+                void save((latest) => ({
+                  ...clonePlain(latest),
+                  audio: { ...asRecord(latest.audio), provider: modelId },
+                }))
               }
             />
             <DefaultsRow
@@ -260,7 +273,7 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
               onChange={(value) => {
                 if (!value) return;
                 const [providerId, modelId] = value.split("::");
-                void save(withDefaultLlmModel(clonePlain(config), providerId, modelId));
+                void save((latest) => withDefaultLlmModel(latest, providerId, modelId));
               }}
             />
           </SectionItemList>
@@ -369,8 +382,8 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
                             setAddingProvider(provider.id);
                             try {
                               if (
-                                await save(
-                                  withAddedProvider(clonePlain(config), provider.id, models),
+                                await save((latest) =>
+                                  withAddedProvider(latest, provider.id, models),
                                 )
                               ) {
                                 setDetailProviderId(provider.id);

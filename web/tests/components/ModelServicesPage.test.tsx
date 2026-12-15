@@ -11,12 +11,17 @@ const mocks = vi.hoisted(() => ({
   downloaded: [] as string[],
   save: vi.fn(),
   refresh: vi.fn(),
+  replace: vi.fn(),
   deleteModel: vi.fn(),
   downloadModel: vi.fn(),
   getDownloaded: vi.fn(),
 }));
 vi.mock("@/settings/SettingsProvider", () => ({
-  useSettings: () => ({ settings: { parsedConfig: mocks.config }, refresh: mocks.refresh }),
+  useSettings: () => ({
+    settings: { parsedConfig: mocks.config },
+    refresh: mocks.refresh,
+    replaceConfig: mocks.replace,
+  }),
 }));
 vi.mock("@/settings/bridge", () => ({
   saveConfigObject: mocks.save,
@@ -42,6 +47,17 @@ beforeEach(() => {
     mocks.config = { ...mocks.config, audio: { provider: "" } };
   });
   mocks.refresh.mockResolvedValue(undefined);
+  // Whole-config saves as the settings provider runs them: one at a time, and
+  // each built from the config the one before it loaded.
+  let queue = Promise.resolve();
+  mocks.replace.mockImplementation((build: (current: Record<string, unknown>) => unknown) => {
+    const pending = queue.then(async () => {
+      await mocks.save(build(mocks.config));
+      await mocks.refresh();
+    });
+    queue = pending.catch(() => {});
+    return pending;
+  });
 });
 afterEach(cleanup);
 
@@ -151,14 +167,54 @@ test("keeps the first LLM candidate unselected until the user sets it as default
   expect(mocks.save).not.toHaveBeenCalled();
 
   fireEvent.change(llm, { target: { value } });
-  expect(mocks.save).toHaveBeenCalledExactlyOnceWith({
-    ...mocks.config,
-    llm: { ...initialLlm, provider: "deepseek", default_model: model },
-  });
+  await waitFor(() =>
+    expect(mocks.save).toHaveBeenCalledExactlyOnceWith({
+      ...mocks.config,
+      llm: { ...initialLlm, provider: "deepseek", default_model: model },
+    }),
+  );
   await waitFor(() => expect(mocks.refresh).toHaveBeenCalledOnce());
   mocks.config = mocks.save.mock.calls[0][0];
   view.rerender(<ModelServicesPage />);
   expect(llm).toHaveValue(value);
+});
+
+test("a default picked while another is still being saved keeps that one", async () => {
+  const model = "deepseek-v4-flash";
+  mocks.config = {
+    model_providers: { added: ["bytedance", "deepseek"] },
+    audio: { provider: "" },
+    llm: {
+      provider: "bytedance",
+      bytedance: { models: [] },
+      deepseek: { models: [{ id: model }] },
+    },
+  };
+  const view = render(<ModelServicesPage />);
+  let written: () => void = () => {};
+  mocks.save.mockImplementationOnce(async (next) => {
+    // The speech default is slow to write: the LLM default is picked meanwhile.
+    await new Promise<void>((resolve) => {
+      written = resolve;
+    });
+    mocks.config = next;
+  });
+  mocks.refresh.mockImplementation(async () => view.rerender(<ModelServicesPage />));
+  const asr = await screen.findByRole("combobox", { name: "语音识别" });
+  const llm = screen.getByRole<HTMLSelectElement>("combobox", { name: "大语言（可选）" });
+  await waitFor(() => expect(llm).toBeEnabled());
+
+  fireEvent.change(asr, { target: { value: "doubao-streaming" } });
+  fireEvent.change(llm, { target: { value: `deepseek::${model}` } });
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+
+  written();
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
+  // The later save is built on the earlier one, so it carries both picks.
+  expect(mocks.save.mock.calls[1][0]).toMatchObject({
+    audio: { provider: "doubao-streaming" },
+    llm: { provider: "deepseek", default_model: model },
+  });
 });
 
 test("keeps the existing LLM default when another provider gets a model", async () => {

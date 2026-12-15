@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { SettingsData } from "@/settings/bridge";
+import type { ConfigPayload, SettingsData } from "@/settings/bridge";
 
 const mocks = vi.hoisted(() => ({
   getData: vi.fn(),
@@ -13,7 +13,7 @@ vi.mock("@/settings/bridge", () => mocks);
 import { SettingsProvider, useSettings } from "@/settings/SettingsProvider";
 
 function Harness() {
-  const { loading, error, config, refresh, scheduleSave } = useSettings();
+  const { loading, error, config, refresh, scheduleSave, replaceConfig } = useSettings();
   return (
     <>
       <p>{loading ? "loading" : error ? "error" : config?.app?.theme}</p>
@@ -22,6 +22,23 @@ function Harness() {
       </button>
       <button type="button" onClick={() => void scheduleSave({ app: { theme: "dark" } })}>
         save
+      </button>
+      <button
+        type="button"
+        onClick={() => void replaceConfig((latest) => ({ ...latest, llm: { provider: "qwen" } }))}
+      >
+        replace llm
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          void replaceConfig((latest) => ({
+            ...latest,
+            app: { ...(latest.app as Record<string, unknown>), language: "en" },
+          }))
+        }
+      >
+        replace language
       </button>
     </>
   );
@@ -95,5 +112,40 @@ describe("config written outside the window", () => {
     await act(async () => focused(true));
     expect(screen.getByText("dark")).toBeInTheDocument();
     expect(mocks.getData).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("whole-config saves", () => {
+  it("queues behind the save before it and builds from the config that one loaded", async () => {
+    let onDisk: ConfigPayload = { app: { theme: "light" }, llm: { provider: "bytedance" } };
+    mocks.getData.mockImplementation(async () => ({ parsedConfig: onDisk }));
+    let written: () => void = () => {};
+    mocks.saveConfigObject.mockImplementation(async (next) => {
+      // The first save is slow: the second is asked for while it is still running.
+      if (mocks.saveConfigObject.mock.calls.length === 1)
+        await new Promise<void>((resolve) => {
+          written = resolve;
+        });
+      onDisk = next;
+    });
+    render(
+      <SettingsProvider>
+        <Harness />
+      </SettingsProvider>,
+    );
+    await screen.findByText("light");
+
+    fireEvent.click(screen.getByText("replace llm"));
+    fireEvent.click(screen.getByText("replace language"));
+    await waitFor(() => expect(mocks.saveConfigObject).toHaveBeenCalledOnce());
+    // The second save is built when its turn comes, not from the screen as it was.
+    expect(mocks.saveConfigObject).toHaveBeenCalledWith({ ...onDisk, llm: { provider: "qwen" } });
+
+    await act(async () => written());
+    await waitFor(() => expect(mocks.saveConfigObject).toHaveBeenCalledTimes(2));
+    expect(mocks.saveConfigObject).toHaveBeenLastCalledWith({
+      app: { theme: "light", language: "en" },
+      llm: { provider: "qwen" },
+    });
   });
 });
