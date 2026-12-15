@@ -159,6 +159,10 @@ voicepaste/
 | Before code review | All unit tests must pass (`cargo test`, `npx vitest run`) |
 | Before release | All unit tests AND all integration tests must pass (`pnpm test`, `pnpm test:asr`, `pnpm test:llm`) |
 
+### Documentation
+
+- `docs/` is written in English, one copy per document. Update the existing document instead of adding a translated or parallel one.
+
 ## Testing
 
 Cover changed logic. No numeric coverage threshold is configured. Report any skipped integration or native checks. Browser tests do not verify native recording behavior.

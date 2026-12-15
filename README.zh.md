@@ -87,7 +87,7 @@ macOS 安装包经过 Apple 签名与公证；Windows 安装包暂未签名，�
 - [使用文档](https://voicepaste.dev/docs)
 - [常见问题](https://voicepaste.dev/docs/faq)
 - [提交反馈](https://voicepaste.dev/feedback)
-- [开发说明](docs/development.zh.md)
+- [开发说明](docs/development.md)（英文）
 - [更新说明](CHANGELOG.zh.md)
 
 ## License
