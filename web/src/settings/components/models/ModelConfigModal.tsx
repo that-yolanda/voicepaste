@@ -37,10 +37,11 @@ import {
   type MergedField,
   resolveFieldMeta,
 } from "@/settings/lib/model";
-import { withAutoReasoningStep, withReasoningEffort } from "@/settings/lib/providers";
+import { withReasoningEffort } from "@/settings/lib/providers";
 import {
   type AutoReasoningDecision,
   type AutoReasoningStep,
+  isAutoReasoningStep,
   isReasoningEffort,
   type LlmModelEntry,
   type LlmModelParams,
@@ -321,10 +322,23 @@ interface LlmModelConfigModalProps {
   detectOnOpen?: boolean;
   saving?: boolean;
   onClose: () => void;
-  onChange: (entry: LlmModelEntry) => void;
+  /** Saves the entry. For a saved model it resolves to whether the save went through. */
+  onChange: (entry: LlmModelEntry) => unknown;
   onRemove?: () => void;
-  /** Adds the entry as it stands, once its automatic reasoning step is settled. */
-  onAdd?: (entry: LlmModelEntry, useModel: boolean) => void;
+  /**
+   * Adds the entry as it stands, once its automatic reasoning step is settled,
+   * then records that step for it. `step` is undefined for "off".
+   */
+  onAdd?: (entry: LlmModelEntry, useModel: boolean, step?: AutoReasoningStep) => unknown;
+  /**
+   * Has the backend record the automatic step a detection settled on for this
+   * saved model, which asks for `modelId` as stored; `undefined` clears it.
+   * Only the backend records steps.
+   */
+  onRecordStep?: (
+    modelId: string | undefined,
+    step: AutoReasoningStep | undefined,
+  ) => Promise<void>;
   onModelIdHelp?: () => void;
   isCurrent?: boolean;
   onSetDefault?: () => void;
@@ -348,6 +362,7 @@ export function LlmModelConfigModal({
   onChange,
   onRemove,
   onAdd,
+  onRecordStep,
   onModelIdHelp,
   isCurrent,
   onSetDefault,
@@ -387,14 +402,17 @@ export function LlmModelConfigModal({
   const detectionIsCurrent = (model: string) =>
     mounted.current && requestsModel(latest.current.entry) === model;
 
-  /** Store the step a detection settled on, so the next request starts there. */
-  const recordAutoStep = (step: string) => {
+  /**
+   * Have the backend record the step a detection settled on, so the next
+   * request starts there. "off", and anything unknown, clears the record.
+   */
+  const recordAutoStep = async (step: string) => {
     const current = latest.current.entry;
-    // A gateway of unknown dialect has no reasoning setting to keep a step.
-    if (!mounted.current || !showReasoning || current.params?.reasoning_effort) return;
-    const params = withAutoReasoningStep(current.params, step);
-    if (JSON.stringify(params) === JSON.stringify(current.params)) return;
-    latest.current.onChange({ ...current, params });
+    // A model still being added is not saved yet: `add` hands its step over.
+    // In manual mode the tier is the user's, and a gateway of unknown dialect
+    // has no reasoning setting at all.
+    if (!mounted.current || isNew || !showReasoning || current.params?.reasoning_effort) return;
+    await onRecordStep?.(current.model_id, isAutoReasoningStep(step) ? step : undefined);
   };
   const test = useModelTest(testTarget, recordAutoStep);
 
@@ -402,7 +420,7 @@ export function LlmModelConfigModal({
   // Automatic mode names what the next request asks for: the recorded step,
   // else the step a request has just settled on, else "off", where the
   // backend's chain always starts.
-  const autoStep = entry.params?.auto_reasoning_effort ?? autoReasoningStep ?? test.settledStep;
+  const autoStep = autoReasoningStep ?? test.settledStep;
   const shownStep = manualTier ?? autoStep ?? "none";
 
   const setParams = (key: (typeof PARAM_FIELDS)[number]["key"], raw: string) => {
@@ -456,7 +474,7 @@ export function LlmModelConfigModal({
     // The lookup gave the entry time to ask for another model, or the dialog to close.
     if (!detectionIsCurrent(requestId)) return undefined;
     if (fromCatalog) {
-      recordAutoStep(fromCatalog);
+      void recordAutoStep(fromCatalog);
       return fromCatalog;
     }
     setDetecting(true);
@@ -485,18 +503,20 @@ export function LlmModelConfigModal({
 
   const changeModelId = (value: string) => {
     if (isNew) {
-      // A step found so far belongs to the model that was typed before.
-      onChange({ ...entry, id: value, params: withAutoReasoningStep(entry.params, undefined) });
+      onChange({ ...entry, id: value });
       return;
     }
     const next = { ...entry, model_id: value.trim() || undefined };
     // The entry that was just submitted, before the save brings it back.
     latest.current.entry = next;
-    onChange(next);
-    // A recorded step was found for the model requested before: replace it.
-    if (showReasoning && !next.params?.reasoning_effort) {
-      void detectAutoStep(next.model_id ?? requestDefault);
-    }
+    // The recorded step was found for the model requested before. Once the
+    // new request string is saved, the backend drops it: replace it.
+    void (async () => {
+      if ((await onChange(next)) === false) return;
+      if (showReasoning && !latest.current.entry.params?.reasoning_effort) {
+        await detectAutoStep(next.model_id ?? requestDefault);
+      }
+    })();
   };
 
   const add = async (useModel: boolean) => {
@@ -511,18 +531,11 @@ export function LlmModelConfigModal({
     addStarted.current = true;
     setAdding(true);
     try {
-      let added: LlmModelEntry = { ...entry, id, name };
-      // A manual tier is sent as chosen, and a step found earlier in this
-      // dialog is still good for the model as it stands now.
-      if (
-        showReasoning &&
-        !entry.params?.reasoning_effort &&
-        !entry.params?.auto_reasoning_effort
-      ) {
-        const step = await detectAutoStep(id);
-        added = { ...added, params: withAutoReasoningStep(added.params, step) };
-      }
-      onAdd(added, useModel);
+      const added: LlmModelEntry = { ...entry, id, name };
+      // A manual tier is sent as chosen and needs no step.
+      const settled =
+        showReasoning && !entry.params?.reasoning_effort ? await detectAutoStep(id) : undefined;
+      await onAdd(added, useModel, isAutoReasoningStep(settled) ? settled : undefined);
     } finally {
       addStarted.current = false;
       setAdding(false);

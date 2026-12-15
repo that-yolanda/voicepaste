@@ -23,6 +23,7 @@ import {
   listLlmModels,
   type ModelDownloadProgress,
   openExternalUrl,
+  recordAutoReasoningStep,
   removeAsrModel as removeAsrModelEntry,
   saveConfigObject,
 } from "@/settings/bridge";
@@ -77,18 +78,17 @@ import {
   visibleLlmModels,
   withAsrCredential,
   withAsrModelVisible,
-  withAutoReasoningStep,
   withDefaultLlmModel,
   withDoubaoBaseUrl,
   withLlmCredential,
   withLlmModels,
-  withoutAutoReasoningSteps,
   withoutProvider,
   withSharedCredential,
 } from "@/settings/lib/providers";
 import { useSettings } from "@/settings/SettingsProvider";
 import type {
   AutoReasoningDecision,
+  AutoReasoningStep,
   CapabilityKind,
   CredentialField,
   LlmModelEntry,
@@ -136,16 +136,11 @@ export function ProviderDetailPage({
   const { settings, refresh } = useSettings();
   const { toast, showToast } = useToast();
 
-  const loaded = (settings?.parsedConfig || {}) as Config;
-  // A save sends a recorded reasoning step only for a model whose step was
-  // just detected. Saves are built from a copy without them. What the models
-  // recorded is read from the loaded config, and the backend puts its own
-  // record back.
-  const config = withoutAutoReasoningSteps(loaded);
+  const config = (settings?.parsedConfig || {}) as Config;
   const testConfig = useRef(config);
-  const sourceConfig = useRef(loaded);
-  if (sourceConfig.current !== loaded) {
-    sourceConfig.current = loaded;
+  const sourceConfig = useRef(config);
+  if (sourceConfig.current !== config) {
+    sourceConfig.current = config;
     testConfig.current = config;
   }
   const [tab, setTab] = useState<CapabilityKind>(provider.capabilities[0] ?? "asr");
@@ -217,8 +212,8 @@ export function ProviderDetailPage({
     [models, provider.id],
   );
   const llmModels = useMemo(
-    () => visibleLlmModels(asRecord(loaded.llm), provider.id, models),
-    [loaded.llm, provider.id, models],
+    () => visibleLlmModels(asRecord(config.llm), provider.id, models),
+    [config.llm, provider.id, models],
   );
   const hiddenLlmPresets = useMemo(() => {
     const all = models.filter((m) => m.provider === provider.id && m.category === "llm");
@@ -294,6 +289,25 @@ export function ProviderDetailPage({
 
   const changeLlmModels = async (entries: LlmModelEntry[]) => {
     return save(withLlmModels(config, provider.id, entries, models));
+  };
+
+  /**
+   * Have the backend record the automatic reasoning step a detection settled
+   * on for a saved model; `undefined` clears it. Only the backend records
+   * steps, so this is the settings page's one way to one. A failure is said
+   * rather than thrown: the model works without its step.
+   */
+  const recordStep = async (
+    entryId: string,
+    modelId: string | undefined,
+    step: AutoReasoningStep | undefined,
+  ) => {
+    try {
+      await recordAutoReasoningStep(provider.id, entryId, modelId ?? null, step ?? null);
+      await refresh();
+    } catch (error) {
+      showToast(errText(error), "error");
+    }
   };
 
   /** Catalog additions still open the saved model's configuration. */
@@ -827,15 +841,17 @@ export function ProviderDetailPage({
           requestDefault={viewBaseRequestId(modelEntry.view)}
           isCustom={!modelEntry.view.preset}
           onClose={() => setModelModal(null)}
+          onRecordStep={(modelId, step) => recordStep(modelEntry.entry.id, modelId, step)}
           onChange={(entry) => {
             const seq = ++edits.current;
             setPendingEdit({ entry, seq });
-            void changeLlmModels(
+            return changeLlmModels(
               llmModels.map((v) => (v.id === entry.id ? entry : toEntry(v))),
-            ).then(
+            ).then((saved) => {
               // A later edit may have replaced it; that one is still being saved.
-              () => setPendingEdit((current) => (current?.seq === seq ? null : current)),
-            );
+              setPendingEdit((current) => (current?.seq === seq ? null : current));
+              return saved;
+            });
           }}
           onRemove={() => {
             setModelModal(null);
@@ -874,7 +890,7 @@ export function ProviderDetailPage({
             if (!savingModel) setNewModel(null);
           }}
           onChange={setNewModel}
-          onAdd={(added, useModel) => {
+          onAdd={async (added, useModel, step) => {
             if (savingModel) return;
             const next = withLlmModels(
               config,
@@ -883,11 +899,16 @@ export function ProviderDetailPage({
               models,
             );
             setSavingModel(true);
-            void save(useModel ? withDefaultLlmModel(next, provider.id, added.id) : next)
-              .then((success) => {
-                if (success) setNewModel(null);
-              })
-              .finally(() => setSavingModel(false));
+            try {
+              const saved = await save(
+                useModel ? withDefaultLlmModel(next, provider.id, added.id) : next,
+              );
+              // The model is saved now, so the step found for it can be recorded.
+              if (saved && step) await recordStep(added.id, added.model_id, step);
+              if (saved) setNewModel(null);
+            } finally {
+              setSavingModel(false);
+            }
           }}
         />
       )}
@@ -1028,13 +1049,10 @@ export function ProviderDetailPage({
             provider.id === "openrouter"
               ? catalogAutoStep(remoteModels.find((model) => model.id === id)?.reasoning)
               : undefined;
-          const added: LlmModelEntry = {
-            id,
-            name,
-            params: withAutoReasoningStep(undefined, decided),
-          };
-          void changeLlmModels([...llmModels.map(toEntry), added]).then((success) => {
-            if (success) setModelModal({ kind: "llm", entryId: id, detect: decided === undefined });
+          void changeLlmModels([...llmModels.map(toEntry), { id, name }]).then(async (success) => {
+            if (!success) return;
+            if (decided && decided !== "none") await recordStep(id, undefined, decided);
+            setModelModal({ kind: "llm", entryId: id, detect: decided === undefined });
           });
         }}
       />

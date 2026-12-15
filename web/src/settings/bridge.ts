@@ -15,7 +15,7 @@ import i18next from "i18next";
 import type { FeedbackEnvironment, FeedbackPayload } from "@/settings/lib/feedback";
 import type { HistoryPage } from "@/settings/types/history";
 import type { HotwordData } from "@/settings/types/hotwords";
-import type { RemoteModel } from "@/settings/types/models";
+import type { AutoReasoningStep, RemoteModel } from "@/settings/types/models";
 import type { PromptItem } from "@/settings/types/prompts";
 
 export async function getFeedbackEnvironment(): Promise<FeedbackEnvironment> {
@@ -396,6 +396,20 @@ export async function testModel(
 
 export async function cancelModelTest(testId: string): Promise<void> {
   return invoke("cancel_model_test", { testId });
+}
+
+/**
+ * Record the automatic reasoning step a detection settled on for a saved
+ * model; `null` clears it, once the model accepts "off". Only the backend
+ * records steps, and it refuses for a model with a manual tier.
+ */
+export async function recordAutoReasoningStep(
+  providerId: string,
+  entryId: string,
+  modelId: string | null,
+  step: AutoReasoningStep | null,
+): Promise<boolean> {
+  return invoke("record_auto_reasoning_step", { providerId, entryId, modelId, step });
 }
 
 export async function listLlmModels(providerId: string): Promise<{ data: RemoteModel[] }> {

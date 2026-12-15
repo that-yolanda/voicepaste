@@ -194,9 +194,8 @@ export interface LlmModelView {
   params?: LlmModelParams;
   /**
    * Step the automatic mode starts from, recorded in
-   * `params.auto_reasoning_effort`. Shown in automatic mode. Routine edits
-   * leave it out of `params`, so the page never writes it back; only the save
-   * after a detection carries it (see `withAutoReasoningStep`).
+   * `params.auto_reasoning_effort`. Shown in automatic mode. The backend
+   * alone records it, so `params` never carries it back.
    */
   autoReasoningStep?: AutoReasoningStep;
   /** Registry entry when this is a preset. */
@@ -215,32 +214,16 @@ function normalizeParams(value: unknown): LlmModelParams | undefined {
 
 /**
  * The params with `reasoning_effort` set to `tier`, or without it when `tier`
- * is undefined. A manual tier replaces the automatic step, in both
- * directions: the backend re-probes once the user returns to automatic.
+ * is undefined. The backend drops the recorded automatic step whenever the
+ * tier changes, in either direction, and re-probes after a polish.
  */
 export function withReasoningEffort(
   params: LlmModelParams | undefined,
   tier: ReasoningEffort | undefined,
 ): LlmModelParams | undefined {
   const next = { ...params };
-  delete next.auto_reasoning_effort;
   if (tier) next.reasoning_effort = tier;
   else delete next.reasoning_effort;
-  return Object.keys(next).length > 0 ? next : undefined;
-}
-
-/**
- * The params with the automatic step a detection settled on. "off" and
- * anything unknown leave no step behind: the backend starts from "off" when
- * nothing is recorded, which is the same request.
- */
-export function withAutoReasoningStep(
-  params: LlmModelParams | undefined,
-  step: unknown,
-): LlmModelParams | undefined {
-  const next = { ...params };
-  if (isAutoReasoningStep(step)) next.auto_reasoning_effort = step;
-  else delete next.auto_reasoning_effort;
   return Object.keys(next).length > 0 ? next : undefined;
 }
 
@@ -266,40 +249,6 @@ export function catalogAutoStep(reasoning: unknown): AutoReasoningDecision | und
   const offers = (tier: string) => supported_efforts === null || efforts?.includes(tier) === true;
   if (!mandatory && (supported_efforts === undefined || offers("none"))) return "none";
   return offers("low") ? "low" : "default";
-}
-
-/**
- * The config without the steps the backend records for the automatic mode. A
- * save sends a step only for a model whose step was just detected; every
- * other save leaves them out, and the backend puts its own record back.
- */
-export function withoutAutoReasoningSteps(config: Rec): Rec {
-  // Most configs have nothing to strip, and are handed back as they are.
-  const sections = Object.entries(asRecord(config.llm)).filter(([, section]) => {
-    const models = asRecord(section).models;
-    return Array.isArray(models) && models.some(hasRecordedStep);
-  });
-  if (sections.length === 0) return config;
-  const llm = { ...asRecord(config.llm) };
-  for (const [key, section] of sections) {
-    llm[key] = {
-      ...asRecord(section),
-      models: (asRecord(section).models as unknown[]).map(withoutRecordedStep),
-    };
-  }
-  return { ...config, llm };
-}
-
-function hasRecordedStep(entry: unknown): boolean {
-  return "auto_reasoning_effort" in asRecord(asRecord(entry).params);
-}
-
-function withoutRecordedStep(entry: unknown): unknown {
-  const { params, ...rest } = asRecord(entry);
-  const { auto_reasoning_effort: recorded, ...kept } = asRecord(params);
-  // Nothing else about the entry moves, and `params` goes when it is empty.
-  if (recorded === undefined) return entry;
-  return Object.keys(kept).length > 0 ? { ...rest, params: kept } : rest;
 }
 
 /** Request model string a view falls back to when it has no override of its own. */

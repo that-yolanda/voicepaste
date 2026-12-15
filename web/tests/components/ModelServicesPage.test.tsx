@@ -161,32 +161,6 @@ test("keeps the first LLM candidate unselected until the user sets it as default
   expect(llm).toHaveValue(value);
 });
 
-test("choosing a default leaves the recorded reasoning steps out of the save", async () => {
-  const model = "deepseek-v4-flash";
-  mocks.config = {
-    model_providers: { added: ["bytedance", "deepseek"] },
-    llm: {
-      provider: "bytedance",
-      bytedance: { models: [] },
-      deepseek: {
-        models: [{ id: model, params: { auto_reasoning_effort: "low", temperature: 0.2 } }],
-      },
-    },
-  };
-  render(<ModelServicesPage />);
-  const llm = screen.getByRole<HTMLSelectElement>("combobox", { name: "大语言（可选）" });
-  await waitFor(() => expect(llm).toBeEnabled());
-
-  fireEvent.change(llm, { target: { value: `deepseek::${model}` } });
-  // The backend owns those steps, and puts its own record back.
-  expect(mocks.save.mock.calls[0][0].llm).toEqual({
-    provider: "deepseek",
-    default_model: model,
-    bytedance: { models: [] },
-    deepseek: { models: [{ id: model, params: { temperature: 0.2 } }] },
-  });
-});
-
 test("keeps the existing LLM default when another provider gets a model", async () => {
   const activeLlm = {
     provider: "bytedance",

@@ -497,9 +497,8 @@ pub struct LlmModelParams {
         skip_serializing_if = "Option::is_none"
     )]
     pub reasoning_effort: Option<ReasoningEffort>,
-    /// Step the automatic chain last succeeded on. The backend records it
-    /// after a polish; of the settings page, only the save that follows a
-    /// detection it ran itself carries it.
+    /// Step the automatic chain last succeeded on. Only the backend records
+    /// it: after a polish, and when a detection of the settings page settles.
     #[serde(
         default,
         deserialize_with = "lenient_reasoning",
@@ -568,47 +567,82 @@ fn param<'a>(entry: &'a serde_norway::Value, key: &str) -> Option<&'a serde_norw
     entry.get("params").and_then(|params| params.get(key))
 }
 
-/// `auto_reasoning_effort` is recorded by the backend after a polish. The
-/// settings page sends it back only in the save that follows a detection it
-/// ran itself; every other save leaves it out. So when the UI saves the whole
-/// config from a snapshot taken before a result was recorded, restore the
-/// stored result from disk.
+/// The model entry a step was found for, when it still is that model: the
+/// entry exists under a built-in provider's section, asks for the same request
+/// string (`model_id` as stored) and has no manual tier.
+fn entry_for_step<'a>(
+    raw: &'a mut serde_norway::Value,
+    provider: &str,
+    entry_id: &str,
+    model_id: Option<&str>,
+) -> Option<&'a mut serde_norway::Value> {
+    // `provider` names a config section, and `llm.provider` is user-editable:
+    // only a built-in one is ever written.
+    if !crate::llm::LLM_PROVIDERS.contains(&provider) {
+        return None;
+    }
+    let entry = llm_model_entries_mut(raw, provider).and_then(|models| {
+        models
+            .iter_mut()
+            .find(|entry| entry.get("id").and_then(serde_norway::Value::as_str) == Some(entry_id))
+    })?;
+    (entry.get("model_id").and_then(serde_norway::Value::as_str) == model_id
+        && param(entry, "reasoning_effort").is_none())
+    .then_some(entry)
+}
+
+/// `auto_reasoning_effort` is the backend's alone to record, after a polish
+/// or a detection of the settings page. A save of the whole config therefore
+/// never keeps what it brings for it: the step is dropped, then the stored
+/// one is put back from disk.
 ///
-/// The result is only reused while nothing that could invalidate it changed:
-/// the entry's manual tier (in either direction, so picking a tier, returning
-/// to automatic and resetting all drop it), the model it requests and the
-/// provider's base URL.
+/// The stored step is only reused while nothing that could invalidate it
+/// changed: the entry's manual tier (in either direction, so picking a tier,
+/// returning to automatic and resetting all drop it), the model it requests
+/// and the provider's base URL.
 fn preserve_auto_reasoning(incoming: &mut serde_norway::Value, on_disk: &serde_norway::Value) {
     for provider in crate::llm::LLM_PROVIDERS {
-        if llm_base_url(incoming, provider) != llm_base_url(on_disk, provider) {
-            continue;
-        }
-        let Some(stored) = llm_model_entries(on_disk, provider) else {
-            continue;
-        };
+        let same_endpoint = llm_base_url(incoming, provider) == llm_base_url(on_disk, provider);
+        let stored = llm_model_entries(on_disk, provider);
         let Some(entries) = llm_model_entries_mut(incoming, provider) else {
             continue;
         };
         for entry in entries {
+            remove_param(entry, "auto_reasoning_effort");
             let Some(id) = entry.get("id").and_then(serde_norway::Value::as_str) else {
                 continue;
             };
-            let stored_entry = stored.iter().find(|candidate| {
-                candidate.get("id").and_then(serde_norway::Value::as_str) == Some(id)
-            });
-            let Some(stored_entry) = stored_entry else {
+            let Some(stored_entry) = stored.and_then(|stored| {
+                stored.iter().find(|candidate| {
+                    candidate.get("id").and_then(serde_norway::Value::as_str) == Some(id)
+                })
+            }) else {
                 continue;
             };
-            let Some(step) = param(stored_entry, "auto_reasoning_effort") else {
-                continue;
-            };
-            let manual_changed = param(entry, "reasoning_effort")
-                != param(stored_entry, "reasoning_effort")
-                || entry.get("model_id") != stored_entry.get("model_id");
-            if manual_changed || param(entry, "auto_reasoning_effort").is_some() {
+            let unchanged = param(entry, "reasoning_effort")
+                == param(stored_entry, "reasoning_effort")
+                && entry.get("model_id") == stored_entry.get("model_id");
+            if !same_endpoint || !unchanged {
                 continue;
             }
-            set_param(entry, "auto_reasoning_effort", step.clone());
+            if let Some(step) = param(stored_entry, "auto_reasoning_effort") {
+                set_param(entry, "auto_reasoning_effort", step.clone());
+            }
+        }
+    }
+}
+
+/// Remove `params.<key>` from a model entry, and `params` with its last key.
+fn remove_param(entry: &mut serde_norway::Value, key: &str) {
+    if let Some(params) = entry
+        .get_mut("params")
+        .and_then(serde_norway::Value::as_mapping_mut)
+    {
+        params.remove(key);
+        if params.is_empty() {
+            if let Some(mapping) = entry.as_mapping_mut() {
+                mapping.remove("params");
+            }
         }
     }
 }
@@ -1855,10 +1889,6 @@ impl ConfigManager {
         step: AutoReasoningStep,
     ) -> Result<bool, crate::errors::AppError> {
         use crate::errors::{AppError, AppErrorCode};
-        // `provider` names a config section: only a built-in one is written.
-        if !crate::llm::LLM_PROVIDERS.contains(&provider) {
-            return Ok(false);
-        }
         let _guard = self.hotkey_updates.lock().unwrap();
         let mut raw = self.get_editable_config()?;
         // A step found at another endpoint says nothing about the model the
@@ -1866,29 +1896,60 @@ impl ConfigManager {
         if llm_base_url(&raw, provider) != base_url {
             return Ok(false);
         }
-        let Some(entry) = llm_model_entries_mut(&mut raw, provider).and_then(|models| {
-            models.iter_mut().find(|entry| {
-                entry.get("id").and_then(serde_norway::Value::as_str) == Some(entry_id)
-            })
-        }) else {
+        let Some(entry) = entry_for_step(&mut raw, provider, entry_id, model_id) else {
             return Ok(false);
         };
-        // The same goes for a step found for another model.
-        if entry.get("model_id").and_then(serde_norway::Value::as_str) != model_id {
-            return Ok(false);
-        }
-        if param(entry, "reasoning_effort").is_some() {
-            return Ok(false);
-        }
         if param(entry, "auto_reasoning_effort").and_then(auto_step_of) != expected {
             return Ok(false);
         }
         let value = serde_norway::to_value(step)
             .map_err(|e| AppError::new(AppErrorCode::ConfigInvalid).with_detail(e.to_string()))?;
         set_param(entry, "auto_reasoning_effort", value);
-        // This path runs unattended: never let a value the typed config cannot
-        // read reach the file, or `read_config_from_disk` would fall back to
-        // defaults for every field.
+        self.write_changed_step(raw)
+    }
+
+    /// Record what a detection of the settings page settled on for a saved
+    /// model: the step, or nothing (`None`) once the model accepts "off". A
+    /// detection is not told which step to expect, so it replaces the stored
+    /// one. Skipped like `remember_auto_reasoning` when the entry is gone,
+    /// now asks for another model (`model_id` as stored), or has a manual tier.
+    pub(crate) fn record_detected_step(
+        &self,
+        provider: &str,
+        entry_id: &str,
+        model_id: Option<&str>,
+        step: Option<AutoReasoningStep>,
+    ) -> Result<bool, crate::errors::AppError> {
+        use crate::errors::{AppError, AppErrorCode};
+        let _guard = self.hotkey_updates.lock().unwrap();
+        let mut raw = self.get_editable_config()?;
+        let Some(entry) = entry_for_step(&mut raw, provider, entry_id, model_id) else {
+            return Ok(false);
+        };
+        if param(entry, "auto_reasoning_effort").and_then(auto_step_of) == step {
+            return Ok(false);
+        }
+        match step {
+            Some(step) => {
+                let value = serde_norway::to_value(step).map_err(|e| {
+                    AppError::new(AppErrorCode::ConfigInvalid).with_detail(e.to_string())
+                })?;
+                set_param(entry, "auto_reasoning_effort", value);
+            }
+            None => remove_param(entry, "auto_reasoning_effort"),
+        }
+        self.write_changed_step(raw)
+    }
+
+    /// With `hotkey_updates` held: write a config whose only change is a
+    /// reasoning step. This path runs unattended, so never let a value the
+    /// typed config cannot read reach the file: `read_config_from_disk` would
+    /// fall back to defaults for every field.
+    fn write_changed_step(
+        &self,
+        raw: serde_norway::Value,
+    ) -> Result<bool, crate::errors::AppError> {
+        use crate::errors::{AppError, AppErrorCode};
         serde_norway::from_value::<AppConfig>(raw.clone())
             .map_err(|e| AppError::new(AppErrorCode::ConfigInvalid).with_detail(e.to_string()))?;
         self.write_config(&raw)?;
@@ -3652,13 +3713,17 @@ mod reasoning_tests {
     }
 
     #[test]
-    fn an_entry_that_already_carries_a_step_is_left_alone() {
+    fn a_step_a_save_brings_is_never_kept() {
+        // Only the backend records steps, so a save from a stale snapshot can
+        // neither set nor change one.
+        let mut none_stored = config_with("{auto_reasoning_effort: low}", "");
+        preserve_auto_reasoning(&mut none_stored, &config_with("{}", ""));
+        assert_eq!(recorded_auto_step(&none_stored), None);
+
         let on_disk = config_with("{auto_reasoning_effort: low}", "");
         let mut incoming = config_with("{auto_reasoning_effort: default}", "");
-
         preserve_auto_reasoning(&mut incoming, &on_disk);
-
-        assert_eq!(recorded_auto_step(&incoming).as_deref(), Some("default"));
+        assert_eq!(recorded_auto_step(&incoming).as_deref(), Some("low"));
     }
 
     #[test]
@@ -3729,22 +3794,71 @@ mod reasoning_tests {
         assert_eq!(params_on_disk(&data).reasoning_effort, Some(Off));
     }
 
+    // ── recording what a detection of the settings page settled on ─────────
+
     #[test]
-    fn saving_a_step_detected_by_the_settings_page_keeps_it() {
+    fn a_detected_step_is_recorded_and_a_later_detection_replaces_or_clears_it() {
         let (data, _resources, manager) = manager_with_model(None);
-        // What the page sends right after a detection: the entry with the step.
-        let mut config = manager.load_config().unwrap();
-        let models = config.llm.qwen.as_mut().unwrap().models.as_mut().unwrap();
-        models[0].params = Some(LlmModelParams {
-            auto_reasoning_effort: Some(Low),
-            temperature: Some(0.2),
-            ..Default::default()
-        });
 
-        manager
-            .save_config(&serde_norway::to_value(config).unwrap())
-            .unwrap();
-
+        assert!(manager
+            .record_detected_step("qwen", "m1", None, Some(Low))
+            .unwrap());
         assert_eq!(params_on_disk(&data).auto_reasoning_effort, Some(Low));
+        assert!(manager
+            .record_detected_step("qwen", "m1", None, Some(On))
+            .unwrap());
+        assert_eq!(params_on_disk(&data).auto_reasoning_effort, Some(On));
+        // The model came to accept "off": the step goes, and `params` with it.
+        assert!(manager
+            .record_detected_step("qwen", "m1", None, None)
+            .unwrap());
+        assert_eq!(params_on_disk(&data), LlmModelParams::default());
+    }
+
+    #[test]
+    fn recording_a_step_that_is_already_stored_writes_nothing() {
+        let (_data, _resources, manager) = manager_with_model(None);
+
+        assert!(!manager
+            .record_detected_step("qwen", "m1", None, None)
+            .unwrap());
+        manager
+            .record_detected_step("qwen", "m1", None, Some(Low))
+            .unwrap();
+        assert!(!manager
+            .record_detected_step("qwen", "m1", None, Some(Low))
+            .unwrap());
+    }
+
+    #[test]
+    fn a_detection_leaves_a_manual_tier_to_its_user() {
+        // The user's tier is sent as picked; no detected step is kept beside it.
+        let chosen = LlmModelParams {
+            reasoning_effort: Some(High),
+            ..Default::default()
+        };
+        let (data, _resources, manager) = manager_with_model(Some(chosen.clone()));
+
+        assert!(!manager
+            .record_detected_step("qwen", "m1", None, Some(Low))
+            .unwrap());
+        assert_eq!(params_on_disk(&data), chosen);
+    }
+
+    #[test]
+    fn a_detection_records_nothing_for_a_model_that_is_no_longer_there() {
+        let (_data, _resources, manager) = manager_with_model(None);
+
+        for (provider, entry, model) in [
+            ("qwen", "removed-model", None),
+            ("qwen", "m1", Some("another-request-string")),
+            ("not-a-provider", "m1", None),
+            ("../qwen", "m1", None),
+        ] {
+            assert!(!manager
+                .record_detected_step(provider, entry, model, Some(Low))
+                .unwrap());
+        }
+        assert_eq!(stored_params(&manager).auto_reasoning_effort, None);
     }
 }

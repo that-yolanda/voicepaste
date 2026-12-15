@@ -39,13 +39,14 @@ export function useModelTest(
   const active = useRef<{ id: string; signature: string } | null>(null);
   const signature = () =>
     JSON.stringify([target?.providerId, target?.modelId, target?.getConfig()], (key, value) => {
-      // A recorded step is written by requests, not read by them, and a save
-      // puts the steps of other entries back: neither may cancel a running
-      // detection.
-      if (key === "auto_reasoning_effort") return undefined;
-      return value && typeof value === "object" && !Array.isArray(value)
-        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
-        : value;
+      // A recorded step is not read by a test, and recording one reloads the
+      // config: neither it, nor a `params` it leaves empty, may cancel a
+      // request that is running.
+      if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+      const entries = Object.entries(value)
+        .filter(([name]) => key !== "params" || name !== "auto_reasoning_effort")
+        .sort(([a], [b]) => a.localeCompare(b));
+      return key === "params" && entries.length === 0 ? undefined : Object.fromEntries(entries);
     });
 
   const cancel = useCallback(() => {

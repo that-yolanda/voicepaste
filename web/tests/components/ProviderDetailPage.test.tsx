@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   registryChange: vi.fn(),
   testModel: vi.fn(),
   cancelTest: vi.fn(),
+  recordStep: vi.fn(),
   openExternal: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("@/settings/SettingsProvider", () => ({
@@ -34,6 +35,7 @@ vi.mock("@/settings/bridge", () => ({
   removeAsrModel: mocks.removeAsrModel,
   testModel: mocks.testModel,
   cancelModelTest: mocks.cancelTest,
+  recordAutoReasoningStep: mocks.recordStep,
 }));
 const models = registry.models as RegistryModel[];
 const providers = registry.providers as RegistryProvider[];
@@ -84,6 +86,7 @@ beforeEach(() => {
   mocks.registryChange.mockReset();
   mocks.testModel.mockResolvedValue({ output: "Hello", elapsed_ms: 1000 });
   mocks.cancelTest.mockResolvedValue(undefined);
+  mocks.recordStep.mockReset().mockResolvedValue(true);
 });
 afterEach(cleanup);
 
@@ -576,6 +579,29 @@ function letSavesApply(view: ReturnType<typeof detail>, provider: RegistryProvid
   });
 }
 
+/**
+ * Let the backend record reasoning steps, as it does after a detection: what
+ * is recorded is what the next load of the config returns.
+ */
+function letBackendRecord(view: ReturnType<typeof detail>, provider: RegistryProvider) {
+  letSavesApply(view, provider);
+  mocks.recordStep.mockImplementation(
+    async (providerId: string, entryId: string, _modelId: string | null, step: string | null) => {
+      const llm = { ...(mocks.config.llm as Record<string, unknown>) };
+      const section = { ...(llm[providerId] as { models: SavedEntry[] }) };
+      section.models = section.models.map((entry) => {
+        if (entry.id !== entryId) return entry;
+        const params = { ...entry.params };
+        if (step) params.auto_reasoning_effort = step;
+        else delete params.auto_reasoning_effort;
+        return { ...entry, params: Object.keys(params).length > 0 ? params : undefined };
+      });
+      llm[providerId] = section;
+      mocks.config = { ...mocks.config, llm };
+    },
+  );
+}
+
 /** Start adding a custom LLM model of a provider, with all that "add" requires filled in. */
 function openNewLlmModel(
   id = "new-model",
@@ -634,8 +660,13 @@ test("adding a model finds its reasoning step with one request and stores it", a
   );
   expect(mocks.save).toHaveBeenCalledOnce();
   expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
-    { id: "new-model", name: "New LLM", params: { auto_reasoning_effort: "low" } },
+    { id: "new-model", name: "New LLM" },
   ]);
+  // The step is the backend's to record, and only once the model exists.
+  expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith("bytedance", "new-model", null, "low");
+  expect(mocks.save.mock.invocationCallOrder[0]).toBeLessThan(
+    mocks.recordStep.mock.invocationCallOrder[0],
+  );
 });
 
 test("a detection that settles on off reports it but stores nothing", async () => {
@@ -653,6 +684,7 @@ test("a detection that settles on off reports it but stores nothing", async () =
   expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
     { id: "new-model", name: "New LLM" },
   ]);
+  expect(mocks.recordStep).not.toHaveBeenCalled();
 });
 
 test("a failed detection still adds the model and says why", async () => {
@@ -666,6 +698,7 @@ test("a failed detection still adds the model and says why", async () => {
   expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
     { id: "new-model", name: "New LLM" },
   ]);
+  expect(mocks.recordStep).not.toHaveBeenCalled();
 });
 
 test("a detection that takes too long is cancelled and the model is still added", async () => {
@@ -694,6 +727,7 @@ test("a detection that takes too long is cancelled and the model is still added"
     expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
       { id: "new-model", name: "New LLM" },
     ]);
+    expect(mocks.recordStep).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();
   }
@@ -717,9 +751,7 @@ test("a test made in the add dialog is reused instead of detected again", async 
   await waitFor(GONE);
   expect(mocks.testModel).toHaveBeenCalledOnce();
   expect(screen.queryByText("推理检测结果：low")).not.toBeInTheDocument();
-  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
-    { id: "new-model", name: "New LLM", params: { auto_reasoning_effort: "low" } },
-  ]);
+  expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith("bytedance", "new-model", null, "low");
 });
 
 test("a step found before the model id changed is detected again for the new model", async () => {
@@ -742,9 +774,12 @@ test("a step found before the model id changed is detected again for the new mod
   await waitFor(GONE);
   expect(mocks.testModel).toHaveBeenCalledTimes(2);
   expect(mocks.testModel.mock.calls[1].slice(1, 4)).toEqual(["bytedance", "second-model", "llm"]);
-  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
-    { id: "second-model", name: "New LLM", params: { auto_reasoning_effort: "low" } },
-  ]);
+  expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith(
+    "bytedance",
+    "second-model",
+    null,
+    "low",
+  );
 });
 
 test("a model added with a manual tier is not detected", async () => {
@@ -756,6 +791,7 @@ test("a model added with a manual tier is not detected", async () => {
 
   await waitFor(GONE);
   expect(mocks.testModel).not.toHaveBeenCalled();
+  expect(mocks.recordStep).not.toHaveBeenCalled();
   expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
     { id: "new-model", name: "New LLM", params: { reasoning_effort: "high" } },
   ]);
@@ -775,9 +811,12 @@ test("the dialog cannot close while a detection is settling the step", async () 
   pending.answer({ output: "Hello", elapsed_ms: 1000, reasoning_step: "default" });
   expect(await screen.findByText("推理检测结果：default")).toBeInTheDocument();
   await waitFor(GONE);
-  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
-    { id: "new-model", name: "New LLM", params: { auto_reasoning_effort: "default" } },
-  ]);
+  expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith(
+    "bytedance",
+    "new-model",
+    null,
+    "default",
+  );
 });
 
 test("the form is locked while the step of a new model is being settled", async () => {
@@ -795,9 +834,7 @@ test("the form is locked while the step of a new model is being settled", async 
 
   pending.answer({ output: "Hello", elapsed_ms: 1000, reasoning_step: "low" });
   await waitFor(GONE);
-  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
-    { id: "new-model", name: "New LLM", params: { auto_reasoning_effort: "low" } },
-  ]);
+  expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith("bytedance", "new-model", null, "low");
 });
 
 test("a detection that times out in a saved model's dialog leaves the test button usable", async () => {
@@ -832,19 +869,27 @@ test.each([
   [
     "a tier can be asked for",
     { mandatory: true, supported_efforts: ["max", "high", "low"] },
-    { params: { auto_reasoning_effort: "low" } },
+    "low",
   ],
-  ["allowed to switch reasoning off", { mandatory: false }, {}],
-])("an OpenRouter model from the list takes its step from the catalog: %s", async (_name, reasoning, expected) => {
+  ["allowed to switch reasoning off", { mandatory: false }, null],
+])("an OpenRouter model from the list takes its step from the catalog: %s", async (_name, reasoning, recorded) => {
   const view = detail(openrouter);
-  letSavesApply(view, openrouter);
+  letBackendRecord(view, openrouter);
 
   await addFromCatalog({ id: "vendor/model", reasoning });
   await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
 
   expect(mocks.save.mock.calls[0][0].llm.openrouter.models).toEqual([
-    { id: "vendor/model", name: "vendor/model", ...expected },
+    { id: "vendor/model", name: "vendor/model" },
   ]);
+  // The catalog's answer is recorded without a request, and "off" records nothing.
+  expect(mocks.recordStep).toHaveBeenCalledTimes(recorded ? 1 : 0);
+  if (recorded) {
+    expect(mocks.recordStep).toHaveBeenCalledWith("openrouter", "vendor/model", null, recorded);
+    await waitFor(() =>
+      expect(reasoningField(within(screen.getByRole("dialog")))).toHaveValue(recorded),
+    );
+  }
   expect(mocks.testModel).not.toHaveBeenCalled();
   expect(screen.queryByText(/推理检测结果/)).not.toBeInTheDocument();
   await waitFor(() =>
@@ -878,6 +923,13 @@ test("an OpenRouter model the catalog says nothing about is detected once it is 
     "llm",
     expect.any(String),
   );
+  // A detection that finds "off" clears the record instead of setting one.
+  expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith(
+    "openrouter",
+    "vendor/model",
+    null,
+    null,
+  );
 });
 
 test("a model taken from a list without catalog facts is detected once it is added", async () => {
@@ -887,17 +939,19 @@ test("a model taken from a list without catalog facts is detected once it is add
     reasoning_step: "low",
   });
   const view = detail(bytedance);
-  letSavesApply(view, bytedance);
+  letBackendRecord(view, bytedance);
 
   await addFromCatalog({ id: "listed-model" });
   expect(await screen.findByText("推理检测结果：low")).toBeInTheDocument();
-  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
-  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
-    { id: "listed-model", name: "listed-model" },
-  ]);
-  expect(mocks.save.mock.calls[1][0].llm.bytedance.models).toEqual([
-    { id: "listed-model", name: "listed-model", params: { auto_reasoning_effort: "low" } },
-  ]);
+  await waitFor(() => expect(mocks.recordStep).toHaveBeenCalledOnce());
+  expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith(
+    "bytedance",
+    "listed-model",
+    null,
+    "low",
+  );
+  // One save, of the model: the step went straight to the backend.
+  expect(mocks.save).toHaveBeenCalledOnce();
   await waitFor(() =>
     expect(reasoningField(within(screen.getByRole("dialog")))).toHaveValue("low"),
   );
@@ -909,16 +963,102 @@ test("a test in automatic mode records the step it found", async () => {
     elapsed_ms: 1000,
     reasoning_step: "low",
   });
-  const dialog = openSavedLlmModel(detail(bytedance));
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view);
+  letBackendRecord(view, bytedance);
 
   fireEvent.click(dialog().getByRole("button", { name: "测试" }));
 
   expect(await screen.findByText("模型请求成功（本次请求：low）")).toBeInTheDocument();
   await waitFor(() => expect(reasoningField(dialog())).toHaveValue("low"));
-  expect(mocks.save).toHaveBeenCalledOnce();
-  expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
-    { id: "chosen", params: { auto_reasoning_effort: "low" } },
-  ]);
+  // The backend alone records steps: nothing goes through a save of the config.
+  expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith("bytedance", "chosen", null, "low");
+  expect(mocks.save).not.toHaveBeenCalled();
+});
+
+test("a step recorded after one test does not cancel the next one", async () => {
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view);
+  // The first answer is recorded at once. The reload that shows it comes late,
+  // after a second test has begun: the recorded step is nothing a test reads.
+  const reloaded = pendingAnswer<void>();
+  mocks.refresh.mockImplementationOnce(async () => {
+    await reloaded.promise;
+    const llm = { ...(mocks.config.llm as Record<string, unknown>) };
+    llm.bytedance = { models: [{ id: "chosen", params: { auto_reasoning_effort: "low" } }] };
+    mocks.config = { ...mocks.config, llm };
+    view.rerender(detailNode(bytedance));
+  });
+  const second = pendingAnswer<{ output: string; elapsed_ms: number; reasoning_step: string }>();
+  mocks.testModel.mockResolvedValueOnce({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "low",
+  });
+  mocks.testModel.mockReturnValueOnce(second.promise);
+
+  fireEvent.click(dialog().getByRole("button", { name: "测试" }));
+  await waitFor(() => expect(mocks.recordStep).toHaveBeenCalledOnce());
+  fireEvent.click(dialog().getByRole("button", { name: "测试" }));
+  expect(mocks.testModel).toHaveBeenCalledTimes(2);
+
+  reloaded.answer();
+  await settleAnswers();
+  expect(mocks.cancelTest).not.toHaveBeenCalled();
+
+  second.answer({ output: "Hello", elapsed_ms: 1000, reasoning_step: "low" });
+  await waitFor(() => expect(mocks.recordStep).toHaveBeenCalledTimes(2));
+});
+
+test("a test that finds off again clears the recorded step", async () => {
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "none",
+  });
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view, { auto_reasoning_effort: "low" });
+  letBackendRecord(view, bytedance);
+
+  fireEvent.click(dialog().getByRole("button", { name: "测试" }));
+
+  expect(await screen.findByText("模型请求成功（本次请求：none）")).toBeInTheDocument();
+  // What the field shows and what the next polish sends follow the answer.
+  await waitFor(() =>
+    expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith("bytedance", "chosen", null, null),
+  );
+  await waitFor(() => expect(reasoningField(dialog())).toHaveValue("none"));
+});
+
+test("a test in manual mode sends the user's tier and records nothing", async () => {
+  // Even a report of "off" changes nothing: the tier is the user's to change.
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "none",
+  });
+  const dialog = openSavedLlmModel(detail(bytedance), { reasoning_effort: "low" });
+
+  fireEvent.click(dialog().getByRole("button", { name: "测试" }));
+
+  expect(await screen.findByText("模型请求成功（本次请求：none）")).toBeInTheDocument();
+  expect(mocks.testModel).toHaveBeenCalledWith(
+    expect.objectContaining({
+      llm: expect.objectContaining({
+        bytedance: expect.objectContaining({
+          models: [{ id: "chosen", params: { reasoning_effort: "low" } }],
+        }),
+      }),
+    }),
+    "bytedance",
+    "chosen",
+    "llm",
+    expect.any(String),
+  );
+  expect(mocks.recordStep).not.toHaveBeenCalled();
+  expect(mocks.save).not.toHaveBeenCalled();
+  expect(reasoningField(dialog())).toHaveValue("low");
+  expect(dialog().getByRole("button", { name: "手动" })).toHaveAttribute("aria-pressed", "true");
 });
 
 test("a custom gateway has no reasoning row, so its test records no step", async () => {
@@ -941,6 +1081,7 @@ test("a custom gateway has no reasoning row, so its test records no step", async
 
   expect(await screen.findByText("模型请求成功（本次请求：default）")).toBeInTheDocument();
   expect(mocks.save).not.toHaveBeenCalled();
+  expect(mocks.recordStep).not.toHaveBeenCalled();
 });
 
 test("changing the model id in automatic mode replaces the recorded step", async () => {
@@ -949,22 +1090,32 @@ test("changing the model id in automatic mode replaces the recorded step", async
     elapsed_ms: 1000,
     reasoning_step: "default",
   });
-  const dialog = openSavedLlmModel(detail(bytedance), { auto_reasoning_effort: "low" });
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view, { auto_reasoning_effort: "low" });
+  letBackendRecord(view, bytedance);
   expect(reasoningField(dialog())).toHaveValue("low");
 
   const id = dialog().getByRole("textbox", { name: "Model ID" });
   fireEvent.change(id, { target: { value: "other-model" } });
   fireEvent.blur(id);
 
-  // The edit goes out without the old step; the detection brings the new one.
-  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
+  // The edit is saved first: the step of the model requested before is gone by
+  // then, and the detection brings the new one.
+  await waitFor(() => expect(mocks.recordStep).toHaveBeenCalledOnce());
+  expect(mocks.save).toHaveBeenCalledOnce();
   expect(mocks.save.mock.calls[0][0].llm.bytedance.models).toEqual([
     { id: "chosen", model_id: "other-model" },
   ]);
-  expect(mocks.save.mock.calls[1][0].llm.bytedance.models).toEqual([
-    { id: "chosen", model_id: "other-model", params: { auto_reasoning_effort: "default" } },
-  ]);
+  expect(mocks.save.mock.invocationCallOrder[0]).toBeLessThan(
+    mocks.testModel.mock.invocationCallOrder[0],
+  );
   expect(await screen.findByText("推理检测结果：default")).toBeInTheDocument();
+  expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith(
+    "bytedance",
+    "chosen",
+    "other-model",
+    "default",
+  );
   expect(mocks.testModel).toHaveBeenCalledWith(
     expect.objectContaining({
       llm: expect.objectContaining({
@@ -981,6 +1132,44 @@ test("changing the model id in automatic mode replaces the recorded step", async
   await waitFor(() => expect(reasoningField(dialog())).toHaveValue("default"));
 });
 
+test("a test still running when the model ID changes records nothing for the new model", async () => {
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "default",
+  });
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view);
+  letBackendRecord(view, bytedance);
+  const running = pendingAnswer<{
+    output: string;
+    elapsed_ms: number;
+    reasoning_step: string;
+  }>();
+  mocks.testModel.mockReturnValueOnce(running.promise);
+  fireEvent.click(dialog().getByRole("button", { name: "测试" }));
+
+  const written = holdNextSave();
+  rebind(dialog, "other-model");
+  // The old model's answer comes while the new request string is still being
+  // saved: it must not be handed to the backend under the new model.
+  running.answer({ output: "Hello", elapsed_ms: 1000, reasoning_step: "low" });
+  await settleAnswers();
+  expect(mocks.recordStep).not.toHaveBeenCalled();
+
+  // The step that ends up recorded is the new model's own.
+  written();
+  await waitFor(() => expect(mocks.testModel).toHaveBeenCalledTimes(2));
+  await waitFor(() =>
+    expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith(
+      "bytedance",
+      "chosen",
+      "other-model",
+      "default",
+    ),
+  );
+});
+
 test("changing the model id in manual mode detects nothing", async () => {
   const dialog = openSavedLlmModel(detail(bytedance), { reasoning_effort: "high" });
 
@@ -990,70 +1179,7 @@ test("changing the model id in manual mode detects nothing", async () => {
 
   await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
   expect(mocks.testModel).not.toHaveBeenCalled();
-});
-
-test("a save that is not a detection leaves other models' recorded steps out", async () => {
-  const view = detail(bytedance);
-  letSavesApply(view, bytedance);
-  // Another load of the config, as the app gets it: a new object each time.
-  mocks.config = {
-    audio: { provider: "" },
-    llm: {
-      provider: "deepseek",
-      bytedance: { models: [{ id: "chosen" }] },
-      qwen: { models: [{ id: "q-model", params: { auto_reasoning_effort: "low" } }] },
-    },
-  };
-  fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
-  fireEvent.click(screen.getByRole("button", { name: "配置 chosen" }));
-
-  // "使用模型" saves the whole config. The step qwen's model had recorded stays the backend's.
-  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "使用模型" }));
-  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
-  expect(mocks.save.mock.calls[0][0].llm).toEqual({
-    provider: "bytedance",
-    default_model: "chosen",
-    bytedance: { models: [{ id: "chosen" }] },
-    qwen: { models: [{ id: "q-model" }] },
-  });
-});
-
-test("a rebind's own save does not cancel its detection when other steps come back", async () => {
-  const request = pendingAnswer<{ output: string; elapsed_ms: number; reasoning_step?: string }>();
-  mocks.testModel.mockImplementationOnce(() => request.promise);
-  const view = detail(bytedance);
-  const dialog = openSavedLlmModel(view, undefined, bytedance, [
-    { id: "chosen", params: { auto_reasoning_effort: "low" } },
-    { id: "other", params: { auto_reasoning_effort: "low" } },
-  ]);
-  // Like the backend: every save puts the recorded step of an untouched entry back, and
-  // answers over IPC, which is after the detection has started.
-  mocks.save.mockImplementation(async (next) => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    const models = next.llm.bytedance.models.map((model: { id: string }) =>
-      model.id === "other" ? { ...model, params: { auto_reasoning_effort: "low" } } : model,
-    );
-    mocks.config = {
-      ...next,
-      llm: { ...next.llm, bytedance: { ...next.llm.bytedance, models } },
-    };
-  });
-
-  rebind(dialog, "other-model");
-  await waitFor(() => expect(mocks.testModel).toHaveBeenCalledOnce());
-  // The save's refresh has brought "other" and its step back by now. That is not a change
-  // of what is being detected.
-  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledOnce());
-  await waitFor(() => expect(reasoningField(dialog())).toBeInTheDocument());
-  expect(dialog().getByRole("textbox", { name: "Model ID" })).toHaveValue("other-model");
-  expect(mocks.cancelTest).not.toHaveBeenCalled();
-
-  request.answer({ output: "Hello", elapsed_ms: 1000, reasoning_step: "default" });
-  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
-  expect(mocks.save.mock.calls[1][0].llm.bytedance.models).toEqual([
-    { id: "chosen", model_id: "other-model", params: { auto_reasoning_effort: "default" } },
-    { id: "other" },
-  ]);
+  expect(mocks.recordStep).not.toHaveBeenCalled();
 });
 
 test("clearing the request string looks the model's own id up in the catalog", async () => {
@@ -1065,16 +1191,17 @@ test("clearing the request string looks the model's own id up in the catalog", a
   const dialog = openSavedLlmModel(view, undefined, openrouter, [
     { id: "chosen", model_id: "vendor/override" },
   ]);
+  letBackendRecord(view, openrouter);
   expect(dialog().getByRole("textbox", { name: "Model ID" })).toHaveValue("vendor/override");
 
   rebind(dialog, "");
 
-  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
   expect(mocks.save.mock.calls[0][0].llm.openrouter.models).toEqual([{ id: "chosen" }]);
   // What the catalog says about the model the entry asks for now, without a request.
-  expect(mocks.save.mock.calls[1][0].llm.openrouter.models).toEqual([
-    { id: "chosen", params: { auto_reasoning_effort: "low" } },
-  ]);
+  await waitFor(() =>
+    expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith("openrouter", "chosen", null, "low"),
+  );
   expect(mocks.testModel).not.toHaveBeenCalled();
 });
 
@@ -1099,6 +1226,7 @@ test("a catalog answer that arrives after the model was removed stores nothing",
   // Nothing brings the removed model back.
   expect(mocks.save).toHaveBeenCalledTimes(2);
   expect(mocks.save.mock.calls[1][0].llm.openrouter.models).toEqual([]);
+  expect(mocks.recordStep).not.toHaveBeenCalled();
 });
 
 test("a catalog answer for a model the entry no longer asks for is dropped", async () => {
@@ -1122,6 +1250,7 @@ test("a catalog answer for a model the entry no longer asks for is dropped", asy
     [{ id: "chosen", model_id: "first-model" }],
     [{ id: "chosen", model_id: "second-model" }],
   ]);
+  expect(mocks.recordStep).not.toHaveBeenCalled();
 });
 
 test("a catalog lookup that does not answer does not hold up adding past ten seconds", async () => {

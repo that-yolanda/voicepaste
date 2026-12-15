@@ -895,7 +895,12 @@ pub(crate) async fn call_llm(
         Some(tier) => (vec![ReasoningStep::Tier(tier)], 0, None, false),
         None => {
             let steps = automatic_chain(&resolved.provider);
-            let saved = params.and_then(|p| p.auto_reasoning_effort);
+            // The settings test asks again from the start, so that its answer
+            // can replace the stored step.
+            let saved = match purpose {
+                LlmPurpose::Test => None,
+                LlmPurpose::Polish { .. } => params.and_then(|p| p.auto_reasoning_effort),
+            };
             // A stored step this provider's chain cannot express counts as unset.
             let at = saved
                 .and_then(|step| {
@@ -2242,25 +2247,23 @@ mod tests {
 
         #[tokio::test]
         async fn the_automatic_chain_walks_the_steps_of_its_provider() {
-            // (provider, saved step, [(what a request carries, how it is answered)],
-            // step the accepted request is reported as).
+            // (provider, [(what a request carries, how it is answered)], step
+            // the accepted request is reported as).
             let off_qwen = json!({ "enable_thinking": false });
             let low_qwen = json!({ "enable_thinking": true, "reasoning_effort": "low" });
             let scenarios = [
                 // A tiered interface: "off" is refused, the lowest tier is taken.
                 (
                     "qwen",
-                    None,
                     vec![
-                        (off_qwen.clone(), refused("off is not allowed")),
-                        (low_qwen.clone(), reply("ok")),
+                        (off_qwen, refused("off is not allowed")),
+                        (low_qwen, reply("ok")),
                     ],
                     "low",
                 ),
                 // A tiered interface that refuses the lowest tier too: no parameter.
                 (
                     "openrouter",
-                    None,
                     vec![
                         (
                             json!({ "reasoning": { "effort": "none" } }),
@@ -2277,7 +2280,6 @@ mod tests {
                 // A switch-only interface: all it can do is turn reasoning on.
                 (
                     "siliconflow",
-                    None,
                     vec![
                         (json!({ "enable_thinking": false }), refused("must be true")),
                         (json!({ "enable_thinking": true }), reply("ok")),
@@ -2287,7 +2289,6 @@ mod tests {
                 // The compatibility layer ignores tiers: only "off" is expressible.
                 (
                     "anthropic",
-                    None,
                     vec![
                         (
                             json!({ "thinking": { "type": "disabled" } }),
@@ -2297,37 +2298,15 @@ mod tests {
                     ],
                     "default",
                 ),
-                // A saved step is where the next request starts: "off" is not
-                // asked for again, and the chain only moves on from there.
-                (
-                    "qwen",
-                    Some(AutoReasoningStep::Low),
-                    vec![
-                        (low_qwen, refused("no longer a tier")),
-                        (json!({}), reply("ok")),
-                    ],
-                    "default",
-                ),
-                // A saved step this provider's chain cannot express counts as unset.
-                (
-                    "openai",
-                    Some(AutoReasoningStep::On),
-                    vec![(json!({ "reasoning_effort": "none" }), reply("ok"))],
-                    "none",
-                ),
             ];
 
-            for (provider, saved, routes, reported) in scenarios {
+            for (provider, routes, reported) in scenarios {
                 let server = MockServer::start().await;
                 for (fields, response) in &routes {
                     on_body(&server, fields.clone(), response.clone(), 1).await;
                 }
-                let params = saved.map(|step| LlmModelParams {
-                    auto_reasoning_effort: Some(step),
-                    ..Default::default()
-                });
 
-                let answer = test_call(&server_config(provider, &server, params))
+                let answer = test_call(&server_config(provider, &server, None))
                     .await
                     .unwrap();
 
@@ -2491,15 +2470,27 @@ mod tests {
                 .and_then(|params| params.auto_reasoning_effort)
         }
 
-        /// `config.yaml` content with the Qwen model of `server_config` as the
-        /// only polishing model, built from a default `AppConfig` so every
-        /// required section is present.
-        fn config_yaml(server: &MockServer) -> String {
+        /// `config.yaml` content with one model of `provider`, carrying `params`,
+        /// as the only polishing model; built from a default `AppConfig` so
+        /// every required section is present.
+        fn config_yaml(
+            provider: &str,
+            server: &MockServer,
+            params: Option<LlmModelParams>,
+        ) -> String {
             let app = AppConfig {
-                llm: server_config("qwen", server, None),
+                llm: server_config(provider, server, params),
                 ..Default::default()
             };
             serde_norway::to_string(&app).unwrap()
+        }
+
+        /// The params of a model whose automatic mode starts from `step`.
+        fn with_saved_step(step: AutoReasoningStep) -> Option<LlmModelParams> {
+            Some(LlmModelParams {
+                auto_reasoning_effort: Some(step),
+                ..Default::default()
+            })
         }
 
         async fn polish(manager: &ConfigManager) -> PolishOutcome {
@@ -2534,7 +2525,7 @@ mod tests {
                 2,
             )
             .await;
-            let (data, resources, manager) = manager_with(&config_yaml(&server));
+            let (data, resources, manager) = manager_with(&config_yaml("qwen", &server, None));
 
             assert!(
                 matches!(polish(&manager).await, PolishOutcome::Polished(text) if text == "ok")
@@ -2565,7 +2556,7 @@ mod tests {
         async fn polish_success_on_off_records_nothing() {
             let server = MockServer::start().await;
             on_body(&server, json!({ "enable_thinking": false }), reply("ok"), 1).await;
-            let (data, _resources, manager) = manager_with(&config_yaml(&server));
+            let (data, _resources, manager) = manager_with(&config_yaml("qwen", &server, None));
 
             assert!(matches!(polish(&manager).await, PolishOutcome::Polished(_)));
             assert_eq!(stored_auto_step(&manager), None);
@@ -2574,23 +2565,49 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn settings_test_never_records_a_step() {
+        async fn a_polish_starts_from_the_saved_step_and_only_moves_on() {
             let server = MockServer::start().await;
+            let low = json!({ "enable_thinking": true, "reasoning_effort": "low" });
+            on_body(&server, low.clone(), refused("no longer a tier"), 1).await;
+            on_body(&server, json!({}), reply("ok"), 1).await;
+            let saved = with_saved_step(AutoReasoningStep::Low);
+            let (_data, _resources, manager) = manager_with(&config_yaml("qwen", &server, saved));
+
+            assert!(matches!(polish(&manager).await, PolishOutcome::Polished(_)));
+            // "off" is not asked for again: the chain only moves on from there.
+            assert_eq!(sent_reasoning(&server).await, vec![low, json!({})]);
+        }
+
+        #[tokio::test]
+        async fn a_saved_step_the_chain_cannot_express_counts_as_unset() {
+            // OpenAI's chain is off → low → default: it has no "on".
+            let server = MockServer::start().await;
+            let off = json!({ "reasoning_effort": "none" });
+            on_body(&server, off.clone(), reply("ok"), 1).await;
+            let saved = with_saved_step(AutoReasoningStep::On);
+            let (_data, _resources, manager) = manager_with(&config_yaml("openai", &server, saved));
+
+            assert!(matches!(polish(&manager).await, PolishOutcome::Polished(_)));
+            assert_eq!(sent_reasoning(&server).await, vec![off]);
+        }
+
+        #[tokio::test]
+        async fn settings_test_asks_again_from_the_start_and_records_nothing() {
+            // A step is saved and would spare the refused request. The test
+            // asks again all the same: its answer may replace the saved step.
+            let server = MockServer::start().await;
+            let off = json!({ "enable_thinking": false });
+            let low = json!({ "enable_thinking": true, "reasoning_effort": "low" });
             on_body(
                 &server,
-                json!({ "enable_thinking": false }),
+                off.clone(),
                 refused("enable_thinking is restricted to True"),
                 1,
             )
             .await;
-            on_body(
-                &server,
-                json!({ "enable_thinking": true, "reasoning_effort": "low" }),
-                reply("ok"),
-                1,
-            )
-            .await;
-            let (_data, _resources, manager) = manager_with(&config_yaml(&server));
+            on_body(&server, low.clone(), reply("ok"), 1).await;
+            let saved = with_saved_step(AutoReasoningStep::Low);
+            let (_data, _resources, manager) = manager_with(&config_yaml("qwen", &server, saved));
 
             let config = manager.load_config().unwrap();
             let reply = call_llm(
@@ -2604,7 +2621,9 @@ mod tests {
             .unwrap();
 
             assert_eq!(reply.reasoning_step, "low");
-            assert_eq!(stored_auto_step(&manager), None);
+            assert_eq!(sent_reasoning(&server).await, vec![off, low]);
+            // What a polish recorded is the backend's to replace.
+            assert_eq!(stored_auto_step(&manager), Some(AutoReasoningStep::Low));
         }
     }
 

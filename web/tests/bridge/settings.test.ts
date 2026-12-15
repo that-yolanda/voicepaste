@@ -42,6 +42,7 @@ import {
   onUpdateProgress,
   openExternalUrl,
   openHelpGuide,
+  recordAutoReasoningStep,
   recordHotkey,
   reinitHotkey,
   removeAsrModel,
@@ -177,6 +178,23 @@ describe("settings bridge — data methods", () => {
     await removeAsrModel("openrouter-vendor-model");
     expect(invoke).toHaveBeenCalledWith("remove_asr_model", {
       modelId: "openrouter-vendor-model",
+    });
+  });
+
+  it("recordAutoReasoningStep invokes record_auto_reasoning_step, null meaning clear", async () => {
+    await recordAutoReasoningStep("qwen", "m1", null, "low");
+    expect(invoke).toHaveBeenCalledWith("record_auto_reasoning_step", {
+      providerId: "qwen",
+      entryId: "m1",
+      modelId: null,
+      step: "low",
+    });
+    await recordAutoReasoningStep("qwen", "m1", "vendor/m", null);
+    expect(invoke).toHaveBeenLastCalledWith("record_auto_reasoning_step", {
+      providerId: "qwen",
+      entryId: "m1",
+      modelId: "vendor/m",
+      step: null,
     });
   });
 

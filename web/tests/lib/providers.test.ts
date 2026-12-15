@@ -19,11 +19,9 @@ import {
   withAddedProvider,
   withAsrCredential,
   withAsrModelVisible,
-  withAutoReasoningStep,
   withDefaultLlmModel,
   withLlmCredential,
   withLlmModels,
-  withoutAutoReasoningSteps,
   withoutProvider,
   withReasoningEffort,
 } from "@/settings/lib/providers";
@@ -227,76 +225,6 @@ describe("llm model lists", () => {
     // Nothing valid is left to send, so no parameters are carried at all.
     expect(withReasoningEffort({ reasoning_effort: "high" }, undefined)).toBeUndefined();
     expect(withReasoningEffort(undefined, undefined)).toBeUndefined();
-  });
-
-  test("a manual tier drops a recorded step, whichever way the mode goes", () => {
-    expect(withReasoningEffort({ auto_reasoning_effort: "low" }, "high")).toEqual({
-      reasoning_effort: "high",
-    });
-    expect(withReasoningEffort({ auto_reasoning_effort: "low" }, undefined)).toBeUndefined();
-  });
-
-  test("a detected step is stored unless the detection settled on off or nothing", () => {
-    expect(withAutoReasoningStep({ temperature: 0.2 }, "low")).toEqual({
-      temperature: 0.2,
-      auto_reasoning_effort: "low",
-    });
-    expect(withAutoReasoningStep({ temperature: 0.2 }, "default")).toEqual({
-      temperature: 0.2,
-      auto_reasoning_effort: "default",
-    });
-    // Off is where the backend starts anyway; an unknown step is not a result.
-    expect(withAutoReasoningStep({ temperature: 0.2 }, "none")).toEqual({ temperature: 0.2 });
-    expect(withAutoReasoningStep({ auto_reasoning_effort: "low" }, "none")).toBeUndefined();
-    expect(withAutoReasoningStep({ auto_reasoning_effort: "on" }, "ultra")).toBeUndefined();
-  });
-
-  test("an ordinary save leaves recorded steps out and touches nothing else", () => {
-    const recorded = {
-      id: "a",
-      model_id: "vendor/a",
-      params: { auto_reasoning_effort: "low", temperature: 0.2 },
-    };
-    const config = {
-      app: { theme: "dark" },
-      llm: {
-        provider: "bytedance",
-        bytedance: {
-          api_key: "secret",
-          models: [
-            recorded,
-            { id: "b", params: { auto_reasoning_effort: "default" } },
-            { id: "c", params: { reasoning_effort: "high" } },
-            { id: "d" },
-          ],
-        },
-        qwen: { models: [{ id: "q", params: { auto_reasoning_effort: "on" } }] },
-        // Old custom gateways and sections without models keep their shape.
-        custom_openai: { url: "https://example.test/v1", models: [{ id: "g" }] },
-      },
-    };
-    expect(withoutAutoReasoningSteps(config)).toEqual({
-      app: { theme: "dark" },
-      llm: {
-        provider: "bytedance",
-        bytedance: {
-          api_key: "secret",
-          models: [
-            { id: "a", model_id: "vendor/a", params: { temperature: 0.2 } },
-            { id: "b" },
-            { id: "c", params: { reasoning_effort: "high" } },
-            { id: "d" },
-          ],
-        },
-        qwen: { models: [{ id: "q" }] },
-        custom_openai: { url: "https://example.test/v1", models: [{ id: "g" }] },
-      },
-    });
-    // The loaded config is not modified in place, and one without steps is returned as is.
-    expect(recorded.params.auto_reasoning_effort).toBe("low");
-    const plain = { app: {}, llm: { bytedance: { models: [{ id: "a" }] } } };
-    expect(withoutAutoReasoningSteps(plain)).toBe(plain);
-    expect(withoutAutoReasoningSteps({})).toEqual({});
   });
 
   test("the request string falls back to the preset's default, not to the override", () => {

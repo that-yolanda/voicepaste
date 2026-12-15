@@ -43,7 +43,6 @@ import {
   visibleProviders,
   withAddedProvider,
   withDefaultLlmModel,
-  withoutAutoReasoningSteps,
 } from "@/settings/lib/providers";
 import { useSettings } from "@/settings/SettingsProvider";
 import type { RegistryModel, RegistryProvider } from "@/settings/types/models";
@@ -150,9 +149,7 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
   const save = useCallback(
     async (next: Config) => {
       try {
-        // Reasoning steps the backend recorded for the automatic mode are left
-        // to it: this page edits other things.
-        await saveConfigObject(withoutAutoReasoningSteps(next) as never);
+        await saveConfigObject(next as never);
         await refresh();
         return true;
       } catch (error) {

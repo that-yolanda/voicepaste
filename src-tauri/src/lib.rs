@@ -206,6 +206,7 @@ pub fn run() {
             commands::list_asr_models,
             commands::add_asr_model,
             commands::remove_asr_model,
+            commands::record_auto_reasoning_step,
             #[cfg(desktop)]
             updater::check_for_update,
             #[cfg(desktop)]

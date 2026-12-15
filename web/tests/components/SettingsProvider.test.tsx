@@ -65,27 +65,4 @@ describe("settings initialization", () => {
       }),
     );
   });
-
-  it("leaves recorded reasoning steps out of a save, for the backend to put back", async () => {
-    mocks.getData.mockResolvedValue({
-      parsedConfig: {
-        app: { theme: "light" },
-        llm: { bytedance: { models: [{ id: "m", params: { auto_reasoning_effort: "low" } }] } },
-      },
-    });
-    render(
-      <SettingsProvider>
-        <Harness />
-      </SettingsProvider>,
-    );
-    await screen.findByText("light");
-    mocks.saveConfigObject.mockResolvedValue(undefined);
-    fireEvent.click(screen.getByText("save"));
-    await waitFor(() =>
-      expect(mocks.saveConfigObject).toHaveBeenCalledWith({
-        app: { theme: "dark" },
-        llm: { bytedance: { models: [{ id: "m" }] } },
-      }),
-    );
-  });
 });

@@ -57,18 +57,16 @@ so a new model from a known provider needs no change.
 | Field | Values | Written by | Meaning |
 |-------|--------|------------|---------|
 | `reasoning_effort` | `none` `minimal` `low` `medium` `high` `xhigh` `max` | The user, by typing a tier in manual mode | Manual tier. Absent means automatic |
-| `auto_reasoning_effort` | `low` `on` `default` | The backend after a polish; the settings page after a detection it ran | Step the automatic chain last succeeded on after "off" was refused |
+| `auto_reasoning_effort` | `low` `on` `default` | The backend only: after a polish, and after a detection on the settings page | Step the automatic chain last succeeded on after "off" was refused |
 
 - An unknown value reads as unset; it never stops the config from parsing.
 - `auto_reasoning_effort` lives on the model entry, so it disappears with the model.
-- The settings page sends `auto_reasoning_effort` only for a model whose step it
-  has just detected; every other save leaves it out
-  (`withoutAutoReasoningSteps` strips it on the way out, so a page cannot send
-  back a step it loaded before a polish recorded a newer one). `save_config`
-  then restores it from disk, unless the entry's manual tier, its `model_id` or
-  the provider's base URL changed. Picking a tier, returning to automatic and
-  pointing the entry at another model therefore make the next request probe
-  again. Reset drops it only when there was a manual tier to reset.
+- Only the backend writes it. `save_config` drops whatever a settings page sends
+  and restores the stored step from disk, unless the entry's manual tier, its
+  `model_id` or the provider's base URL changed. Picking a tier, returning to
+  automatic and pointing the entry at another model therefore make the next
+  request probe again. Reset drops it only when there was a manual tier to
+  reset.
 
 ### Request dialect (`apply_reasoning`)
 
@@ -122,9 +120,13 @@ reply that succeeded is complete and asked for something other than "off".
 lock and writes nothing when the entry is gone, now asks for another model or
 sits at another endpoint, a manual tier has been set, or the stored step
 changed since the request began. The file is replaced atomically; a failed
-write never withholds the polished text. The settings test
-(`LlmPurpose::Test`) sends the same requests but records nothing itself: what
-it found is written by the settings page, in its next save.
+write never withholds the polished text.
+
+The settings test (`LlmPurpose::Test`) sends the same requests but always
+starts from "off", whatever is recorded, and records nothing itself. The page
+hands what it found to `record_auto_reasoning_step`, which writes it under the
+same lock and the same checks, except that no stored step has to match. An
+answer of "off" clears the recorded step.
 
 ### Settings page
 
@@ -136,9 +138,10 @@ field.
 - **Manual**: the field takes one of the seven tiers. Anything else is dropped
   with a hint, because the backend would read an unknown value as unset and
   quietly fall back to automatic. Switching to manual starts from the step that
-  was shown.
-- **Detection**: adding a model in automatic mode settles its step before the
-  model is saved.
+  was shown. A test sends the tier as chosen and records nothing: a detected
+  step never replaces what the user picked.
+- **Detection**: adding a model in automatic mode settles its step, then saves
+  the model and hands the step to the backend.
   - OpenRouter models are judged from the model catalog, without a request:
     "off" when the catalog allows it, else `low` when the model has that tier,
     else `default`. The catalog lists the tiers a model can be asked for and
@@ -154,12 +157,14 @@ field.
     probes again.
   - An answer that arrives after the entry asks for another model, or after
     the dialog closed, is dropped.
-- The page stores the step only when it is `low`, `on` or `default`. "Off" needs
-  no step: it is where the chain starts anyway.
-- A test in automatic mode is a detection too, and its result is stored the
-  same way. In automatic mode, editing the model ID of a saved model drops the
-  old step and detects the new model once the field is left. Clearing the field
-  goes back to the model the entry names by itself.
+- The page hands the backend `low`, `on` or `default` as the step to record,
+  and "off" as a clear: "off" is where the chain starts anyway, and a stored
+  step would only ask for more reasoning than the model needs.
+- A test in automatic mode is a detection too, and its result is recorded the
+  same way. In automatic mode, editing the model ID of a saved model saves the
+  edit first, which drops the old step, then detects the new model once the
+  field is left. Clearing the field goes back to the model the entry names by
+  itself.
 - Models added before this existed are not detected in bulk. Their step is
   found by a test in automatic mode or by the first polish.
 
@@ -169,10 +174,14 @@ field.
   a refusal, so an unrelated 400 followed by a lucky "low" is remembered, and
   so is a step that now asks for more reasoning than the model needs (a
   provider that learned to switch reasoning off, or a catalog answer that was
-  too high). A test that finds "off" cannot clear it, and neither can reset
-  when there is no manual tier. To probe again from "off", pick a tier and
-  return to automatic.
+  too high). A test in automatic mode that finds "off" clears the recorded
+  step; reset does not when there is no manual tier. To probe again from "off",
+  pick a tier and return to automatic.
 - A model that accepts "off" and keeps thinking is not detected.
+- A manual tier is sent only where the dialect has it. On `siliconflow` a tier
+  above off goes out as "on", on `anthropic` as nothing, and the provider
+  decides the strength. The field and the test message still show the tier that
+  was picked.
 - The recorded step does not know the endpoint. A URL edited by hand keeps the
   old step until the provider refuses it; a URL changed in settings drops that
   provider's recorded steps.
@@ -194,10 +203,10 @@ field.
 | A provider gains or loses a tier or an "on" form | `automatic_chain`, `ReasoningStep::is_sent`, `automatic_chain_only_offers_what_the_provider_can_express` |
 | Another provider gets a built-in dialect | `LLM_PROVIDERS`, `provider_config`, the two rows above |
 | The limits | `LLM_REQUEST_TIMEOUT`, `LLM_TOTAL_BUDGET`, `LLM_TEST_BUDGET`, `LLM_MAX_REQUESTS` |
-| What the settings page stores from a detection, or how it reads the catalog | `withAutoReasoningStep` and `catalogAutoStep` in `web/src/settings/lib/providers.ts` |
+| How the settings page reads the catalog | `catalogAutoStep` in `web/src/settings/lib/providers.ts` |
 | When the settings page detects a step | `LlmModelConfigModal` in `web/src/settings/components/models/ModelConfigModal.tsx`; the ten-second cap is `DETECTION_TIMEOUT_MS` in `ModelTest.tsx` |
-| Which saves may carry a recorded step, and what makes one stale | `preserve_auto_reasoning` in `config.rs`; `withoutAutoReasoningSteps` in `web/src/settings/lib/providers.ts` |
-| When a polish records a step | `remember_auto_reasoning` in `config.rs` |
+| What makes a recorded step stale, and what a save may carry | `preserve_auto_reasoning` in `config.rs` |
+| When a step is recorded, by a polish or by a detection | `remember_auto_reasoning` and `record_detected_step` in `config.rs` |
 
 ## Verifying the Reasoning Fallback
 

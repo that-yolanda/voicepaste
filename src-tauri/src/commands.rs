@@ -1,6 +1,6 @@
 use crate::app_state::AppHandle as AppState;
 use crate::app_state::HotkeyMode;
-use crate::config::{AsrDefaults, PromptItem};
+use crate::config::{AsrDefaults, AutoReasoningStep, PromptItem};
 use crate::errors::{AppError, AppErrorCode};
 use crate::hotword::HotwordData;
 use crate::model;
@@ -959,6 +959,23 @@ pub async fn remove_asr_model(
 ) -> Result<serde_json::Value, AppError> {
     state.config_manager.remove_custom_asr_model(&model_id)?;
     Ok(serde_json::json!({ "ok": true }))
+}
+
+/// Record the automatic reasoning step a detection of the settings page
+/// settled on for a saved model; `None` clears it, once the model accepts
+/// "off". Nothing happens for a model with a manual tier, one that asks for
+/// another request string than `model_id` (as stored), or an unknown provider.
+#[tauri::command]
+pub async fn record_auto_reasoning_step(
+    state: State<'_, AppState>,
+    provider_id: String,
+    entry_id: String,
+    model_id: Option<String>,
+    step: Option<AutoReasoningStep>,
+) -> Result<bool, AppError> {
+    state
+        .config_manager
+        .record_detected_step(&provider_id, &entry_id, model_id.as_deref(), step)
 }
 
 /// Resolve the resource directory, where the bundled registry is read from.
