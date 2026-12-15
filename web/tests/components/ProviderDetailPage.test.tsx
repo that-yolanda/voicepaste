@@ -531,7 +531,11 @@ function openSavedLlmModel(
     [provider.id]: { models: entries },
   };
   letSavesApply(view, provider);
-  fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
+  // A provider that only does LLM shows its models without tabs; nothing else
+  // would render the models just put into the config.
+  const llmTab = screen.queryByRole("tab", { name: "大语言" });
+  if (llmTab) fireEvent.click(llmTab);
+  else view.rerender(detailNode(provider));
   fireEvent.click(screen.getByRole("button", { name: `配置 ${entries[0].id}` }));
   return () => within(screen.getByRole("dialog"));
 }
@@ -1059,6 +1063,32 @@ test("a test in manual mode sends the user's tier and records nothing", async ()
   expect(mocks.save).not.toHaveBeenCalled();
   expect(reasoningField(dialog())).toHaveValue("low");
   expect(dialog().getByRole("button", { name: "手动" })).toHaveAttribute("aria-pressed", "true");
+});
+
+test("the reasoning help is the tooltip: how automatic chooses and what manual takes", async () => {
+  const dialog = openSavedLlmModel(detail(bytedance));
+  fireEvent.click(dialog().getByRole("button", { name: "手动" }));
+
+  // The field carries what was typed; what may be typed is in the help.
+  expect(reasoningField(dialog())).not.toHaveAttribute("placeholder");
+
+  fireEvent.mouseEnter(dialog().getByRole("button", { name: "推理说明" }));
+  const help = (await screen.findByRole("tooltip")).textContent ?? "";
+  expect(help).toContain("能关闭推理就关闭");
+  expect(help).toContain("可填 none、minimal、low、medium、high、xhigh、max");
+  expect(help).not.toContain("这家供应商");
+});
+
+test.each([
+  ["siliconflow", "只有开关"],
+  ["anthropic", "只能关闭推理"],
+])("the reasoning help of %s says what becomes of a tier above none", async (id, words) => {
+  const provider = providers.find((p) => p.id === id) as RegistryProvider;
+  const dialog = openSavedLlmModel(detail(provider), undefined, provider);
+
+  fireEvent.mouseEnter(dialog().getByRole("button", { name: "推理说明" }));
+
+  expect((await screen.findByRole("tooltip")).textContent).toContain(words);
 });
 
 test("a custom gateway has no reasoning row, so its test records no step", async () => {

@@ -585,6 +585,17 @@ impl ReasoningStep {
             _ => true,
         }
     }
+
+    /// The step as a request to this provider carries it. The switch-only
+    /// interface has no tiers, so a tier above "off" goes out as "on"; a step
+    /// the dialect has no word for goes out as no reasoning parameter.
+    fn as_sent(self, provider_id: &str) -> Self {
+        match (provider_id, self) {
+            ("siliconflow", Self::Tier(tier)) if tier != ReasoningEffort::None => Self::On,
+            (_, step) if step.is_sent(provider_id) => step,
+            _ => Self::Default,
+        }
+    }
 }
 
 /// Steps the automatic mode tries, in order, when the provider rejects the
@@ -605,18 +616,14 @@ fn automatic_chain(provider_id: &str) -> Vec<ReasoningStep> {
 }
 
 /// Write the provider's own spelling of a reasoning step into the request
-/// body. `Default` writes nothing.
+/// body. The step is first reduced to what the provider's dialect can carry
+/// (`as_sent`); `Default` writes nothing.
 ///
 /// This is the only place that knows a provider's request dialect; new models
-/// from a known provider need no change here. `is_sent` has already ruled out
-/// the steps a provider cannot express.
+/// from a known provider need no change here.
 fn apply_reasoning(body: &mut serde_json::Value, provider_id: &str, step: ReasoningStep) {
-    if !step.is_sent(provider_id) {
-        return;
-    }
-    match step {
+    match step.as_sent(provider_id) {
         ReasoningStep::Default => {}
-        // Switch-only interface: any tier above "off" just turns reasoning on.
         ReasoningStep::On => body["enable_thinking"] = json!(true),
         ReasoningStep::Tier(ReasoningEffort::None) => match provider_id {
             "qwen" | "siliconflow" => body["enable_thinking"] = json!(false),
@@ -632,7 +639,6 @@ fn apply_reasoning(body: &mut serde_json::Value, provider_id: &str, step: Reason
                 body["reasoning_effort"] = json!(tier.as_str());
             }
             "openrouter" => body["reasoning"] = json!({ "effort": tier.as_str() }),
-            "siliconflow" => body["enable_thinking"] = json!(true),
             _ => body["reasoning_effort"] = json!(tier.as_str()),
         },
     }
@@ -660,7 +666,9 @@ impl LlmPurpose<'_> {
 /// A successful LLM reply and the reasoning step that produced it.
 pub(crate) struct LlmReply {
     pub text: String,
-    /// What the accepted request asked for: a tier name, `on` or `default`.
+    /// The step the accepted request carried: a tier name, `on` or `default`.
+    /// A manual tier the provider's dialect has no word for is reported as
+    /// what went out in its place.
     pub reasoning_step: String,
 }
 
@@ -871,12 +879,13 @@ fn parse_completion(
 
 /// Call the LLM once, with the shared reasoning fallback and request budget.
 ///
-/// A manual tier is sent as configured; when the provider refuses it outright
-/// (HTTP 400 or 422) the refusal is reported as is. In automatic mode such a
-/// refusal moves to the next step of the provider's chain instead of being
-/// retried. Transient failures repeat the same request after a short backoff.
-/// Every request counts against the same limit, and none may outlive the
-/// budget of the call.
+/// A manual tier is sent as far as the provider's dialect can express it, and
+/// the reply says what went out; when the provider refuses it outright (HTTP
+/// 400 or 422) the refusal is reported as is. In automatic mode such a refusal
+/// moves to the next step of the provider's chain instead of being retried.
+/// Transient failures repeat the same request after a short backoff. Every
+/// request counts against the same limit, and none may outlive the budget of
+/// the call.
 pub(crate) async fn call_llm(
     config: &LlmConfig,
     registry: &ModelRegistry,
@@ -920,7 +929,9 @@ pub(crate) async fn call_llm(
         if remaining.is_zero() {
             break;
         }
-        let step = steps[at];
+        // The step as this provider's request carries it, so that the body,
+        // the logs and the reply all speak of the same thing.
+        let step = steps[at].as_sent(&resolved.provider);
         sent += 1;
         // A request gets at most the per-request timeout, and never more than
         // the budget has left, so a slow attempt cannot overrun the call.
@@ -960,7 +971,7 @@ pub(crate) async fn call_llm(
                 last_error = Some(error);
             }
             AttemptFailure::Rejected(error) => {
-                return Err(manual_rejection(automatic, &resolved, step, error))
+                return Err(manual_rejection(automatic, step, error));
             }
             AttemptFailure::Failed(error) if error.code.is_retryable() => {
                 if sent >= LLM_MAX_REQUESTS {
@@ -999,16 +1010,11 @@ fn retry_backoff(sent: u32, remaining: Duration) -> Option<Duration> {
 
 /// How a refusal (HTTP 400/422) is reported once no fallback is left. In
 /// automatic mode it is simply the provider's error. A manual tier that was
-/// actually sent and refused names the tier, unless the error already points
-/// elsewhere, such as a missing model.
-fn manual_rejection(
-    automatic: bool,
-    resolved: &ResolvedLlm,
-    step: ReasoningStep,
-    error: AppError,
-) -> AppError {
+/// actually sent and refused names what was sent, unless the error already
+/// points elsewhere, such as a missing model.
+fn manual_rejection(automatic: bool, step: ReasoningStep, error: AppError) -> AppError {
     let tier_refused = !automatic
-        && step.is_sent(&resolved.provider)
+        && step != ReasoningStep::Default
         && error.code == AppErrorCode::LlmRequestRejected;
     if !tier_refused {
         return error;
@@ -2360,7 +2366,7 @@ mod tests {
 
         #[tokio::test]
         async fn manual_tier_refused_is_reported_without_fallback() {
-            // (provider, tier, what the request carries, tier named by the error)
+            // (provider, tier, what the request carries, step named by the error)
             for (provider, tier, carried, effort) in [
                 (
                     "openai",
@@ -2373,6 +2379,13 @@ mod tests {
                     ReasoningEffort::None,
                     json!({ "enable_thinking": false }),
                     "none",
+                ),
+                // The switch-only interface was asked for a tier, sent "on".
+                (
+                    "siliconflow",
+                    ReasoningEffort::High,
+                    json!({ "enable_thinking": true }),
+                    "on",
                 ),
             ] {
                 let server = MockServer::start().await;
@@ -2430,21 +2443,64 @@ mod tests {
 
         #[tokio::test]
         async fn manual_tier_a_provider_cannot_send_is_not_blamed() {
-            // The custom gateway never carries a reasoning parameter, so a
-            // refusal there cannot be about the tier.
-            let server = MockServer::start().await;
-            on_body(&server, json!({}), refused("bad request"), 1).await;
+            // (provider, tier) pairs whose request carries no reasoning
+            // parameter: a refusal there cannot be about the tier.
+            for (provider, tier) in [
+                ("custom_openai", ReasoningEffort::Low),
+                ("anthropic", ReasoningEffort::High),
+            ] {
+                let server = MockServer::start().await;
+                on_body(&server, json!({}), refused("bad request"), 1).await;
 
-            let error = test_call(&server_config(
-                "custom_openai",
-                &server,
-                manual(ReasoningEffort::Low),
-            ))
-            .await
-            .unwrap_err();
+                let error = test_call(&server_config(provider, &server, manual(tier)))
+                    .await
+                    .unwrap_err();
 
-            assert_eq!(error.code, AppErrorCode::LlmRequestRejected);
-            assert!(error.params.is_empty());
+                assert_eq!(error.code, AppErrorCode::LlmRequestRejected, "{provider}");
+                assert!(error.params.is_empty(), "{provider}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_reply_reports_the_step_that_was_sent_not_the_tier_that_was_asked() {
+            // (provider, tier asked for, what the request carries, what is reported)
+            for (provider, tier, carried, reported) in [
+                (
+                    "openai",
+                    ReasoningEffort::High,
+                    json!({ "reasoning_effort": "high" }),
+                    "high",
+                ),
+                (
+                    "siliconflow",
+                    ReasoningEffort::None,
+                    json!({ "enable_thinking": false }),
+                    "none",
+                ),
+                // A switch-only interface loses the tier on the way out.
+                (
+                    "siliconflow",
+                    ReasoningEffort::High,
+                    json!({ "enable_thinking": true }),
+                    "on",
+                ),
+                // The compatibility layer ignores tiers: nothing is asked.
+                ("anthropic", ReasoningEffort::High, json!({}), "default"),
+            ] {
+                let server = MockServer::start().await;
+                on_body(&server, carried, reply("ok"), 1).await;
+
+                let answer = test_call(&server_config(provider, &server, manual(tier)))
+                    .await
+                    .unwrap();
+
+                assert_eq!(
+                    answer.reasoning_step,
+                    reported,
+                    "{provider} {}",
+                    tier.as_str()
+                );
+            }
         }
 
         // ── recording the settled step ──────────────────────────────────────

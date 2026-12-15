@@ -280,6 +280,15 @@ const PARAM_FIELDS: {
   { key: "top_p", label: "ui.models.param_top_p", min: 0, max: 1, step: 0.05, placeholder: "—" },
 ];
 
+/**
+ * Providers whose interface has no tiers. A manual tier other than "none"
+ * goes out as "on" there, or as no reasoning parameter at all.
+ */
+const TIERLESS_PROVIDERS: Record<string, "switch_only" | "off_only"> = {
+  siliconflow: "switch_only",
+  anthropic: "off_only",
+};
+
 /** What `work` resolves to, or undefined when it has not resolved by `deadline`. */
 async function byDeadline<T>(work: Promise<T>, deadline: number): Promise<T | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -296,6 +305,8 @@ async function byDeadline<T>(work: Promise<T>, deadline: number): Promise<T | un
 }
 
 interface LlmModelConfigModalProps {
+  /** The provider the model is configured under: its interface decides what a tier can mean. */
+  providerId: string;
   /** Current entry values (id / name / model_id override / params). */
   entry: LlmModelEntry;
   /** Registry preset display name, when this entry references one. */
@@ -347,6 +358,7 @@ interface LlmModelConfigModalProps {
 }
 
 export function LlmModelConfigModal({
+  providerId,
   entry,
   presetName,
   requestDefault,
@@ -416,6 +428,7 @@ export function LlmModelConfigModal({
   };
   const test = useModelTest(testTarget, recordAutoStep);
 
+  const tierless = TIERLESS_PROVIDERS[providerId];
   const manualTier = entry.params?.reasoning_effort;
   // Automatic mode names what the next request asks for: the recorded step,
   // else the step a request has just settled on, else "off", where the
@@ -644,7 +657,15 @@ export function LlmModelConfigModal({
         {showReasoning && (
           <SectionItem
             title={t("ui.models.param_reasoning")}
-            tooltip={t("ui.models.param_reasoning.tooltip")}
+            // What may be typed is said here rather than in a placeholder: in
+            // manual mode the field always holds a tier, so one would never
+            // be seen.
+            tooltip={
+              <>
+                {t("ui.models.param_reasoning.tooltip")}
+                {tierless && `\n${t(`ui.models.param_reasoning.tooltip_${tierless}`)}`}
+              </>
+            }
             action={
               <div className="flex items-center gap-3">
                 <SegmentedControl
@@ -666,7 +687,6 @@ export function LlmModelConfigModal({
                     aria-label={t("ui.models.param_reasoning")}
                     className="w-28 shrink-0"
                     value={manualTier}
-                    placeholder={t("ui.models.reasoning_placeholder")}
                     disabled={adding}
                     onChange={commitTier}
                     commitOnBlur

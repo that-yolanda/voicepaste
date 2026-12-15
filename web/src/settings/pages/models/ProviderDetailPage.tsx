@@ -814,6 +814,7 @@ export function ProviderDetailPage({
         <LlmModelConfigModal
           key={modelEntry.entry.id}
           entry={shownEntry}
+          providerId={provider.id}
           showReasoning={provider.id !== "custom_openai"}
           autoReasoningStep={modelEntry.view.autoReasoningStep}
           catalogStep={catalogStep}
@@ -868,6 +869,7 @@ export function ProviderDetailPage({
           isCustom
           isNew
           duplicate={duplicateNewModelId}
+          providerId={provider.id}
           showReasoning={provider.id !== "custom_openai"}
           catalogStep={catalogStep}
           showToast={showToast}

@@ -206,8 +206,8 @@ async fn live_settings_test_reports_its_step_without_recording_it() {
 }
 
 /// A polish with a manually chosen tier (`LLM_MANUAL_EFFORT`). With
-/// `LLM_MANUAL_EFFORT_REFUSED` the model is known to refuse that tier and the
-/// polish must say so instead of falling back.
+/// `LLM_MANUAL_EFFORT_REFUSED` the model is known to refuse what the request
+/// carries for that tier and the polish must say so instead of falling back.
 #[tokio::test]
 async fn live_manual_tier_is_either_applied_or_reported() {
     let Some(tier) = var("LLM_MANUAL_EFFORT") else {
@@ -227,10 +227,13 @@ async fn live_manual_tier_is_either_applied_or_reported() {
             panic!("the manual tier was expected to be refused");
         };
         assert_eq!(error.code, AppErrorCode::LlmReasoningEffortRejected);
-        assert_eq!(
-            error.params.get("effort").map(String::as_str),
-            Some(tier.as_str())
-        );
+        // The refusal names what went out: a switch-only interface sends any
+        // tier above off as "on".
+        let sent = match (run.config.llm.provider.as_str(), tier) {
+            ("siliconflow", tier) if tier != ReasoningEffort::None => "on",
+            (_, tier) => tier.as_str(),
+        };
+        assert_eq!(error.params.get("effort").map(String::as_str), Some(sent));
     } else {
         assert!(
             matches!(outcome, PolishOutcome::Polished(_)),

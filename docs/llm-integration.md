@@ -80,8 +80,12 @@ so a new model from a known provider needs no change.
 | `anthropic` | `thinking: {type: "disabled"}` | not expressible | not expressible |
 | `custom_openai` | nothing is sent | nothing is sent | nothing is sent |
 
-`default` sends no reasoning parameter on every provider. A step a provider
-cannot express sends nothing (`ReasoningStep::is_sent`).
+`default` sends no reasoning parameter on every provider. Before a step is
+written it is reduced to what the provider can carry (`ReasoningStep::as_sent`):
+a step the provider cannot express sends nothing (`ReasoningStep::is_sent`), and
+on `siliconflow` every tier above off is "on". The reply, the logs and the
+`effort` of a refusal all name that reduced step, never a tier that was not on
+the wire.
 
 ### Automatic chain (`automatic_chain`)
 
@@ -94,9 +98,12 @@ cannot express sends nothing (`ReasoningStep::is_sent`).
 
 ### Request rules (`call_llm`)
 
-- A manual tier is sent as chosen. If the provider refuses it with HTTP 400 or
-  422, the refusal is reported: `llm.model_not_found` when the provider names
-  the model, otherwise `llm.reasoning_effort_rejected` with the tier.
+- A manual tier is sent as chosen, as far as the dialect can express it. If
+  the provider refuses what was sent with HTTP 400 or 422, the refusal is
+  reported: `llm.model_not_found` when the provider names the model, otherwise
+  `llm.reasoning_effort_rejected` with the step that was sent. A tier the
+  dialect cannot send is not blamed for a refusal; the provider's error is
+  reported as it came.
 - In automatic mode a 400/422 moves to the next step at once. The decision
   looks at the status code only, never at the error text.
 - A transient failure (429, 5xx, network, timeout, empty reply) repeats the
@@ -139,7 +146,9 @@ field.
   with a hint, because the backend would read an unknown value as unset and
   quietly fall back to automatic. Switching to manual starts from the step that
   was shown. A test sends the tier as chosen and records nothing: a detected
-  step never replaces what the user picked.
+  step never replaces what the user picked. The row has no placeholder or
+  caption; its tooltip says what automatic mode asks for, what manual mode
+  takes, and what the two providers without tiers send for a tier.
 - **Detection**: adding a model in automatic mode settles its step, then saves
   the model and hands the step to the backend.
   - OpenRouter models are judged from the model catalog, without a request:
@@ -180,8 +189,8 @@ field.
 - A model that accepts "off" and keeps thinking is not detected.
 - A manual tier is sent only where the dialect has it. On `siliconflow` a tier
   above off goes out as "on", on `anthropic` as nothing, and the provider
-  decides the strength. The field and the test message still show the tier that
-  was picked.
+  decides the strength. The field shows the tier that was picked; the test
+  message says what was sent instead.
 - The recorded step does not know the endpoint. A URL edited by hand keeps the
   old step until the provider refuses it; a URL changed in settings drops that
   provider's recorded steps.
@@ -200,7 +209,7 @@ field.
 | The change | Where |
 |------------|-------|
 | A provider renames its reasoning parameter | `apply_reasoning` and the table-driven test `every_provider_spells_every_step_in_its_own_dialect` |
-| A provider gains or loses a tier or an "on" form | `automatic_chain`, `ReasoningStep::is_sent`, `automatic_chain_only_offers_what_the_provider_can_express` |
+| A provider gains or loses a tier or an "on" form | `automatic_chain`, `ReasoningStep::is_sent` and `as_sent`, `automatic_chain_only_offers_what_the_provider_can_express` |
 | Another provider gets a built-in dialect | `LLM_PROVIDERS`, `provider_config`, the two rows above |
 | The limits | `LLM_REQUEST_TIMEOUT`, `LLM_TOTAL_BUDGET`, `LLM_TEST_BUDGET`, `LLM_MAX_REQUESTS` |
 | How the settings page reads the catalog | `catalogAutoStep` in `web/src/settings/lib/providers.ts` |
@@ -341,7 +350,8 @@ Controls whether hotwords are appended to the LLM system prompt (useful when the
 
 4. **Add the provider to `LLM_PROVIDERS`** and give it a reasoning dialect:
    a row in `apply_reasoning` (how it spells "off" and a tier), its steps in
-   `automatic_chain`, and what it cannot express in `ReasoningStep::is_sent`.
+   `automatic_chain`, and what it cannot express in `ReasoningStep::is_sent`
+   (and what it sends instead in `as_sent`).
    The table-driven tests fail until the rows agree.
 
 5. **Add auth logic** in `send_request()` if the provider uses non-standard authentication.
