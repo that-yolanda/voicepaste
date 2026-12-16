@@ -14,16 +14,19 @@ and the [recording pipeline](architecture.md#recording-data-flow).
 
 ## Engine Dispatch Flow
 
-`create_engine_session` looks up `audio.provider` as an ASR model ID in the
-[combined registry](configuration.md#modelregistry-registryjson). An empty or
-unknown selection returns an error. The entry's `engine` selects the implementation.
+`create_engine_session` reads `active.asr` (`{provider, model_id}`) and resolves
+it through `config::resolve` against the
+[combined registry](configuration.md#modelregistry-registryjson). An unselected,
+missing or unknown model returns an error. The catalog entry's `engine` selects
+the implementation; provider credentials and model params come from the
+resolved model, not from per-engine config lookups.
 
 | Engine | Session setup |
 | --- | --- |
-| `volcengine` | Build Doubao connection, audio and request settings for `doubao-streaming` |
-| `elevenlabs` | Resolve the selected Scribe configuration |
-| `qwen-asr` | Pass the model ID and resolved settings to the Qwen engine |
-| `openrouter` | Collect audio for a single request and show a recording hint |
+| `volcengine` | Build Doubao connection, audio and request settings from the resolved model |
+| `elevenlabs` | Resolve the selected Scribe settings and its catalog `request_model` |
+| `qwen-asr` | Pass the resolved request model and settings to the Qwen engine |
+| `openrouter` | Collect audio for a single request using the entry's `request_model` slug and show a recording hint |
 | `sherpa-onnx` | Use the local model architecture, streaming capability and simulation setting to select a worker |
 
 See [configuration precedence](configuration.md#default-value-resolution) for
@@ -32,9 +35,9 @@ streaming, voice activity detection and punctuation.
 
 ## ElevenLabs WebSocket ASR
 
-`elevenlabs.rs` implements ElevenLabs realtime STT (Scribe v2 Realtime and Scribe v3 Live) behind the shared `AsrEngine` / `AsrSession` traits. Both registry IDs (`elevenlabs-realtime`, `elevenlabs-scribe-v3-live`) use `engine: "elevenlabs"` and share one implementation; the per-model `model` config field selects the endpoint model id.
+`elevenlabs.rs` implements ElevenLabs realtime STT (Scribe v2 Realtime and Scribe v3 Live) behind the shared `AsrEngine` / `AsrSession` traits. Both registry entries (`elevenlabs-realtime`, `elevenlabs-scribe-v3-live`) use `engine: "elevenlabs"` and share one implementation; the catalog `request_model` (`scribe_v2_realtime` / `scribe_v3_live`, overridable by the entry's `request_model`) selects the endpoint model id.
 
-- Connects to the realtime WebSocket API with `model_id` from the model config (`scribe_v2_realtime` / `scribe_v3_live`) and the user's `xi-api-key` header.
+- Connects to the realtime WebSocket API with `model_id` from the resolved request model and the user's `xi-api-key` header from the provider's declared ASR credentials.
 - Sends 16 kHz mono PCM as base64 in JSON `input_audio_chunk` messages.
 - Combines `partial_transcript` previews with confirmed `committed_transcript` segments. Optional transcript edits are matched to their original confirmed segments.
 - Supports `manual`, `vad`, and `turn_prediction` (Scribe v3 Live only) commit strategies; the v3 entry defaults to `turn_prediction` while v2 defaults to `vad`. `vad` and `turn_prediction` both take the automatic tail-commit path on stop and receive VAD tuning params, since turn prediction retains VAD as a silence-based fallback. Finalization waits for confirmed text before completing the session.
@@ -45,6 +48,12 @@ See the [setup guide](https://voicepaste.dev/en/docs/api/elevenlabs) and [offici
 ## Doubao WebSocket ASR
 
 ByteDance's proprietary streaming ASR over WebSocket with a custom binary framing protocol.
+
+The connection URL is the provider's base address from
+`providers.bytedance.asr.credentials.url` (or its catalog default) followed by
+the recognition mode in the model entry's `params.url` (catalog default
+`bigmodel_async`; `bigmodel_nostream` selects sentence recognition). A base
+that already ends with a mode is refused.
 
 ### Binary Protocol
 
@@ -189,7 +198,8 @@ Audio Stream (16kHz f32)
 └───────────────────┘
 ```
 
-Configurable parameters (merged from registry defaults + user config):
+Configurable parameters (resolved from shared recognition settings, including
+`audio.asr_defaults.vad`):
 - `threshold` — speech probability threshold
 - `min_silence_duration` — silence before segment boundary
 - `min_speech_duration` — minimum speech to consider a segment
@@ -252,7 +262,11 @@ Punctuation is applied during `commit_and_await_final` — the final accumulated
 ### For a new cloud ASR provider
 
 1. Implement `AsrEngine` and `AsrSession` under `src-tauri/src/asr/`.
-2. Define the provider, credential fields and model entry in `registry.json`.
+2. Define the provider, its declared credential scopes (`shared`, `asr`, `llm`)
+   with optional field defaults, and the model entry (including `request_model`
+   when it differs from the entry id) in `registry.json`.
 3. Dispatch the engine in `asr/mod.rs` through `create_engine_session`.
-   Use [resolved model settings](configuration.md#default-value-resolution).
+   Read settings from the [resolved model](configuration.md#default-value-resolution)
+   and report field errors with their bare key so `ResolvedModel::locate` can
+   point at the config path.
 4. Verify the model test and recording paths, including finalization and error handling.

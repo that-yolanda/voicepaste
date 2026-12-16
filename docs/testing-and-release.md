@@ -59,41 +59,68 @@ explain why. A mocked WebView test covers UI behavior only.
 
 ### Current migration behavior
 
-`migration::run` runs before config loading. The Electron
-import marker (`.migration_state`) is independent of `config_version` in
-`config.yaml`; an existing 2.x install still receives schema upgrades.
+`migration::run` runs before config loading and starts with
+`check_current_format`, which never writes a file:
 
-Schema version 1 converts completion endpoints to API base URLs, moves legacy
-LLM credentials and single-model selections into provider sections/model lists,
-materializes historical defaults and cached registry request IDs, and renames
-legacy Qwen smoothing fields. Explicit empty model lists, custom model IDs,
-display names and inference parameters are preserved. Historical model mappings
-belong in migration code, not runtime fallback branches.
+- An existing `config.yaml` that cannot be read, does not parse, has no
+  `config_version`, or has a version other than 2 stops startup and leaves the
+  data directory untouched.
+- A missing `config.yaml` next to a leftover `{app_data_dir}/registry.json`
+  stops startup instead of treating the directory as a fresh install.
+- A fresh directory carrying the legacy Electron import marker also stops
+  startup instead of importing old data.
 
-Before replacement, the converted config is parsed and the original is saved as
-`config.before-v1.yaml` in the app data directory. Successful upgrades are skipped
-on later launches. A conversion/write failure stops startup and retains the
-original config. Completion URLs containing query parameters or fragments require
-manual conversion to a supported API base URL; the upgrade does not silently
-change their meaning. Backups contain the same credentials as the config and
-must stay out of commits and public diagnostics.
+This keeps format 0, format 1 and Electron-era data from being silently
+rewritten or mistaken for a new profile while the format 2 conversion is not yet
+released. The older conversion helpers (`run_legacy`, `upgrade_to_format_1`,
+`migrate_custom_asr_models`) remain after the guard and are no-ops for format 2
+and new directories. The Electron import marker (`.migration_state`) remains
+independent of `config_version`.
 
-The same entry point then retires the `registry.json` copy that earlier
-versions kept in the data directory and moves the models the user added from
-the catalog into `config.yaml`. How that works is in
-[Configuration System](configuration.md#one-time-migration-from-the-old-user-copy).
+Retest both upgrade paths on a release build before publishing, once the format
+1 → 2 conversion lands:
 
-Retest both upgrade paths on a release build before publishing:
-
-- A data directory from an earlier version that holds a model added from the catalog.
-  After the first launch the model is still listed, usable and removable, it appears
-  under `audio.custom_models` in `config.yaml`, and `registry.json` has become
-  `registry.legacy.json`.
+- A data directory from the previous stable release. After the first launch the
+  converted config is format 2, providers and models keep their order and
+  explicit empty values, selections point at `{provider, model_id}`, and the
+  original file is preserved as a backup outside commits and diagnostics.
 - An empty data directory. After the first launch it holds no `registry.json`.
 
 Validate changes with `cargo test --manifest-path src-tauri/Cargo.toml migration::`.
 Tests use temporary data directories; do not run migrations against personal data
 as part of routine verification.
+
+### Format 1 → 2 conversion (YO-15)
+
+Not part of the development format-2 work; YO-15 owns the release conversion,
+legacy key merging, historical fixtures, snapshots and release scripts. Points
+to cover:
+
+- Convert `audio.provider` + `audio.models` + per-model `audio.<id>` blocks into
+  `providers.<provider>.asr.models[]` entries: `params` from per-model settings,
+  `request_model` from OpenRouter `model` slugs and catalog defaults where
+  needed, dropping old visibility lists.
+- Move `audio.credentials.<provider>` fields to their declared scopes:
+  shared fields (Qwen API key, OpenRouter URL/key) to `providers.<id>.credentials`
+  and independent fields to `providers.<id>.asr.credentials`; merge legacy single
+  keys only when a provider has no scoped value. Never keep two keys for one
+  scope.
+- Convert `audio.custom_models` and user-added OpenRouter catalog entries into
+  `providers.openrouter.asr.models[]` with `request_model` and derived ids, and
+  migrate old data-directory `registry.json` copies into those entries.
+- Convert `llm.provider` / `llm.default_model` / `llm.url` / `llm.api_key` and
+  provider sections into `providers.<id>.llm.models[]` (`model_id` →
+  `request_model`, `{models}` lists, scoped `llm.credentials`) and
+  `active.llm`; map `openai_compatible` to `custom_openai`.
+- Convert `model_providers.added` into `providers` keys and shared credentials
+  into `providers.<id>.credentials`, keeping only provider ids the registry
+  knows and clearing dangling selections to `null`.
+- Fold legacy Qwen smoothing keys into `enable_ddc`; preserve explicit empty
+  values and model order; reject unknown credential keys with a clear backup
+  policy instead of silently dropping user data.
+- Write a format 2 example profile with synthetic credentials, keep a minimal
+  sanitized format 1 fixture and test the conversion, saved-file reload, rollback
+  behavior and startup guard before tagging.
 
 ## Rust Test Conventions
 

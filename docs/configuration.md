@@ -8,39 +8,75 @@ in the app data directory. New installs start from [config.yaml.example](../conf
 directly so settings can preserve fields outside the typed runtime configuration.
 
 The app keeps prompt templates in `prompts.json` and hotwords in `hotwords.json`.
-Built-in models come from the [bundled registry](#modelregistry-registryjson).
+Built-in models and provider declarations come from the
+[bundled registry](#modelregistry-registryjson).
+
+Configuration format 2 consists of four sections:
+
+- `app`: application settings.
+- `audio`: shared recognition settings (`asr_defaults`) only.
+- `providers`: everything stored for each provider the user added.
+- `active`: the selected ASR and LLM models, each `{provider, model_id}` or `null`.
+
+Only what the user chose is written. Defaults come from `registry.json` and are
+never copied into `config.yaml`. Explicit empty strings, empty lists and `null`
+params written by the user stay as written where the provider accepts them.
 
 ## Default Value Resolution
 
 ### Merge Order
 
-For cloud ASR, `AppConfig::resolve_model_config` overlays fields in the
-following order. Each later value replaces the earlier value for the same key.
+`config::resolve` is the one path from a selected model to the settings an engine
+reads. The runtime, save validation, model lists and model tests all come through
+it, so what is validated is what runs.
+
+For a recording model (`active.asr`), settings are layered in this order. Each
+later value replaces the earlier value for the same key.
 
 | Order | Source | Purpose |
 | --- | --- | --- |
-| 1 | `registry.json` → `defaults.asr` | Shared defaults |
-| 2 | Selected model's `default_config` | Model-specific defaults |
-| 3 | `config.yaml` → `audio.<model_id>` | User overrides and any legacy credentials |
-| 4 | `config.yaml` → `audio.credentials.<provider>` | Shared ASR credentials for the model's provider |
+| 1 | `registry.json` → `defaults.asr` | Shared recognition defaults |
+| 2 | The catalog model's `default_config` | Model-specific defaults |
+| 3 | `providers.<provider>.asr.models[].params` | User overrides |
+| 4 | Declared credentials of the capability | Shared and capability credentials |
 
-`audio.provider` selects a **model ID**. The model entry's `provider` selects
-the credential block. For example, both ElevenLabs models read
-`audio.credentials.elevenlabs.api_key`. This value takes precedence over a stale
-key stored under either model. Doubao also combines a configured provider
-`url_base` with the selected mode when resolving its endpoint.
+Credentials come only from where the registry declares them:
+
+- A field in `providers[].credentials` is shared by every capability of that
+  provider (for example the Qwen API key and OpenRouter key and base URL).
+- A field in `providers[].asr.credentials` or `providers[].llm.credentials`
+  belongs to that capability alone (for example the two Qwen addresses and all
+  Volcengine fields).
+- `providers.<id>.credentials` has no switch to override a capability's field,
+  and there is no second key fallback. Save validation rejects a credential
+  stored in a block that does not declare it, or a credential key in model
+  `params`.
+- A missing, `null` or blank stored credential asks for the catalog field's
+  `default`; a non-blank stored value is used verbatim.
+- An address is trimmed and has its trailing slash removed before use.
+
+`active.asr` selects both the provider and the model entry by `model_id`. The
+catalog entry of `model_id` provides the engine, capabilities and defaults. The
+model the engine asks for upstream is the entry's `request_model` when set,
+otherwise the catalog entry's `request_model`, otherwise `model_id`.
+
+Volcengine stores the provider address as a base in
+`providers.bytedance.asr.credentials.url` and the recognition mode in the model
+entry's `params.url` (catalog default `bigmodel_async`; `bigmodel_nostream` is
+the sentence mode). A base URL that already ends with a mode is refused rather
+than doubled.
 
 ### Local models and voice activity detection
 
 The [sherpa-onnx setup](../src-tauri/src/asr/mod.rs) passes shared settings,
-model overrides, punctuation settings and voice activity detection (VAD) parameters
-to the engine separately.
+model params and voice activity detection (VAD) parameters to the engine
+separately.
 
 - `asr_defaults` combines `defaults.asr` with `audio.asr_defaults`.
 - `vad_params` starts with `defaults.vad` and the `silero-vad` model defaults.
-  It takes the threshold and speech and silence durations from the resolved
-  shared VAD settings, including overrides in `audio.asr_defaults.vad`.
-  Shared thread and execution provider settings fill missing values.
+  It takes the threshold and speech and silence durations from shared VAD
+  settings, including overrides in `audio.asr_defaults.vad`. Shared thread and
+  execution provider settings fill missing values.
 
 ### Adding a New Parameter
 
@@ -49,7 +85,7 @@ To add a new config parameter (e.g., `enable_new_feature`):
 1. **`registry.json`**: Add the default value to `defaults.asr` (if shared across models) or to the specific model's `default_config` (if model-specific).
 2. **`web/src/settings/lib/model.ts`**: Add an entry to `FIELD_META` with the field label, control type, and options.
 3. **`web/src/settings/types/models.ts`**: Update TypeScript types if needed.
-4. **Rust consumer** (if the parameter is used by the backend): Read the value from the merged config JSON:
+4. **Rust consumer** (if the parameter is used by the backend): Read it from the resolved model rather than from raw config:
    - For doubao: add the field to `RequestConfig` / `DoubaoStreamingConfig`.
    - For sherpa-onnx: add a `json_*()` call in the model-specific builder (e.g., `online.rs`, `sense_voice.rs`).
 5. **`docs/configuration.md`**: Update this document.
@@ -58,9 +94,69 @@ No need to update `config.yaml.example` — it only shows the file structure, no
 
 ## config.yaml Structure
 
-The template records the schema version in `config_version` and added providers
-in `model_providers.added`. New installs start with empty ASR and LLM selections.
-See [configuration upgrades](testing-and-release.md#configuration-upgrades) for existing installs.
+```yaml
+config_version: 2
+app: { ... }
+audio:
+  asr_defaults:
+    num_threads: 4
+providers:
+  qwen:
+    credentials:                  # shared by ASR and LLM
+      api_key: ...
+    asr:
+      credentials:               # belongs to ASR alone
+        url: ""
+      models:
+        - id: qwen-asr-message
+          name: 可选显示名
+          request_model: 可选上游模型
+          params:
+            enable_ddc: false
+    llm:
+      models: []
+  openrouter:
+    credentials:
+      url: https://openrouter.ai/api/v1
+      api_key: ...
+    asr:
+      models:
+        - id: openrouter-openai-whisper-large-v3
+          name: Whisper Large v3
+          request_model: openai/whisper-large-v3
+active:
+  asr:
+    provider: qwen
+    model_id: qwen-asr-message
+  llm: null
+```
+
+- `providers` is the positive list: a provider exists exactly when its key is
+  present. Adding it creates an entry; deleting it removes its credentials,
+  models and every selection that points at it. Nothing is selected in its
+  place.
+- A capability's `models` is an ordered list. Absent and empty both mean none;
+  removing a model drops its entry with its params and cache, and clears
+  `active` when it pointed there. Adding a model again starts from the catalog
+  defaults. Built-in and user-defined models follow the same rules.
+- A model entry is `{id, name?, request_model?, params?}`:
+  - `id` identifies the catalog entry (for OpenRouter, the user-defined
+    registry id derived from the slug).
+  - `name` is an optional display name.
+  - `request_model` overrides the model asked for upstream.
+  - `params` holds only the settings the user set. Empty values are preserved.
+- `active.asr` and `active.llm` are `{provider, model_id}` or `null`. There is no
+  implicit default and no fallback selection: a save that leaves a selection
+  pointing at a removed model clears it to `null`.
+- Save validation (`ConfigManager::save_config`) checks credentials against the
+  registry's declared scopes, rejects duplicate or empty model ids, built-in
+  ids owned by another provider, credential keys stored in `params`, OpenRouter
+  entries without a `request_model`, and recognition models the save touched
+  (or a selected model with params) through the same resolution the runtime
+  uses.
+
+See [configuration upgrades](testing-and-release.md#configuration-upgrades) for
+existing installs and the format guard below.
 
 ### app — Application Settings
 
@@ -86,33 +182,49 @@ On macOS, Regular is the default adaptive Liquid Glass style; Clear preserves mo
 
 Shortcut hints use their own background with the same material and Liquid Glass variant as the transcript pill. During recording and processing, the transcript uses one secondary text level regardless of which segments the recognizer has confirmed; completed text uses the primary level. Text uses the regular system font. Overflow fades only near the top edge.
 
-### audio — ASR Configuration
-
-See [Default Value Resolution](#default-value-resolution) for how these fields interact.
+### audio — Shared ASR Configuration
 
 | Field | Type | Default Source | Description |
 | --- | --- | --- | --- |
-| `provider` | string | `""` | Selected ASR model ID |
-| `models` | list | `[]` | ASR models added in settings |
-| `credentials` | object | — | ASR credentials keyed by provider ID |
-| `asr_defaults` | object | `defaults.asr` | Shared settings including local recognition and VAD |
-| `<model_id>` | object | Model's `default_config` | Per-model settings such as language and recognition mode |
-| `custom_models` | list | — | ASR models the user added from the online catalog, each `{id, name, model}`. Written by the app when a model is added or removed; see [User-Added ASR Models](#user-added-asr-models) |
+| `asr_defaults` | object | `defaults.asr` | Shared recognition settings including local recognition and VAD overrides |
 
-Per-model configs are keyed by model ID (matching `registry.json`). Each model can override any field from its `default_config`.
+Per-model params and credentials live under `providers`, not under `audio`.
 
-### llm — LLM Configuration
+### providers — Provider Configuration
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `provider` | string | `""` | Selected LLM provider |
-| `default_model` | string | — | Active model within that provider; unset means the first of its `models` list |
-| `url` | string | `""` | Top-level fallback URL, used when the provider section leaves `url` blank |
-| `api_key` | string | `""` | Top-level fallback API key, used the same way |
-| `<provider>` | object | — | One section per provider, holding `url`, `api_key` and `models` (bytedance, qwen, deepseek, openai, anthropic, gemini, openrouter, siliconflow, ollama, custom_openai) |
-| `<provider>.models` | list | — | The provider's models, each `{id, name?, model_id?, params?}`. The list is the whole truth, removals included. `params.reasoning_effort` and `params.auto_reasoning_effort` are described under [Reasoning Strategy](llm-integration.md#reasoning-strategy) |
+Each key is a provider id from `registry.json`. All fields are optional:
 
-Configuration layering: provider-specific fields override top-level fields. See [llm-integration.md](llm-integration.md) for details.
+| Field | Type | Description |
+| --- | --- | --- |
+| `credentials` | object | Fields the registry declares under `credentials.shared.fields` |
+| `asr.credentials` | object | Fields declared under `credentials.asr.fields`; shared fields are never copied here |
+| `asr.models` | list | Ordered ASR entries `{id, name?, request_model?, params?}` |
+| `llm.credentials` | object | Fields declared under `credentials.llm.fields` |
+| `llm.models` | list | Ordered LLM entries `{id, name?, request_model?, params?}` |
+
+Registry declaration examples:
+
+- OpenRouter declares `shared` `url` and `api_key`: both ASR and LLM use one key
+  and one base URL.
+- Qwen declares a `shared` `api_key`, an ASR `url` and an LLM `url`.
+- Volcengine declares independent ASR (`url`, `api_key`, `app_id`,
+  `access_token`, `auth_mode`) and LLM (`url`, `api_key`) fields.
+- Local ASR declares no credentials.
+
+LLM params support `reasoning_effort`, `temperature`, `max_tokens`, `top_p` and
+the backend-recorded `auto_reasoning_effort`. See
+[Reasoning Strategy](llm-integration.md#reasoning-strategy).
+
+### active — Selected Models
+
+```yaml
+active:
+  asr: { provider: qwen, model_id: qwen-asr-message }
+  llm: null
+```
+
+`null` (or an absent section) means no model is selected for that capability.
+Changing a selection writes both fields together.
 
 ## ModelRegistry (`registry.json`)
 
@@ -122,9 +234,11 @@ version is descriptive. Bundled definitions ship with the app.
 
 - `model::bundled_registry` reads the bundled resource, with the embedded copy
   and a minimal registry as fallbacks. Downloads, VAD and punctuation use this data.
-- `model::load_registry` adds the user's [catalog models](#user-added-asr-models)
-  in memory. Only the [legacy migration](#one-time-migration-from-the-old-user-copy)
-  reads an old registry from the app data directory.
+- `model::load_registry` adds the user's OpenRouter ASR entries from
+  `providers.*.asr.models` in memory. It never reads a `registry.json` from the
+  app data directory.
+- Provider `credentials` declare `shared`, `asr` and `llm` field lists. Each
+  field may carry a `default` used when the stored value is missing or blank.
 
 ### ModelEntry Structure
 
@@ -135,6 +249,7 @@ ModelEntry (one item of `models`)
 ├── type: "online" | "offline"
 ├── category: "asr" | "vad" | "punctuation"
 ├── engine: "volcengine" | "elevenlabs" | "qwen-asr" | "openrouter" | "sherpa-onnx"
+├── request_model?: "scribe_v2_realtime"           // model asked for upstream
 ├── name / name_en, description / description_en
 ├── languages: ["zh", "en"]
 ├── capabilities:
@@ -142,16 +257,13 @@ ModelEntry (one item of `models`)
 │   ├── hotwords: bool
 │   ├── punctuation: bool
 │   └── itn: bool
-├── [online only] requires_config: ["url", "app_id", ...]
 ├── [offline only] architecture: "transducer" | "sense_voice" | ...
-├── [offline only] download_url: "https://..."
-├── [offline only] file_size: 100 (MB)
-├── [offline only] mem_size: 200 (MB)
-├── [offline only] model_files: { "model": "model.onnx", ... }
+├── [offline only] download_url / file_size / mem_size / model_files
 └── default_config: { "num_threads": 4, ... }      // model defaults, Layer 2 above
 ```
 
-`custom: true` marks a model the user added; no bundled entry has it, and `load_registry` sets it when it builds those entries.
+`custom: true` marks a model built from the user's entry; no bundled entry has
+it, and `load_registry` sets it for OpenRouter entries.
 
 ### Model Resolution
 
@@ -159,34 +271,51 @@ See [engine dispatch](asr-engine.md#engine-dispatch-flow) for model lookup and s
 
 ### User-Added ASR Models
 
-ASR models a user picks from the online catalog (OpenRouter) are user data, not registry data. Each one is stored in `config.yaml`:
+ASR models a user picks from the online catalog (OpenRouter) are stored as
+normal model entries under their provider's capability, not in a separate list:
 
 ```yaml
-audio:
-  custom_models:
-    - id: openrouter-openai-whisper-large-v3 # registry id; also the key of its overrides
-      name: Whisper Large v3 # display name; the slug when none was given
-      model: openai/whisper-large-v3 # slug sent upstream
-  openrouter-openai-whisper-large-v3: # overrides, as for any other model
-    language: en
+providers:
+  openrouter:
+    asr:
+      models:
+        - id: openrouter-openai-whisper-large-v3
+          name: Whisper Large v3
+          request_model: openai/whisper-large-v3
+          params:
+            language: en
 ```
 
-- `ConfigManager::save_new_asr_model` writes the definition, the initial overrides and, when asked, the selection in one write. It refuses an id already owned by a built-in or another user-added model.
-- `ConfigManager::remove_custom_asr_model` removes the definition and, in the same write, the selection when the model was the active one. The overrides under `audio.<id>` stay. They apply again when the model is added back without new settings. Adding it back with a language or a temperature replaces them, as it would for a new model. Removing a provider does not touch the definitions either.
-- `load_registry` turns each definition back into a registry entry with `ModelEntry::from_custom`, so the settings UI, model resolution and model tests see user-added models like built-in ones. Everything but `id`, `name` and `model` comes from the catalog template `asr::openrouter::custom_entry`.
-- The `id` is kept verbatim wherever it is handled: the recording flow dispatches OpenRouter models on the `openrouter-` prefix of the id, and overrides and the selection are keyed by it.
+- The id is derived from the slug by `asr::openrouter::custom_model_id`
+  (lowercase, characters outside `[a-z0-9.-]` become `-`, prefix `openrouter-`).
+- `asr::openrouter::defined_entry` turns each such entry into a registry entry
+  at load time; everything except the id, name and request model comes from the
+  template `asr::openrouter::custom_entry`.
+- Adding, editing and removing entries goes through the same whole-config save
+  as built-in models. Removing an entry drops its params and clears the
+  selection if it was active; adding it again starts from the defaults.
+- Removing the provider removes all of its entries; downloaded local model
+  files stay on disk.
 
-### One-Time Migration from the Old User Copy
+### Format Guard and Pending Migration
 
-Versions before this one copied the registry into the app data directory and appended user-added models to that copy. `migration::migrate_custom_asr_models` (in `migration.rs`, run by `migration::run` after the config schema upgrade) moves those models out of it:
+This build reads and writes format 2 only. `migration::run` first runs
+`check_current_format` before touching any file:
 
-- It is triggered by the presence of `{app_data_dir}/registry.json`, not by `config_version`. Installs that never had the file are untouched.
-- Every `custom: true` OpenRouter entry moves into `audio.custom_models` with its id, its name (the slug when none was given) and its slug. `audio.<id>` and `audio.provider` were already in `config.yaml` and stay as they are, so overrides and the selection survive. Entries marked custom that are not catalog models were hand-written: they are not rebuilt, and a warning lists them.
-- `config.yaml` is replaced only when there was something to move. The old file is then renamed to `registry.legacy.json`, which is kept for inspection and never read again. A copy that cannot be parsed is renamed to `registry.invalid.json`.
-- A file already under that name is kept, and the new copy becomes `registry.legacy.1.json`, then `registry.legacy.2.json`, and so on. A downgrade writes a fresh `registry.json`, so the upgrade can run a second time; the first copy may be the only one holding hand-written entries that were never moved. The same goes for `registry.invalid.json`.
-- A failed read, write or validation keeps the old file and logs a warning; the next launch retries. The migration never stops startup.
+- An existing `config.yaml` that cannot be read, does not parse, has no
+  `config_version`, or has a version other than 2 stops startup unchanged.
+- A missing `config.yaml` next to an old `{app_data_dir}/registry.json` stops
+  startup unchanged, so an Electron-era or earlier install is not mistaken for
+  a fresh one.
+- A fresh directory that carries the legacy Electron import marker stops startup
+  unchanged.
 
-An earlier version reads neither `audio.custom_models` nor the retired copy, so after a rollback the models added from the catalog are missing until the app is upgraded again. Their definitions stay in `config.yaml`.
+The older helpers (`run_legacy`, `upgrade_to_format_1`,
+`migrate_custom_asr_models`) remain after the guard and are no-ops for format 2
+and new directories. The formal format 1 → 2 conversion, legacy key merging,
+historical fixtures, snapshots and release scripts belong to YO-15; the
+conversion checklist is kept in
+[configuration upgrades](testing-and-release.md#format-1--2-conversion-yo-15).
 
 ### Where to Change What
 
@@ -195,8 +324,11 @@ An earlier version reads neither `audio.custom_models` nor the retired copy, so 
 | Built-in model or provider data (defaults, presets, credential fields, download URLs) | Repository-root `registry.json`; nothing else, every install picks it up |
 | Template of a user-added catalog model | `asr::openrouter::custom_entry` in `asr/openrouter.rs` |
 | How built-in and user-added models are combined | `model::load_registry` in `model.rs` |
-| Storing, adding and removing user-added models | `config/resolve.rs`: `custom_asr_models_of`, `write_custom_asr_models`; `config/manager.rs`: `save_new_asr_model`, `remove_custom_asr_model` |
-| The one-time migration | `migration::migrate_custom_asr_models` in `migration.rs` |
+| Resolution, scopes and credential defaults | `config/resolve.rs` |
+| Provider/model config types and `active` selections | `config/providers.rs` |
+| Save validation and atomic writes | `config/manager.rs` |
+| Format guard and legacy helpers | `migration.rs` |
+| Settings-page reads and patches | `web/src/settings/lib/providers.ts` |
 
 ### Model Download
 
@@ -205,6 +337,10 @@ Offline models are downloaded to `{app_data_dir}/models/<model-id>/`. The downlo
 2. Progress events emitted on `model:download:progress` channel
 3. Downloaded archive (tar.bz2) is extracted to the model directory
 4. `getDownloadedModels()` checks which registry entries have corresponding directories
+
+Deleting a model removes its entry from `config.yaml` through the normal save;
+for offline models the settings page also calls `deleteModel` to delete the
+files. A failed file deletion leaves the entry and selection in place.
 
 ## Hotwords (`hotwords.json`)
 
@@ -254,8 +390,8 @@ recording. The raw input binding skips template processing.
 2. It queues whole-config saves and builds each payload from the latest loaded
    configuration when its turn starts. It reloads after each successful save.
 3. `save_config_object` calls `ConfigManager::save_config`. The backend preserves
-   detected reasoning settings, validates the candidate, writes YAML and refreshes
-   the cache from disk.
+   detected reasoning settings, clears dangling selections, validates the
+   candidate, writes YAML and refreshes the cache from disk.
 4. [The command handler](../src-tauri/src/commands.rs) reloads hotkey bindings.
    Theme, resolved language or overlay style changes trigger an `appearance`
    update on `overlay:event`. Theme changes also notify `settings:event`.

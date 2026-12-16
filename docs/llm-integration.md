@@ -6,8 +6,9 @@ The LLM module (`llm.rs`) provides AI-powered text polishing after ASR recogniti
 
 ## Provider System
 
-9 providers plus the custom OpenAI-compatible endpoint. A provider has a default
-URL and an authentication method; that is all that is configured per provider:
+9 providers plus the custom OpenAI-compatible endpoint. The registry declares
+each provider's credential fields and defaults; `llm.rs` supplies the request
+dialect and authentication method:
 
 | Provider | Default URL | Auth |
 |----------|-------------|------|
@@ -22,10 +23,12 @@ URL and an authentication method; that is all that is configured per provider:
 | `ollama` | `http://localhost:11434/v1` | None (local) |
 | `custom_openai` | user-configured, required | Bearer token |
 
-No provider ships a default model. A provider's models are the entries of its
-`models` list in `config.yaml`, which the user adds from the provider's model
-list in settings; `llm.default_model` names the active one and an unset value
-means the first entry.
+No provider ships a default model and the bundled registry holds no LLM presets.
+A provider's models are the entries of
+`providers.<provider>.llm.models` in `config.yaml`, which the user adds from the
+provider's model list or defines by hand. `active.llm` names the selected
+`{provider, model_id}` pair; `null` means no polishing model is selected, and
+there is no implicit fallback.
 
 Sampling parameters that a few models reject are still special-cased in
 `build_request_body`: GPT-6 Luna (OpenAI and OpenRouter) and Gemini 3.5
@@ -56,7 +59,7 @@ added: from OpenRouter's catalog when it describes the model, with one request
 otherwise. Only the request dialect and that catalog rule are provider-specific,
 so a new model from a known provider needs no change.
 
-### Per-model settings (`llm.<provider>.models[].params`)
+### Per-model settings (`providers.<provider>.llm.models[].params`)
 
 | Field | Values | Written by | Meaning |
 |-------|--------|------------|---------|
@@ -67,8 +70,8 @@ so a new model from a known provider needs no change.
 - `auto_reasoning_effort` lives on the model entry, so it disappears with the model.
 - Only the backend writes it. `save_config` drops whatever a settings page sends
   and restores the stored step from disk, unless the entry's manual tier, its
-  `model_id` or the provider's base URL changed. Picking a tier, returning to
-  automatic and pointing the entry at another model therefore make the next
+  `request_model` or the provider's base URL changed. Picking a tier, returning
+  to automatic and pointing the entry at another model therefore make the next
   request probe again. Reset drops it only when there was a manual tier to
   reset.
 
@@ -214,12 +217,12 @@ field.
 |------------|-------|
 | A provider renames its reasoning parameter | `apply_reasoning` and the table-driven test `every_provider_spells_every_step_in_its_own_dialect` |
 | A provider gains or loses a tier or an "on" form | `automatic_chain`, `ReasoningStep::is_sent` and `as_sent`, `automatic_chain_only_offers_what_the_provider_can_express` |
-| Another provider gets a built-in dialect | `LLM_PROVIDERS`, `provider_config`, the two rows above |
+| Another provider gets a built-in dialect | Its `registry.json` credentials entry, `apply_reasoning` / `automatic_chain` and the two rows above |
 | The limits | `LLM_REQUEST_TIMEOUT`, `LLM_TOTAL_BUDGET`, `LLM_TEST_BUDGET`, `LLM_MAX_REQUESTS` |
 | A provider starts or stops taking a sampling parameter | The end of `build_request_body`, and `REFUSED_PARAMS` in `web/src/settings/components/models/ModelConfigModal.tsx` |
 | How the settings page reads the catalog | `catalogAutoStep` in `web/src/settings/lib/providers.ts` |
 | When the settings page detects a step | `LlmModelConfigModal` in `web/src/settings/components/models/ModelConfigModal.tsx`; the ten-second cap is `DETECTION_TIMEOUT_MS` in `ModelTest.tsx` |
-| What makes a recorded step stale, and what a save may carry | `preserve_auto_reasoning` in `config/providers.rs` |
+| What makes a recorded step stale, and what a save may carry | `preserve_auto_reasoning` in `config/manager.rs` |
 | When a step is recorded, by a polish or by a detection | `remember_auto_reasoning` and `record_detected_step` in `config/manager.rs` |
 
 ## Verifying the Reasoning Fallback
@@ -253,28 +256,44 @@ Release retests cover the recommended models and the known odd cases only:
 
 ## Configuration Layering
 
-The URL and the API key have two levels of configuration that merge at runtime:
+Format 2 stores each provider's scoped credentials and ordered models under
+`providers`; `active.llm` names the selected entry:
 
 ```yaml
-llm:
-  provider: deepseek          # Active provider; unset means bytedance
-  default_model: my-model     # Active model within it; unset means the first of its list
-  url: "..."                  # Top-level fallback URL
-  api_key: "..."              # Top-level fallback API key
-  deepseek:                   # Provider-specific (takes priority)
-    url: ""
-    api_key: ""
-    models:
-      - id: my-model          # Requested as `id`; `model_id` overrides it
-        params: { temperature: 0.3 }
+providers:
+  qwen:
+    credentials:              # shared with ASR: the registry declares api_key here
+      api_key: "..."
+    llm:
+      credentials:            # LLM alone: registry declares url here
+        url: ""
+      models:
+        - id: my-model        # requested as `id`; `request_model` overrides it
+          request_model: vendor/my-model
+          params: { temperature: 0.3 }
+  deepseek:
+    llm:
+      credentials:            # DeepSeek declares url and api_key for LLM
+        url: ""
+        api_key: ""
+      models:
+        - id: deepseek-flash
+active:
+  asr: { provider: qwen, model_id: qwen-asr-message }
+  llm: { provider: qwen, model_id: my-model }
 ```
 
-**Resolution rule**: provider-specific field → top-level field → provider default.  
-Empty strings count as "not set" and fall through to the next level.
+**Resolution rule**: `config::resolve` overlays the catalog entry's
+`default_config`, the entry's `params`, and the credentials declared for the
+provider's LLM scope (shared block first, then `llm`). A missing or blank stored
+credential falls back to its registry `default`; there is no top-level fallback
+key and no second key override. A credential stored in an undeclared block is
+rejected by save validation.
 
-Models are not layered: a provider's `models` list is the whole truth, removals
-included, and the bundled registry holds no LLM presets. `openai_compatible` is
-still read as the former name of the custom endpoint and of its section.
+The model asked for upstream is the entry's `request_model`, else the entry
+`id`. Models are not layered: `providers.<provider>.llm.models` is the whole
+ordered list, removals included. Format 1 names such as `openai_compatible` and
+`model_id` are converted by the YO-15 format migration, not read at runtime.
 
 ## Text Polishing Flow
 
@@ -336,34 +355,21 @@ Controls whether hotwords are appended to the LLM system prompt (useful when the
 
 ## Adding a New Provider
 
-1. **Add a provider config struct field** in `config/providers.rs` → `LlmConfig`:
-   ```rust
-   pub new_provider: Option<ProviderConfig>,
-   ```
+1. **Registry data**: add a provider entry to the repository-root
+   `registry.json` — bundled data with no user copy. Declare
+   `credentials.shared.fields` and/or `credentials.llm.fields`; each field's
+   `default` is shown as the placeholder and used when the stored value is
+   missing or blank. No bundled provider ships LLM presets, so models come from
+   the user's entries.
 
-2. **Add defaults** in `llm.rs` → `get_provider_defaults()`:
-   ```rust
-   "new_provider" => ProviderDefaults {
-       default_url: "https://api.newprovider.com/v1",
-   },
-   ```
-
-3. **Add config resolution** in `provider_config()`:
-   ```rust
-   "new_provider" => config.new_provider.as_ref(),
-   ```
-
-4. **Add the provider to `LLM_PROVIDERS`** and give it a reasoning dialect:
-   a row in `apply_reasoning` (how it spells "off" and a tier), its steps in
-   `automatic_chain`, and what it cannot express in `ReasoningStep::is_sent`
-   (and what it sends instead in `as_sent`).
+2. **Reasoning dialect**: give the provider a row in `apply_reasoning` (how it
+   spells "off" and a tier), its steps in `automatic_chain`, and what it cannot
+   express in `ReasoningStep::is_sent` (and what it sends instead in `as_sent`).
    The table-driven tests fail until the rows agree.
 
-5. **Add auth logic** in `send_request()` if the provider uses non-standard authentication.
+3. **Auth logic**: add handling in `send_request()` if the provider uses
+   non-standard authentication.
 
-6. **Registry data**: add a provider entry to the repository-root
-   `registry.json` — bundled data with no user copy. Its `credentials.llm`
-   fields decide what the settings page asks for, and `default_llm_url` is
-   shown as the URL placeholder. Preset LLM models are optional; no bundled
-   provider has any, so models come from the user's list. Only a provider with
-   non-standard auth needs code (step 5).
+No config struct, default URL or `LLM_PROVIDERS` list needs editing: provider
+configs live in the generic `providers.<id>` map and defaults come from the
+registry.
