@@ -34,6 +34,31 @@ explain why. A mocked WebView test covers UI behavior only.
 
 ## Configuration upgrades
 
+### Release preparation
+
+1. Identify the previous stable desktop release tag and the exact candidate revision.
+   Compare the persisted files, defaults and code that reads and writes them. Include
+   settings, user models, prompts, hotwords, history and statistics. Use
+   `git show <tag>:<path>` for historical bundled files.
+2. Once the candidate format is settled, update the migration and its regression tests
+   for each incompatible change. Version each affected format independently. Keep
+   supported multi-step upgrades working. Compatible additions with safe defaults can
+   keep the same format version.
+3. Use temporary directories and synthetic credentials. Keep a minimal sanitized sample
+   per distinct format or regression when needed. Reuse it across tags and generate
+   alternate representations at test time. Local development drafts use disposable data.
+4. For every release, use the previous stable app to populate an isolated profile.
+   Add a custom model, change settings, select models and save a prompt and hotword.
+   Open that profile with the candidate. Verify effective settings, selections, model
+   order, credentials and user content. Test recognition and polishing with local or
+   test services, save an edit, then restart and verify it persists without duplicate imports.
+   Also start the candidate with an empty profile.
+5. Run the migration tests below and the desktop suite. For changed migrations, test
+   backups, failed writes and retries. Record the baseline tag, candidate revision,
+   platforms and results before tagging. Rebuild and repeat affected checks after fixes.
+
+### Current migration behavior
+
 `migration::run` runs before config loading. The Electron
 import marker (`.migration_state`) is independent of `config_version` in
 `config.yaml`; an existing 2.x install still receives schema upgrades.

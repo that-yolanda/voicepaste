@@ -99,7 +99,12 @@ Both changelogs are also the source of the `notes` field in `latest.json` / `lat
 
 ### Step 5: Quality Gate
 
-Run the desktop checks required by `AGENTS.md`, including `pnpm lint:ci` and relevant tests. Prefer read-only checks; `pnpm check` rewrites files, so inspect and scope any resulting edits.
+Identify the previous published stable desktop tag separately from the changelog range
+in Step 1, which may include prereleases. Follow [Configuration upgrades](../../../docs/testing-and-release.md#configuration-upgrades)
+to review persisted data and finalize any required migrations and regression tests before building.
+
+Run `pnpm lint:ci`, `pnpm test` and `cargo test --manifest-path src-tauri/Cargo.toml migration::`.
+Prefer read-only checks. `pnpm check` rewrites files, so inspect and scope any resulting edits.
 
 The independent website also needs validation after its release data is updated:
 
@@ -143,11 +148,19 @@ Validate the full artifact set:
 .claude/skills/github-release/scripts/collect-release-artifacts.sh <version>
 ```
 
+### Step 6a: Verify upgrades before tagging
+
+Run the isolated previous-stable-to-candidate upgrade and fresh-install checks in
+[Configuration upgrades](../../../docs/testing-and-release.md#configuration-upgrades)
+on the candidate build, including releases with unchanged formats. Resolve failures,
+rebuild and rerun affected checks before tagging. Tag only the tested candidate.
+
 ### Step 7: User Confirmation
 
 Before pushing or publishing, present a summary:
 
 - Version change: `X.Y.Z → A.B.C`
+- Upgrade baseline tag, candidate revision, migration changes, platforms and test results
 - Categorized changes grouped by type
 - Artifacts that will be uploaded
 - Commits and the verified release branch to be pushed

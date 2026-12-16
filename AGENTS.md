@@ -46,6 +46,18 @@ Read the relevant sections before changing a subsystem.
 - Keep [localized messages](docs/frontend-ipc.md#errors-and-localization) in sync across both locales
   and the native macOS overlay. Preserve error codes referenced by saved history.
 
+## Configuration and Data Migration
+
+- During development, use isolated, disposable data directories for evolving formats.
+  Leave migration code for release preparation unless the user explicitly requests it earlier.
+- Version each persisted format independently of the app. Support upgrades from released
+  formats and any distributed previews that must retain user data. Skip intermediate local drafts.
+- Before tagging, compare the candidate with the previous stable release, update migrations
+  for incompatible changes, and run the [upgrade checks](docs/testing-and-release.md#configuration-upgrades)
+  even when formats are unchanged.
+- Read bundled files from Git tags. Keep small, sanitized fixtures only for distinct formats
+  or compatibility cases that the tagged files cannot reproduce.
+
 ## Testing and Verification
 
 - Cover new pure logic with unit tests. Run relevant unit tests for small changes and
