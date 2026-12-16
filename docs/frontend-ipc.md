@@ -61,7 +61,7 @@ Both renderers use [LayoutMetrics](../src-tauri/src/overlay/shared.rs) for sizin
 
 ## Paste Mechanism
 
-[paste_text](../src-tauri/src/paste.rs) writes the result and simulates paste
+[paste_text](../src-tauri/src/paste/mod.rs) writes the result and simulates paste
 in the focused field. With `app.keep_clipboard` enabled, the transcript stays
 on the clipboard. With it disabled, VoicePaste attempts to restore the previous
 text if it could read one. Restoration covers text only.

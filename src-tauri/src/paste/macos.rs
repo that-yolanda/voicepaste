@@ -1,3 +1,4 @@
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -5,7 +6,7 @@ use objc2::{rc::autoreleasepool, runtime::ProtocolObject};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 use objc2_foundation::{NSArray, NSString};
 
-use super::{simulate_paste, PasteResult};
+use super::{keystroke_result, PasteResult};
 use crate::errors::{AppError, AppErrorCode};
 
 const CLIPBOARD_RESTORE_DELAY: Duration = Duration::from_secs(1);
@@ -111,6 +112,45 @@ pub(super) fn paste_text(text: &str, keep_clipboard: bool) -> Result<PasteResult
         }
         Ok(result)
     })
+}
+
+/// Send the paste keystroke to the currently focused element.
+fn simulate_paste() -> PasteResult {
+    match simulate_keystroke() {
+        Err(msg) if is_accessibility_error(&msg) => {
+            keystroke_result(Err(msg), Some("accessibility"))
+        }
+        result => keystroke_result(result, None),
+    }
+}
+
+fn simulate_keystroke() -> Result<(), String> {
+    let output = Command::new("osascript")
+        .args([
+            "-e",
+            "tell application \"System Events\"",
+            "-e",
+            "keystroke \"v\" using command down",
+            "-e",
+            "end tell",
+        ])
+        .output()
+        .map_err(|e| format!("Failed to run osascript: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(stderr);
+    }
+
+    Ok(())
+}
+
+/// Whether an osascript failure means VoicePaste lacks Accessibility access.
+fn is_accessibility_error(message: &str) -> bool {
+    message.contains("not allowed")
+        || message.contains("not authorized")
+        || message.contains("keystroke")
+        || message.contains("apple event")
 }
 
 #[cfg(test)]

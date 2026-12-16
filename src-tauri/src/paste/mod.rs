@@ -1,5 +1,8 @@
+#[cfg(not(target_os = "macos"))]
 use std::process::Command;
+#[cfg(not(target_os = "macos"))]
 use std::thread;
+#[cfg(not(target_os = "macos"))]
 use std::time::Duration;
 
 use crate::errors::{AppError, AppErrorCode};
@@ -27,6 +30,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Prevent the spawned child process from flashing a console window on Windows.
 /// No-op on non-Windows, where these CLI tools never open a visible window.
+#[cfg(not(target_os = "macos"))]
 fn hide_console(cmd: &mut Command) {
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -82,65 +86,33 @@ fn paste_with_clipboard(
 }
 
 /// Send the paste keystroke to the currently focused element.
+#[cfg(not(target_os = "macos"))]
 fn simulate_paste() -> PasteResult {
-    let result = if cfg!(target_os = "macos") {
-        simulate_paste_macos()
-    } else {
-        simulate_paste_windows()
-    };
+    keystroke_result(simulate_paste_windows(), None)
+}
 
+/// Turn a keystroke outcome into a paste result. `permission_error` names the
+/// permission the platform code read from the failure text, if any.
+fn keystroke_result(result: Result<(), String>, permission_error: Option<&str>) -> PasteResult {
     match result {
         Ok(()) => PasteResult {
             ok: true,
             message: None,
             permission_error: None,
         },
-        Err(e) => {
-            let msg = e.to_string();
-            let is_accessibility_error = cfg!(target_os = "macos")
-                && (msg.contains("not allowed")
-                    || msg.contains("not authorized")
-                    || msg.contains("keystroke")
-                    || msg.contains("apple event"));
-
-            PasteResult {
-                ok: false,
-                message: Some(if msg.is_empty() {
-                    AppError::new(AppErrorCode::PasteSimulationFailed)
-                } else {
-                    AppError::new(AppErrorCode::PasteSimulationFailed).with_detail(msg)
-                }),
-                permission_error: if is_accessibility_error {
-                    Some("accessibility".to_string())
-                } else {
-                    None
-                },
-            }
-        }
+        Err(msg) => PasteResult {
+            ok: false,
+            message: Some(if msg.is_empty() {
+                AppError::new(AppErrorCode::PasteSimulationFailed)
+            } else {
+                AppError::new(AppErrorCode::PasteSimulationFailed).with_detail(msg)
+            }),
+            permission_error: permission_error.map(str::to_string),
+        },
     }
 }
 
-fn simulate_paste_macos() -> Result<(), String> {
-    let output = Command::new("osascript")
-        .args([
-            "-e",
-            "tell application \"System Events\"",
-            "-e",
-            "keystroke \"v\" using command down",
-            "-e",
-            "end tell",
-        ])
-        .output()
-        .map_err(|e| format!("Failed to run osascript: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(stderr);
-    }
-
-    Ok(())
-}
-
+#[cfg(not(target_os = "macos"))]
 fn simulate_paste_windows() -> Result<(), String> {
     let script = "(New-Object -ComObject WScript.Shell).SendKeys('^v')";
     let mut cmd = Command::new("powershell");

@@ -54,7 +54,7 @@ Use `pnpm test:asr` and `pnpm test:llm` with the [required models or credentials
 | Area | Entry points |
 | --- | --- |
 | Desktop startup, tray and IPC | [lib.rs](../src-tauri/src/lib.rs) and [commands.rs](../src-tauri/src/commands.rs) |
-| Dictation | [hotkey/](../src-tauri/src/hotkey/), [recording/](../src-tauri/src/recording/), [asr/](../src-tauri/src/asr/), [llm.rs](../src-tauri/src/llm.rs) and [paste.rs](../src-tauri/src/paste.rs) |
+| Dictation | [hotkey/](../src-tauri/src/hotkey/), [recording/](../src-tauri/src/recording/), [asr/](../src-tauri/src/asr/), [llm.rs](../src-tauri/src/llm.rs) and [paste/](../src-tauri/src/paste/) |
 | Desktop UI | [React settings](../web/src/settings/), [Windows overlay](../web/src/overlay/) and [native overlay and layout](../src-tauri/src/overlay/) |
 | Defaults and migrations | [config.yaml.example](../config.yaml.example), [registry.json](../registry.json), [config.rs](../src-tauri/src/config.rs) and [migration.rs](../src-tauri/src/migration.rs) |
 | Packaging | [scripts/](../scripts/) and [assets/](../assets/). Build output goes to `build/` and `dist/` |
