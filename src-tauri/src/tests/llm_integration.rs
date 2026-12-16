@@ -20,12 +20,16 @@
 use std::env;
 use std::str::FromStr;
 
-use crate::config::{AppConfig, ConfigManager, LlmConfig, LlmModelEntry, ProviderConfig};
+use crate::config::fixtures::{
+    self, config, to_yaml, with_credentials, with_model, with_params, with_provider,
+    with_request_model,
+};
+use crate::config::{AppConfig, ConfigManager};
 use crate::errors::AppErrorCode;
 use crate::llm::{
     self, AutoReasoningStep, LlmModelParams, LlmPurpose, PolishOutcome, ReasoningEffort,
 };
-use crate::model::ModelRegistry;
+use crate::model::{CapabilityKind, ModelRegistry};
 
 /// A non-empty environment variable.
 fn var(name: &str) -> Option<String> {
@@ -54,46 +58,41 @@ fn live_run(params: Option<LlmModelParams>) -> Option<LiveRun> {
         None => return None,
     };
     let model = var("LLM_MODEL")?;
-    let section = ProviderConfig {
-        url: var("LLM_BASE_URL").unwrap_or_default(),
-        api_key,
-        models: Some(vec![LlmModelEntry {
-            id: "live-model".to_string(),
-            model_id: Some(model),
-            params,
-            ..Default::default()
-        }]),
-    };
-    let mut llm = LlmConfig {
-        provider: provider.clone(),
-        default_model: Some("live-model".to_string()),
-        ..Default::default()
-    };
-    match provider.as_str() {
-        "deepseek" => llm.deepseek = Some(section),
-        "openai" => llm.openai = Some(section),
-        "anthropic" => llm.anthropic = Some(section),
-        "gemini" => llm.gemini = Some(section),
-        "openrouter" => llm.openrouter = Some(section),
-        "siliconflow" => llm.siliconflow = Some(section),
-        "ollama" => llm.ollama = Some(section),
-        "bytedance" => llm.bytedance = Some(section),
-        "qwen" => llm.qwen = Some(section),
-        _ => llm.custom_openai = Some(section),
+    let config = with_provider(config(serde_json::json!({})), &provider);
+    let config = with_model(config, &provider, CapabilityKind::Llm, "live-model");
+    let config = with_request_model(config, &provider, CapabilityKind::Llm, "live-model", &model);
+    let config = with_params(
+        config,
+        &provider,
+        CapabilityKind::Llm,
+        "live-model",
+        serde_json::to_value(params).unwrap(),
+    );
+    // Each credential goes where the bundled catalog declares it.
+    let registry: ModelRegistry = fixtures::registry();
+    let mut credentials = serde_json::Map::new();
+    credentials.insert("api_key".into(), serde_json::json!(api_key));
+    if let Some(url) = var("LLM_BASE_URL") {
+        credentials.insert("url".into(), serde_json::json!(url));
     }
-    let config = AppConfig {
-        llm,
-        ..Default::default()
-    };
+    let mut config = config;
+    for (key, value) in credentials {
+        let scope = registry
+            .provider(&provider)
+            .and_then(|declared| declared.scope_of(CapabilityKind::Llm, &key));
+        if let Some(scope) = scope {
+            config = with_credentials(config, &provider, scope, serde_json::json!({ key: value }));
+        }
+    }
+    let mut config = config;
+    config.active.set(
+        CapabilityKind::Llm,
+        Some(crate::config::ModelRef::new(&provider, "live-model")),
+    );
     let data = tempfile::tempdir().unwrap();
     let resources = tempfile::tempdir().unwrap();
-    std::fs::write(
-        data.path().join("config.yaml"),
-        serde_norway::to_string(&config).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(data.path().join("config.yaml"), to_yaml(&config)).unwrap();
     let manager = ConfigManager::new(data.path(), resources.path());
-    let registry = serde_json::from_str(include_str!("../../../registry.json")).unwrap();
     Some(LiveRun {
         data,
         resources,
@@ -105,24 +104,12 @@ fn live_run(params: Option<LlmModelParams>) -> Option<LiveRun> {
 
 /// The automatic step recorded on the live model, if any.
 fn stored_step(manager: &ConfigManager) -> Option<AutoReasoningStep> {
-    let llm = manager.load_config().unwrap().llm;
-    [
-        llm.deepseek,
-        llm.openai,
-        llm.anthropic,
-        llm.gemini,
-        llm.openrouter,
-        llm.siliconflow,
-        llm.ollama,
-        llm.bytedance,
-        llm.qwen,
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|section| section.models)
-    .flatten()
-    .filter_map(|model| model.params)
-    .find_map(|params| params.auto_reasoning_effort)
+    let config = manager.load_config().unwrap();
+    config
+        .selection(CapabilityKind::Llm)
+        .and_then(|selection| config.selected_entry(CapabilityKind::Llm, selection))
+        .map(|entry| entry.llm_params().auto_reasoning_effort)
+        .flatten()
 }
 
 /// A real polish in automatic mode, with the config `manager` has on disk.
@@ -189,7 +176,7 @@ async fn live_settings_test_reports_its_step_without_recording_it() {
     };
 
     let reply = llm::call_llm(
-        &run.config.llm,
+        &run.config,
         &run.registry,
         llm::TEST_TRANSCRIPT,
         llm::TEST_PROMPT,
@@ -228,7 +215,13 @@ async fn live_manual_tier_is_either_applied_or_reported() {
         assert_eq!(error.code, AppErrorCode::LlmReasoningEffortRejected);
         // The refusal names what went out: a switch-only interface sends any
         // tier above off as "on".
-        let sent = match (run.config.llm.provider.as_str(), tier) {
+        let provider = run
+            .config
+            .selection(CapabilityKind::Llm)
+            .expect("a live model is selected")
+            .provider
+            .clone();
+        let sent = match (provider.as_str(), tier) {
             ("siliconflow", tier) if tier != ReasoningEffort::None => "on",
             (_, tier) => tier.as_str(),
         };

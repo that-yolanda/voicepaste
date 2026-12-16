@@ -33,6 +33,25 @@ pub struct AppSettings {
     pub language: String,
 }
 
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            last_polish_prompt_id: None,
+            hotkey: default_hotkey(),
+            hotkey_mode: default_hotkey_mode(),
+            voice_hotkey: default_hotkey().as_str().map(str::to_string),
+            remove_trailing_period: true,
+            keep_clipboard: true,
+            keep_recordings: false,
+            theme: default_theme(),
+            overlay_style: default_overlay_style(),
+            sound: None,
+            beta_updates: false,
+            language: default_language(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SoundConfig {
     #[serde(default = "default_true")]

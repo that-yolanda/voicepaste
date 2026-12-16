@@ -163,8 +163,9 @@ pub struct SherpaOnnxEngine {
     active_model_id: String,
     vad_params: VadParams,
     global_config: serde_json::Value,
+    /// What the user set for the model. Layered over the catalog entry and the
+    /// shared recognition settings by the engine itself.
     model_config: Option<serde_json::Value>,
-    punctuation_config: Option<serde_json::Value>,
     stream_simulate: bool,
 }
 
@@ -175,7 +176,6 @@ pub struct SherpaOnnxEngineOptions {
     pub vad_params: VadParams,
     pub global_config: serde_json::Value,
     pub model_config: Option<serde_json::Value>,
-    pub punctuation_config: Option<serde_json::Value>,
     pub stream_simulate: bool,
 }
 
@@ -188,7 +188,6 @@ impl SherpaOnnxEngine {
             vad_params: options.vad_params,
             global_config: options.global_config,
             model_config: options.model_config,
-            punctuation_config: options.punctuation_config,
             stream_simulate: options.stream_simulate,
         }
     }
@@ -244,12 +243,11 @@ impl SherpaOnnxEngine {
             return None;
         }
 
+        // The punctuation model takes the shared recognition settings; it has
+        // no settings of its own.
         let punct_config = merged_model_config(
-            Some(&merged_model_config(
-                punct_entry.default_config.as_ref(),
-                Some(&self.global_config),
-            )),
-            self.punctuation_config.as_ref(),
+            punct_entry.default_config.as_ref(),
+            Some(&self.global_config),
         );
         let num_threads = json_u32(&punct_config, "num_threads").unwrap_or(2);
         let provider = json_choice(&punct_config, "provider", &["cpu", "cuda", "coreml"], "cpu");

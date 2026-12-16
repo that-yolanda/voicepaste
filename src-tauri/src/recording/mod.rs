@@ -30,6 +30,21 @@ pub(crate) use regenerate::regenerate_history_transcription;
 pub(crate) use retry::{retry_history_transcription, retry_latest_failed_transcription};
 pub(crate) use wav::audio_chunk_has_signal;
 
+/// The engine that will run the selected recognition model, as its catalog
+/// entry names it. `None` while nothing usable is selected. The recording
+/// layer asks this instead of telling engines apart by model id.
+pub(super) fn selected_asr_engine(
+    app_handle: &AppHandle,
+    config: &crate::config::AppConfig,
+) -> Option<String> {
+    let resource_dir = app_handle
+        .path()
+        .resource_dir()
+        .unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let registry = crate::model::load_registry(config, &resource_dir);
+    crate::asr::selected_engine(config, &registry)
+}
+
 /// Begin a neutral recording triggered by the hotkey matcher — the prompt is
 /// decided later, on stop. If the main hotkey was used while a retryable
 /// failure is shown, retry that failure instead of starting a new recording.

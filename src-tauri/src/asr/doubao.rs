@@ -17,7 +17,7 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 
 use super::{AsrEngine, AsrEvent, AsrSession};
-use crate::config::{default_bits, default_channel, default_format, default_rate};
+use crate::config::{default_bits, default_channel, default_format, default_rate, ResolvedModel};
 use crate::errors::{AppError, AppErrorCode};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,6 +198,42 @@ fn default_empty_corpus() -> Option<serde_norway::Value> {
 }
 
 impl DoubaoStreamingConfig {
+    /// Read the settings of a model from what [`crate::config::resolve`]
+    /// layers for it: the catalog's request parameters under the user's, then
+    /// the provider's credentials.
+    ///
+    /// The provider's address is a base. Which of the two recognition modes is
+    /// asked for is the last path segment of the entry's own address, so a
+    /// model entry, or the catalog, names a mode and the provider names the
+    /// host.
+    pub(crate) fn settings(model: &ResolvedModel) -> Result<Self, AppError> {
+        let mode = model
+            .params()
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|url| url.trim_end_matches('/').ends_with("/bigmodel_nostream"))
+            .map_or("bigmodel_async", |_| "bigmodel_nostream");
+        // An address that already names a mode would be asked for as
+        // `<mode>/<mode>`.
+        let base = model.credential("url").unwrap_or_default().trim();
+        if ["bigmodel_async", "bigmodel_nostream"]
+            .iter()
+            .any(|mode| base.trim_end_matches('/').ends_with(mode))
+        {
+            return Err(
+                AppError::new(AppErrorCode::AsrConfigFieldInvalid).with_param("field", "url")
+            );
+        }
+        let mut merged = model.merged();
+        if let Some(target) = merged.as_object_mut() {
+            target.insert(
+                "url".into(),
+                json!(format!("{}/{}", base.trim_end_matches('/'), mode)),
+            );
+        }
+        serde_json::from_value(merged).map_err(|_| AppError::new(AppErrorCode::AsrConfigInvalid))
+    }
+
     pub fn to_connection_config(&self) -> ConnectionConfig {
         ConnectionConfig {
             url: self.url.clone(),
@@ -763,11 +799,10 @@ fn is_ignorable_raw_text(text: &str, connect_id: &str) -> bool {
     false
 }
 
-/// Missing Doubao connection field → config error carrying the config path
-/// (rendered as "…缺少 audio.doubao-streaming.<field>").
+/// Missing Doubao connection field. The caller's model says where the field
+/// is kept, so the error names the bare key.
 fn asr_config_missing(field: &str) -> AppError {
-    AppError::new(AppErrorCode::AsrConfigMissing)
-        .with_param("field", format!("audio.doubao-streaming.{field}"))
+    AppError::new(AppErrorCode::AsrConfigMissing).with_param("field", field)
 }
 
 /// Classify a transport/server error string into a typed `AppError`. The
@@ -1757,12 +1792,14 @@ mod tests {
     // ── asr_config_missing ──────────────────────────────────────────────
 
     #[test]
-    fn config_missing_carries_doubao_field_path() {
+    fn a_missing_connection_field_names_the_bare_field() {
+        // The resolved model says where the field is kept, so the engine names
+        // the field alone.
         let error = asr_config_missing("access_token");
         assert_eq!(error.code, AppErrorCode::AsrConfigMissing);
         assert_eq!(
             error.params.get("field").map(String::as_str),
-            Some("audio.doubao-streaming.access_token")
+            Some("access_token")
         );
     }
 

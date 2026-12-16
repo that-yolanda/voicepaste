@@ -4,6 +4,31 @@
   "type": "object",
   "required": ["version", "updated_at", "models"],
   "additionalProperties": false,
+  "$defs": {
+    "credentialSpec": {
+      "type": "object",
+      "required": ["fields"],
+      "additionalProperties": false,
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["key"],
+            "additionalProperties": false,
+            "properties": {
+              "key": { "type": "string" },
+              "type": { "type": "string", "enum": ["text", "password"] },
+              "default": {
+                "type": "string",
+                "description": "Value used while the user leaves the field empty, such as a provider's default address."
+              }
+            }
+          }
+        }
+      }
+    }
+  },
   "properties": {
     "version": { "type": "integer" },
     "updated_at": { "type": "string" },
@@ -21,34 +46,18 @@
           "kind": { "type": "string", "enum": ["online", "local"] },
           "capabilities": {
             "type": "array",
+            "minItems": 1,
             "items": { "type": "string", "enum": ["asr", "llm"] }
-          },
-          "default_llm_url": {
-            "type": "string",
-            "description": "Default chat-completions endpoint for LLM-capability providers."
           },
           "docs_url": { "type": "string" },
           "credentials": {
             "type": "object",
-            "description": "Credential field declarations keyed by scope: shared | asr | llm.",
-            "additionalProperties": {
-              "type": "object",
-              "required": ["fields"],
-              "additionalProperties": false,
-              "properties": {
-                "fields": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "required": ["key"],
-                    "additionalProperties": false,
-                    "properties": {
-                      "key": { "type": "string" },
-                      "type": { "type": "string", "enum": ["text", "password"] }
-                    }
-                  }
-                }
-              }
+            "description": "Credential field declarations keyed by scope: shared (provider-wide) | asr | llm. A key belongs to exactly one scope.",
+            "additionalProperties": false,
+            "properties": {
+              "shared": { "$ref": "#/$defs/credentialSpec" },
+              "asr": { "$ref": "#/$defs/credentialSpec" },
+              "llm": { "$ref": "#/$defs/credentialSpec" }
             }
           }
         }
@@ -85,6 +94,10 @@
           "provider": {
             "type": "string",
             "description": "Owning provider id (see providers[].id). Absent in legacy v20 data."
+          },
+          "request_model": {
+            "type": "string",
+            "description": "Upstream model id the entry asks for by default: an endpoint model or a catalog slug."
           },
           "name": { "type": "string" },
           "name_en": {

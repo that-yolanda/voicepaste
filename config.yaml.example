@@ -1,4 +1,4 @@
-config_version: 1
+config_version: 2
 
 # VoicePaste 配置文件
 #
@@ -13,7 +13,7 @@ app:
   remove_trailing_period: true    # 自动删除识别结果末尾的句号
   keep_clipboard: true            # 保留识别结果在剪贴板
   keep_recordings: false          # 是否保留成功录音；关闭时仅保留失败录音用于重试
-  language: auto                 # 界面语言：auto（跟随系统）/ zh-CN / en
+  language: auto                  # 界面语言：auto（跟随系统）/ zh-CN / en
   theme: system                   # dark / light / system
   overlay_style: liquid           # macOS: liquid=标准/Regular（默认）, liquid-standard=通透/Clear, vibrancy=经典/Classic
   sound:
@@ -22,13 +22,21 @@ app:
     end_sound: ""
   beta_updates: false
 
-# New installs start without providers or models. Existing configs are not changed.
-model_providers:
-  added: []
+# 供应商、字段归属与模型顺序由设置页写入：
+#   providers:
+#     <provider>:
+#       credentials: { ... }        # 该供应商各能力共用的凭据字段
+#       asr:                        # 仅语音识别：独立凭据与有序的模型列表
+#         credentials: { ... }
+#         models:
+#           - id: <模型 ID>
+#             name: <可选显示名>
+#             request_model: <可选上游模型>
+#             params: { ... }       # 仅保存与默认值不同的参数
+#       llm: { ... }                # 仅润色模型
+# active 记录正在使用的模型；没有选择时为 null。
+providers: {}
 
-audio:
-  provider: ""
-  models: []
-
-llm:
-  provider: ""
+active:
+  asr: null
+  llm: null

@@ -19,15 +19,17 @@ use tokio_tungstenite::{
 };
 
 use super::{AsrEngine, AsrEvent, AsrSession};
-use crate::config::{ELEVENLABS_REALTIME_ID, ELEVENLABS_SCRIBE_V3_LIVE_ID};
 use crate::errors::{AppError, AppErrorCode};
 
 /// ElevenLabs model ids accepted by the realtime endpoint.
 pub const ELEVENLABS_MODEL_V2: &str = "scribe_v2_realtime";
 pub const ELEVENLABS_MODEL_V3_LIVE: &str = "scribe_v3_live";
 
+/// The settings of one realtime session: the endpoint model, the key and the
+/// parameters of the request. [`ElevenLabsRealtimeConfig::settings`] builds it
+/// from the model's resolved settings, whose `model` and `api_key` are the
+/// entry's request model and the provider's key.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(default)]
 pub struct ElevenLabsRealtimeConfig {
     pub model: String,
     pub api_key: String,
@@ -65,6 +67,14 @@ impl Default for ElevenLabsRealtimeConfig {
 }
 
 impl ElevenLabsRealtimeConfig {
+    /// Read the settings of a model from its resolved settings object. The
+    /// catalog entry supplies every parameter; a value of the wrong shape is
+    /// refused here rather than silently replaced by a default at runtime.
+    pub(crate) fn settings(merged: &Value) -> Result<Self, AppError> {
+        serde_json::from_value(merged.clone())
+            .map_err(|_| AppError::new(AppErrorCode::AsrConfigInvalid))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !matches!(
             self.model.as_str(),
@@ -124,6 +134,9 @@ impl ElevenLabsRealtimeConfig {
     }
 }
 
+/// The service address, as the bundled catalog declares it. Tests use it as
+/// a stand-in; the engine is given the address of its catalog entry.
+#[cfg(test)]
 const ENDPOINT: &str = "wss://api.elevenlabs.io/v1/speech-to-text/realtime";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const FINAL_WINDOW: Duration = Duration::from_secs(10);
@@ -134,17 +147,18 @@ const MIN_COMMIT_SAMPLES: usize = 4800;
 // The API does not attach the triggering request ID to committed transcripts.
 const VAD_FINAL_SETTLE: Duration = Duration::from_millis(200);
 
-pub fn is_elevenlabs_model(id: &str) -> bool {
-    matches!(id, ELEVENLABS_REALTIME_ID | ELEVENLABS_SCRIBE_V3_LIVE_ID)
-}
-
 pub struct ElevenLabsEngine {
     config: ElevenLabsRealtimeConfig,
+    /// The realtime endpoint of the model's catalog entry.
+    endpoint: String,
 }
 
 impl ElevenLabsEngine {
-    pub fn new(config: ElevenLabsRealtimeConfig) -> Self {
-        Self { config }
+    pub fn new(config: ElevenLabsRealtimeConfig, endpoint: impl Into<String>) -> Self {
+        Self {
+            config,
+            endpoint: endpoint.into(),
+        }
     }
 }
 
@@ -157,8 +171,7 @@ fn request(
         .validate()
         .map_err(|reason| AppError::new(AppErrorCode::AsrConfigInvalid).with_detail(reason))?;
     if config.api_key.trim().is_empty() {
-        return Err(AppError::new(AppErrorCode::AsrConfigMissing)
-            .with_param("field", "elevenlabs-realtime.api_key"));
+        return Err(AppError::new(AppErrorCode::AsrConfigMissing).with_param("field", "api_key"));
     }
     let mut url = url::Url::parse(endpoint)
         .map_err(|_| AppError::new(AppErrorCode::AsrConfigInvalid).with_detail(endpoint))?;
@@ -511,7 +524,7 @@ impl AsrEngine for ElevenLabsEngine {
         &self,
         hotwords: &[String],
     ) -> Result<(Box<dyn AsrSession>, mpsc::UnboundedReceiver<AsrEvent>), AppError> {
-        let req = request(&self.config, hotwords, ENDPOINT)?;
+        let req = request(&self.config, hotwords, &self.endpoint)?;
         connect_session(req, FINAL_WINDOW, self.config.api_key.clone()).await
     }
 }
@@ -854,12 +867,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::accept_async;
 
-    #[test]
-    fn recording_policy_recognizes_both_elevenlabs_entries() {
-        assert!(is_elevenlabs_model("elevenlabs-realtime"));
-        assert!(is_elevenlabs_model("elevenlabs-scribe-v3-live"));
-        assert!(!is_elevenlabs_model("doubao-streaming"));
-    }
+    use crate::model::CapabilityKind;
 
     fn config() -> ElevenLabsRealtimeConfig {
         ElevenLabsRealtimeConfig {
@@ -903,26 +911,33 @@ mod tests {
             .any(|(k, _)| k == "language_code"));
     }
 
+    /// The settings of [`config`] as an object, with `patch` applied.
+    fn patched(patch: Value) -> Value {
+        let mut value = serde_json::to_value(config()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        value
+    }
+
     #[test]
-    fn defaults_and_validation_do_not_silently_fall_back() {
-        let config: ElevenLabsRealtimeConfig = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(config.model, "scribe_v2_realtime");
-        assert_eq!(config.commit_strategy, "vad");
-        assert_eq!(config.vad_threshold, 0.4);
-        assert!(!config.enable_keyterms);
-        assert!(config.enable_ddc);
+    fn a_setting_of_the_wrong_shape_is_refused_and_a_rejected_value_is_reported() {
+        // The catalog entry supplies every setting. One that is missing is not
+        // filled in here, and one of the wrong shape cannot be read at all.
+        for unreadable in [
+            json!({}),
+            patched(json!({"min_speech_duration_ms":100.5})),
+            patched(json!({"secondary_languages":"en"})),
+        ] {
+            assert!(serde_json::from_value::<ElevenLabsRealtimeConfig>(unreadable).is_err());
+        }
         let user: ElevenLabsRealtimeConfig =
-            serde_json::from_value(json!({"enable_ddc":false})).unwrap();
+            serde_json::from_value(patched(json!({"enable_ddc":false}))).unwrap();
         assert!(!user.enable_ddc);
+        assert!(params(&user, &[]).contains(&("no_verbatim".into(), "false".into())));
         assert!(params(&self::config(), &[]).contains(&("no_verbatim".into(), "true".into())));
-        assert!(params(
-            &ElevenLabsRealtimeConfig {
-                api_key: "test-secret".into(),
-                ..user
-            },
-            &[]
-        )
-        .contains(&("no_verbatim".into(), "false".into())));
+        // A value the service refuses is reported, never replaced by a default.
         for patch in [
             json!({"model":"scribe_v1"}),
             json!({"model":""}),
@@ -935,17 +950,16 @@ mod tests {
             // turn_prediction requires scribe_v3_live.
             json!({"commit_strategy":"turn_prediction"}),
         ] {
-            let bad: ElevenLabsRealtimeConfig = serde_json::from_value(patch).unwrap();
-            assert!(bad.validate().is_err());
+            let bad: ElevenLabsRealtimeConfig =
+                serde_json::from_value(patched(patch.clone())).unwrap();
+            assert!(bad.validate().is_err(), "{patch}");
         }
-        assert!(serde_json::from_value::<ElevenLabsRealtimeConfig>(
-            json!({"min_speech_duration_ms":100.5})
-        )
-        .is_err());
-        assert!(serde_json::from_value::<ElevenLabsRealtimeConfig>(
-            json!({"secondary_languages":"en"})
-        )
-        .is_err());
+        // Asking for scribe_v3_live is what makes it valid.
+        let v3 = patched(json!({"commit_strategy":"turn_prediction","model":"scribe_v3_live"}));
+        serde_json::from_value::<ElevenLabsRealtimeConfig>(v3)
+            .unwrap()
+            .validate()
+            .unwrap();
     }
 
     #[test]
@@ -1708,14 +1722,21 @@ mod tests {
     #[ignore = "requires ELEVENLABS_TEST_CONFIG and a paid API connection"]
     async fn live_vad_stop_protocol_trace() {
         let path = std::env::var("ELEVENLABS_TEST_CONFIG").expect("set config path");
-        let root: serde_norway::Value =
-            serde_norway::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let raw = root
-            .get("audio")
-            .and_then(|v| v.get("elevenlabs-realtime"))
-            .expect("ElevenLabs config missing");
+        let config: crate::config::AppConfig =
+            serde_norway::from_str(&std::fs::read_to_string(path).unwrap())
+                .expect("invalid local config");
+        // The selected model, read as a recording reads it.
+        let registry = crate::config::fixtures::registry();
+        let model = crate::config::resolve_active(&config, &registry, CapabilityKind::Asr)
+            .expect("select an ElevenLabs model first");
+        assert_eq!(
+            model.engine(),
+            Some("elevenlabs"),
+            "select an ElevenLabs model first"
+        );
         let mut config: ElevenLabsRealtimeConfig =
-            serde_norway::from_value(raw.clone()).unwrap_or_else(|_| panic!("invalid config"));
+            ElevenLabsRealtimeConfig::settings(&model.merged())
+                .expect("invalid ElevenLabs settings");
         assert!(!config.api_key.trim().is_empty(), "ElevenLabs key missing");
         config.commit_strategy = "vad".into();
         config.enable_keyterms = false;
@@ -1790,14 +1811,20 @@ mod tests {
     #[ignore = "requires explicit paid API access via ELEVENLABS_TEST_CONFIG"]
     async fn live_vad_final_output() {
         let path = std::env::var("ELEVENLABS_TEST_CONFIG").expect("set config path");
-        let root: serde_norway::Value =
-            serde_norway::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let raw = root
-            .get("audio")
-            .and_then(|v| v.get("elevenlabs-realtime"))
-            .expect("ElevenLabs config missing");
-        let base: ElevenLabsRealtimeConfig =
-            serde_norway::from_value(raw.clone()).unwrap_or_else(|_| panic!("invalid config"));
+        let config: crate::config::AppConfig =
+            serde_norway::from_str(&std::fs::read_to_string(path).unwrap())
+                .expect("invalid local config");
+        // The selected model, read as a recording reads it.
+        let registry = crate::config::fixtures::registry();
+        let model = crate::config::resolve_active(&config, &registry, CapabilityKind::Asr)
+            .expect("select an ElevenLabs model first");
+        assert_eq!(
+            model.engine(),
+            Some("elevenlabs"),
+            "select an ElevenLabs model first"
+        );
+        let base: ElevenLabsRealtimeConfig = ElevenLabsRealtimeConfig::settings(&model.merged())
+            .expect("invalid ElevenLabs settings");
         assert!(!base.api_key.trim().is_empty(), "ElevenLabs key missing");
         let wav = include_bytes!("../tests/fixtures/test-audio-short.wav");
         let mut offset = 12;

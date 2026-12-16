@@ -7,9 +7,12 @@ pub mod sherpa_onnx;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
+use serde_json::Value as Json;
 use tokio::sync::mpsc;
 
+use crate::config::{json_object, resolve_active, ResolvedModel};
 use crate::errors::{AppError, AppErrorCode};
+use crate::model::{CapabilityKind, ModelEntry, ModelRegistry};
 
 /// Unified ASR events sent from any engine to the app layer.
 #[derive(Debug, Clone)]
@@ -63,90 +66,114 @@ pub trait AsrSession: Send + Sync {
     fn close(&self);
 }
 
-/// Resolve the configured ASR engine from the model registry and open a new
+/// Check that a recognition model's settings can be read and hold what its
+/// engine requires. A save runs every model through here and so does the
+/// runtime before it opens a session, so a model that was accepted is one that
+/// can run. Whether a credential is filled in is not judged here: a key may be
+/// cleared and saved, and the engine reports it when a session is started.
+pub(crate) fn check_settings(model: &ResolvedModel) -> Result<(), AppError> {
+    let merged = model.merged();
+    match model.engine() {
+        Some("elevenlabs") => elevenlabs::ElevenLabsRealtimeConfig::settings(&merged)?
+            .validate()
+            .map_err(|reason| AppError::new(AppErrorCode::AsrConfigInvalid).with_detail(reason)),
+        Some("qwen-asr") => qwen::QwenConfig::settings(model)?.validate(),
+        Some("openrouter") => openrouter::OpenRouterAsrConfig::settings(&merged)?.validate(),
+        Some("volcengine") => doubao::DoubaoStreamingConfig::settings(model).map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the provider lets the user define recognition models, which the
+/// bundled catalog holds none of. Such a provider's entry is described by its
+/// `request_model`; any other provider only offers built-in models.
+pub(crate) fn defines_models(provider: &str) -> bool {
+    provider == OPENROUTER
+}
+
+/// The provider behind the OpenRouter catalog of transcription models.
+const OPENROUTER: &str = "openrouter";
+
+/// The catalog entry of a recognition model the user defined, built from what
+/// the entry says; `None` for the rest or when it names no model to ask for.
+pub(crate) fn defined_entry(
+    provider: &str,
+    entry: &crate::config::ModelEntry,
+) -> Option<ModelEntry> {
+    defines_models(provider)
+        .then(|| openrouter::defined_entry(entry))
+        .flatten()
+}
+
+/// Resolve the selected recognition model from the catalog and open a new
 /// session. Returns the session, its event receiver, and whether the overlay
 /// should show a static "recording" hint (non-streaming engines produce no
-/// partial results). Centralizes engine dispatch so the recording layer stays
-/// unaware of which backend (sherpa-onnx vs Doubao) is configured.
+/// partial results). The model's catalog entry names the engine; which models
+/// exist is data, not code.
 pub async fn create_engine_session(
     config: &crate::config::AppConfig,
-    registry: &crate::model::ModelRegistry,
+    registry: &ModelRegistry,
     data_dir: PathBuf,
     resource_dir: PathBuf,
     hotwords: &[String],
 ) -> Result<(Box<dyn AsrSession>, mpsc::UnboundedReceiver<AsrEvent>, bool), AppError> {
-    let engine_model_id = config.audio_provider();
-    if engine_model_id.trim().is_empty() {
-        return Err(AppError::new(AppErrorCode::AsrModelNotSelected));
-    }
-    let entry = registry
-        .models
-        .iter()
-        .find(|m| m.id == engine_model_id && m.category == crate::model::ModelCategory::Asr)
-        .ok_or_else(|| {
-            AppError::new(AppErrorCode::AsrModelNotInRegistry).with_param("model", engine_model_id)
-        })?;
+    let model = resolve_active(config, registry, CapabilityKind::Asr)?;
+    // An error names the field the settings page keeps it in.
+    check_settings(&model).map_err(|error| model.locate(error))?;
+    let catalog_entry = model
+        .catalog_entry()
+        .ok_or_else(|| AppError::new(AppErrorCode::AsrConfigInvalid))?;
+    let model_id = model.id().to_string();
+    let merged = model.merged();
 
-    let (result, show_recording_hint) = match entry.engine.as_str() {
-        "qwen-asr" => {
-            let merged = crate::config::AppConfig::resolve_model_config(
-                registry,
-                engine_model_id,
-                &config.audio,
-            );
-            let params: qwen::QwenConfig = serde_json::from_value(merged)
-                .map_err(|_| AppError::new(AppErrorCode::AsrConfigInvalid))?;
-            let hint = engine_model_id == qwen::MESSAGE_ID && !params.intermediate_result_enabled;
-            let engine = qwen::QwenEngine::new(params, engine_model_id)?;
+    let (result, show_recording_hint) = match model.engine() {
+        Some("qwen-asr") => {
+            let params = qwen::QwenConfig::settings(&model)?;
+            // Without intermediate results the overlay has nothing to show
+            // while the user speaks.
+            let message = qwen::message_entry(catalog_entry);
+            let hint = message && !params.intermediate_result_enabled;
+            let engine = qwen::QwenEngine::new(params, model.request_model(), message);
             (engine.create_session(hotwords).await, hint)
         }
-        "elevenlabs" => {
-            let merged = crate::config::AppConfig::resolve_model_config(
-                registry,
-                engine_model_id,
-                &config.audio,
-            );
-            let config = serde_json::from_value(merged).map_err(|_| {
-                crate::errors::AppError::new(crate::errors::AppErrorCode::AsrConfigInvalid)
-            })?;
-            let engine = elevenlabs::ElevenLabsEngine::new(config);
+        Some("elevenlabs") => {
+            let settings = elevenlabs::ElevenLabsRealtimeConfig::settings(&merged)?;
+            let endpoint = model
+                .params()
+                .get("url")
+                .and_then(Json::as_str)
+                .filter(|url| !url.trim().is_empty())
+                .ok_or_else(|| {
+                    AppError::new(AppErrorCode::AsrConfigInvalid).with_detail(format!(
+                        "model {model_id}: the catalog entry declares no url"
+                    ))
+                })?;
+            let engine = elevenlabs::ElevenLabsEngine::new(settings, endpoint);
             (engine.create_session(hotwords).await, false)
         }
-        "openrouter" => {
-            let merged = crate::config::AppConfig::resolve_model_config(
-                registry,
-                engine_model_id,
-                &config.audio,
-            );
-            let params: openrouter::OpenRouterAsrConfig = serde_json::from_value(merged)
-                .map_err(|_| AppError::new(AppErrorCode::AsrConfigInvalid))?;
+        Some("openrouter") => {
+            let params = openrouter::OpenRouterAsrConfig::settings(&merged)?;
             let engine = openrouter::OpenRouterEngine::new(params);
             // One-shot engine: no partials ever, always show the static hint.
             (engine.create_session(hotwords).await, true)
         }
-        "sherpa-onnx" => {
-            let punctuation_config = registry
-                .models
-                .iter()
-                .find(|m| m.category == crate::model::ModelCategory::Punctuation)
-                .and_then(|m| config.model_config_json(&m.id));
+        Some("sherpa-onnx") => {
             let engine = sherpa_onnx::SherpaOnnxEngine::new(sherpa_onnx::SherpaOnnxEngineOptions {
                 data_dir,
                 resource_dir,
-                active_model_id: engine_model_id.to_string(),
+                active_model_id: model_id.clone(),
                 vad_params: config.vad_params(registry),
                 global_config: config.asr_defaults_json(registry),
-                model_config: config.model_config_json(engine_model_id),
-                punctuation_config,
-                stream_simulate: config.stream_simulate(engine_model_id, registry),
+                model_config: Some(json_object(model.user_params())),
+                stream_simulate: config.stream_simulate(registry, model.user_params()),
             });
             // Non-streaming engines without simulated streaming produce no partials.
-            let show_hint =
-                !entry.capabilities.streaming && !config.stream_simulate(engine_model_id, registry);
+            let show_hint = !catalog_entry.capabilities.streaming
+                && !config.stream_simulate(registry, model.user_params());
             (engine.create_session(hotwords).await, show_hint)
         }
-        "volcengine" if engine_model_id == crate::config::DOUBAO_STREAMING_ID => {
-            let doubao_config = config.doubao_streaming_config(registry);
+        Some("volcengine") => {
+            let doubao_config = doubao::DoubaoStreamingConfig::settings(&model)?;
             let engine = doubao::DoubaoEngine::new(
                 doubao_config.to_connection_config(),
                 doubao_config.to_audio_config(),
@@ -157,7 +184,22 @@ pub async fn create_engine_session(
         _ => return Err(AppError::new(AppErrorCode::AsrConfigInvalid)),
     };
 
-    result.map(|(session, event_rx)| (session, event_rx, show_recording_hint))
+    result
+        .map_err(|error| model.locate(error))
+        .map(|(session, event_rx)| (session, event_rx, show_recording_hint))
+}
+
+/// The engine that runs the selected recognition model, as its catalog entry
+/// names it. `None` while nothing usable is selected. The recording layer asks
+/// this instead of telling engines apart by model id.
+pub(crate) fn selected_engine(
+    config: &crate::config::AppConfig,
+    registry: &ModelRegistry,
+) -> Option<String> {
+    resolve_active(config, registry, CapabilityKind::Asr)
+        .ok()?
+        .engine()
+        .map(str::to_string)
 }
 
 /// Apply post-ASR text corrections: restore proper-noun casing that engines
@@ -171,34 +213,223 @@ pub fn apply_post_asr_corrections(text: &str, hotwords: &[String]) -> String {
 }
 
 #[cfg(test)]
-mod probe_tests {
-    use super::*;
+mod tests {
+    use serde::Serialize;
+    use serde_json::json;
+    use std::collections::BTreeSet;
 
-    fn registry() -> crate::model::ModelRegistry {
-        serde_json::from_str(include_str!("../../../registry.json")).unwrap()
+    use super::*;
+    use crate::config::fixtures;
+    use crate::config::{resolve, ModelRef};
+    use crate::model::CredentialScope;
+
+    /// The field names of an adapter's settings struct.
+    fn fields_of<T: Serialize + Default>() -> BTreeSet<String> {
+        serde_json::to_value(T::default())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
     }
 
-    #[tokio::test]
-    async fn missing_or_invalid_selection_does_not_open_another_model() {
-        let registry = registry();
-        for (model, expected) in [
-            (None, AppErrorCode::AsrModelNotSelected),
-            (Some(""), AppErrorCode::AsrModelNotSelected),
-            (Some("removed-model"), AppErrorCode::AsrModelNotInRegistry),
-            (Some("silero-vad"), AppErrorCode::AsrModelNotInRegistry),
-        ] {
-            let mut config = crate::config::AppConfig::default();
-            config.audio.remove("provider");
-            if let Some(model) = model {
-                config.audio.insert("provider".into(), model.into());
-            }
-            let result =
-                create_engine_session(&config, &registry, PathBuf::new(), PathBuf::new(), &[])
-                    .await;
-            assert!(
-                matches!(result, Err(error) if error.code == expected),
-                "{model:?}"
-            );
+    /// The parameters the adapter of `engine` reads.
+    fn adapter_fields(engine: &str) -> BTreeSet<String> {
+        match engine {
+            "elevenlabs" => fields_of::<elevenlabs::ElevenLabsRealtimeConfig>(),
+            "qwen-asr" => fields_of::<qwen::QwenConfig>(),
+            "volcengine" => fields_of::<doubao::DoubaoStreamingConfig>(),
+            "openrouter" => fields_of::<openrouter::OpenRouterAsrConfig>(),
+            _ => BTreeSet::new(),
         }
+    }
+
+    /// Every built-in recognition model, resolved as a recording resolves it,
+    /// and checked the way a save checks it.
+    #[test]
+    fn every_built_in_recognition_model_resolves_to_settings_its_engine_accepts() {
+        let registry = fixtures::registry();
+        let models: Vec<_> = registry
+            .models
+            .iter()
+            .filter(|model| model.category == crate::model::ModelCategory::Asr)
+            .collect();
+        assert!(
+            models.len() >= 5,
+            "the catalog lists its recognition models"
+        );
+        let mut engines = BTreeSet::new();
+        for entry in models {
+            let provider = entry
+                .provider
+                .as_deref()
+                .unwrap_or_else(|| panic!("{} names no provider", entry.id));
+            let config = fixtures::selected(provider, CapabilityKind::Asr, &entry.id);
+            let model = resolve(
+                &config,
+                &registry,
+                CapabilityKind::Asr,
+                &ModelRef::new(provider, &entry.id),
+            )
+            .unwrap_or_else(|error| panic!("{}: {}", entry.id, error.code));
+            engines.insert(entry.engine.clone());
+            // No key is set: whether one is needed is the engine's report when a
+            // session starts, not a reason to refuse the model here.
+            check_settings(&model)
+                .unwrap_or_else(|error| panic!("{}: {} {:?}", entry.id, error.code, error.params));
+            if let Some(engine) = model.engine() {
+                // The local engine reads its settings as one object without a
+                // struct of its own; the online engines have one each.
+                if engine != "sherpa-onnx" {
+                    let fields = adapter_fields(engine);
+                    // What the catalog entry declares is a parameter its adapter
+                    // reads; the fixed address of ElevenLabs is one exception.
+                    for key in entry
+                        .default_config
+                        .as_ref()
+                        .and_then(serde_json::Value::as_object)
+                        .into_iter()
+                        .flat_map(|config| config.keys())
+                    {
+                        assert!(
+                            fields.contains(key) || (engine == "elevenlabs" && key == "url"),
+                            "{}: the catalog declares {key}, which {engine} does not read",
+                            entry.id
+                        );
+                    }
+                    // What the provider declares as a credential is a field its
+                    // adapter reads.
+                    for scope in [CredentialScope::Shared, CredentialScope::Asr] {
+                        for field in &model.catalog_provider().spec(scope).fields {
+                            assert!(
+                                fields.contains(&field.key),
+                                "{}: credential {} is not read by {engine}",
+                                entry.id,
+                                field.key
+                            );
+                        }
+                    }
+                }
+                // The engines that ask for a model by id the catalog supplies one.
+                if matches!(engine, "elevenlabs" | "qwen-asr") {
+                    assert!(model.request_model().len() > 1, "{}", entry.id);
+                    assert_ne!(model.request_model(), entry.id, "{}", entry.id);
+                }
+            }
+        }
+        for engine in ["elevenlabs", "qwen-asr", "volcengine", "sherpa-onnx"] {
+            assert!(engines.contains(engine), "no model for {engine}");
+        }
+    }
+
+    /// An adapter that fills in nothing on its own is given every field by the
+    /// catalog. A field missing here would silently use the code's default.
+    #[test]
+    fn a_catalog_entry_declares_every_parameter_its_adapter_reads() {
+        let registry = fixtures::registry();
+        for entry in registry
+            .models
+            .iter()
+            .filter(|model| model.engine == "volcengine")
+        {
+            let provider = entry.provider.as_deref().unwrap();
+            let config = fixtures::selected(provider, CapabilityKind::Asr, &entry.id);
+            let model = resolve(
+                &config,
+                &registry,
+                CapabilityKind::Asr,
+                &ModelRef::new(provider, &entry.id),
+            )
+            .unwrap();
+            let merged = model.merged();
+            for field in fields_of::<doubao::DoubaoStreamingConfig>() {
+                assert!(
+                    merged.get(&field).is_some(),
+                    "{}: the catalog does not declare {field}",
+                    entry.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_parameter_the_catalog_declares_survives_a_round_trip_through_its_adapter() {
+        // Writing each editable value back unchanged reads as the same value:
+        // the catalog defaults are of the shapes the adapters accept.
+        let registry = fixtures::registry();
+        for entry in registry.models.iter().filter(|model| {
+            model.category == crate::model::ModelCategory::Asr && model.engine != "sherpa-onnx"
+        }) {
+            let provider = entry.provider.as_deref().unwrap();
+            let defaults = entry
+                .default_config
+                .as_ref()
+                .and_then(serde_json::Value::as_object)
+                .expect("an online entry has defaults");
+            let mut params = serde_json::Map::new();
+            for (key, value) in defaults {
+                params.insert(key.clone(), value.clone());
+            }
+            let config = fixtures::selected(provider, CapabilityKind::Asr, &entry.id);
+            let config = crate::config::fixtures::with_params(
+                config,
+                provider,
+                CapabilityKind::Asr,
+                &entry.id,
+                serde_json::Value::Object(params),
+            );
+            let model = resolve(
+                &config,
+                &registry,
+                CapabilityKind::Asr,
+                &ModelRef::new(provider, &entry.id),
+            )
+            .unwrap();
+            check_settings(&model)
+                .unwrap_or_else(|error| panic!("{}: {} {:?}", entry.id, error.code, error.params));
+            // Parameters the catalog declares are all the user's to set: the
+            // save accepts them as written.
+            assert!(json!(model.user_params()).is_object());
+        }
+    }
+
+    #[test]
+    fn a_local_model_needs_no_credentials_and_reads_its_shared_settings() {
+        let registry = fixtures::registry();
+        let entry = registry
+            .models
+            .iter()
+            .find(|model| model.engine == "sherpa-onnx")
+            .expect("a local model");
+        let provider = entry.provider.as_deref().unwrap();
+        let config = fixtures::selected(provider, CapabilityKind::Asr, &entry.id);
+        let config = crate::config::fixtures::with_params(
+            config,
+            provider,
+            CapabilityKind::Asr,
+            &entry.id,
+            json!({"num_threads": 4}),
+        );
+        let model = resolve(
+            &config,
+            &registry,
+            CapabilityKind::Asr,
+            &ModelRef::new(provider, &entry.id),
+        )
+        .unwrap();
+        check_settings(&model).unwrap();
+        assert_eq!(model.engine(), Some("sherpa-onnx"));
+        assert_eq!(
+            config.stream_simulate(&registry, model.user_params()),
+            registry.defaults.as_ref().unwrap().asr["stream_simulate"]
+                .as_bool()
+                .unwrap()
+        );
+        // The first launch value of this build; the catalog's silero-vad
+        // threshold is not what reaches the engine here.
+        assert_eq!(config.vad_params(&registry).threshold, Some(0.2));
+        // No credential is read for a local model.
+        assert_eq!(model.credential("api_key"), None);
     }
 }

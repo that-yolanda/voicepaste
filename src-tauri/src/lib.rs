@@ -204,8 +204,6 @@ pub fn run() {
             model_test::cancel_model_test,
             commands::list_llm_models,
             commands::list_asr_models,
-            commands::add_asr_model,
-            commands::remove_asr_model,
             commands::record_auto_reasoning_step,
             #[cfg(desktop)]
             updater::check_for_update,

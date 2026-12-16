@@ -1,4 +1,6 @@
-//! Qwen ASR over the shared DashScope WebSocket protocol.
+//! Qwen ASR over the shared DashScope WebSocket protocol. The settings of a
+//! model come from the catalog and the user's entry; see
+//! [`QwenConfig::settings`].
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -14,10 +16,15 @@ use tokio_tungstenite::{
 };
 
 use super::{AsrEngine, AsrEvent, AsrSession};
+use crate::config::ResolvedModel;
 use crate::errors::{AppError, AppErrorCode};
+use crate::model::ModelEntry as CatalogEntry;
 
-pub const DEFAULT_URL: &str = "wss://maas.qianwenaiapi.com/api-ws/v1/inference";
+/// The two catalog entries this engine speaks for. The message protocol
+/// takes the polishing switches, the streaming one language hints.
+#[cfg(test)]
 pub const MESSAGE_ID: &str = "qwen-asr-message";
+#[cfg(test)]
 pub const STREAMING_ID: &str = "qwen-asr-streaming";
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 // A quiet service times out quickly; active finalization gets a bounded grace period.
@@ -28,10 +35,9 @@ const LANGUAGES: &[&str] = &[
     "it", "nl", "sv", "da", "fi", "no", "el", "pl", "cs", "hu", "ro", "bg", "hr", "sk",
 ];
 
-pub fn is_qwen_model(id: &str) -> bool {
-    matches!(id, MESSAGE_ID | STREAMING_ID)
-}
-
+/// The settings of one entry. An entry declares the parameters it takes in its
+/// catalog `default_config`; the ones it leaves out keep the defaults here and
+/// are not sent.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QwenConfig {
@@ -53,7 +59,7 @@ impl Default for QwenConfig {
     fn default() -> Self {
         Self {
             api_key: String::new(),
-            url: DEFAULT_URL.into(),
+            url: String::new(),
             intermediate_result_enabled: true,
             enable_ddc: true,
             keep_dialect: false,
@@ -67,20 +73,32 @@ impl Default for QwenConfig {
     }
 }
 
-/// Normalize the first Qwen settings version before layering user overrides.
-pub fn normalize_settings(fields: &mut Map<String, Value>) {
-    if let Some(legacy) = fields.remove("disfluency_removal_enabled") {
-        fields.entry("enable_ddc").or_insert(legacy);
-    }
-}
-
 impl QwenConfig {
-    pub fn endpoint(&self) -> &str {
-        if self.url.trim().is_empty() {
-            DEFAULT_URL
-        } else {
-            self.url.trim()
+    /// Read the settings of a model from what [`crate::config::resolve`]
+    /// layers for it: the catalog defaults under the user's parameters, then
+    /// the provider's key and address. A value of the wrong shape is refused
+    /// here rather than silently replaced by a default at runtime.
+    pub(crate) fn settings(model: &ResolvedModel) -> Result<Self, AppError> {
+        let Value::Object(mut fields) = model.merged() else {
+            return Err(AppError::new(AppErrorCode::AsrConfigInvalid));
+        };
+        // The first settings version spelled the smoothing switch
+        // `disfluency_removal_enabled`. A value saved under that name stands in
+        // for `enable_ddc` unless the entry sets both.
+        let user = model.user_params();
+        if let Some(legacy) = user.get("disfluency_removal_enabled") {
+            if !user.contains_key("enable_ddc") {
+                fields.insert("enable_ddc".into(), json_object(legacy));
+            }
         }
+        fields.remove("disfluency_removal_enabled");
+        serde_json::from_value(Value::Object(fields))
+            .map_err(|_| AppError::new(AppErrorCode::AsrConfigInvalid))
+    }
+
+    /// The WebSocket endpoint of the workspace the key belongs to.
+    pub fn endpoint(&self) -> &str {
+        self.url.trim()
     }
 
     pub fn validate(&self) -> Result<(), AppError> {
@@ -168,20 +186,35 @@ impl QwenConfig {
     }
 }
 
+/// Whether a catalog entry speaks the message protocol, which takes the
+/// polishing switches; the streaming protocol takes language hints instead.
+/// The catalog marks the former by declaring `intermediate_result_enabled`.
+pub(crate) fn message_entry(entry: &CatalogEntry) -> bool {
+    entry
+        .default_config
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(|params| params.contains_key("intermediate_result_enabled"))
+}
+
 pub struct QwenEngine {
     config: QwenConfig,
+    /// The upstream model, which the catalog entry's `request_model` names.
+    model: String,
     message: bool,
 }
 impl QwenEngine {
-    pub fn new(config: QwenConfig, model_id: &str) -> Result<Self, AppError> {
-        if !is_qwen_model(model_id) {
-            return Err(AppError::new(AppErrorCode::AsrConfigInvalid));
-        }
-        Ok(Self {
+    pub fn new(config: QwenConfig, model: &str, message: bool) -> Self {
+        Self {
             config,
-            message: model_id == MESSAGE_ID,
-        })
+            model: model.to_string(),
+            message,
+        }
     }
+}
+
+fn json_object(value: &serde_norway::Value) -> Value {
+    serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
 fn needs_space(left: &str, right: &str) -> bool {
@@ -358,7 +391,7 @@ impl AsrEngine for QwenEngine {
         self.config.validate()?;
         if self.config.api_key.trim().is_empty() {
             return Err(
-                AppError::new(AppErrorCode::AsrConfigMissing).with_param("field", "API Key")
+                AppError::new(AppErrorCode::AsrConfigMissing).with_param("field", "api_key")
             );
         }
         let mut request = self
@@ -387,13 +420,14 @@ impl AsrEngine for QwenEngine {
                 }
                 _ => AppError::new(AppErrorCode::AsrNetwork),
             })?;
-        setup_session(socket, &self.config, self.message, words).await
+        setup_session(socket, &self.config, &self.model, self.message, words).await
     }
 }
 
 async fn setup_session<S>(
     mut socket: tokio_tungstenite::WebSocketStream<S>,
     config: &QwenConfig,
+    model: &str,
     message: bool,
     words: &[String],
 ) -> Result<(Box<dyn AsrSession>, mpsc::UnboundedReceiver<AsrEvent>), AppError>
@@ -402,11 +436,6 @@ where
 {
     let task_id = uuid::Uuid::new_v4().to_string();
     let (parameters, skipped) = config.parameters(message, words);
-    let model = if message {
-        "qwen-audio-3.1-asr-flash-message"
-    } else {
-        "qwen-audio-3.1-asr-flash-streaming"
-    };
     let run = json!({"header":{"action":"run-task", "task_id":task_id, "streaming":"duplex"},
             "payload":{"task_group":"audio", "task":"asr", "function":"recognition", "model":model, "parameters":parameters, "input":{}}});
     timeout(
@@ -735,8 +764,27 @@ impl Drop for QwenSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{fixtures, resolve, ModelRef};
+    use crate::model::{CapabilityKind, CredentialScope, ModelRegistry};
     use tokio::io::DuplexStream;
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+
+    const UPSTREAM: &str = "upstream-model";
+    /// The settings of the Qwen entry `id`, read the way the runtime reads them.
+    fn settings(
+        config: &crate::config::AppConfig,
+        registry: &ModelRegistry,
+        id: &str,
+    ) -> QwenConfig {
+        let model = resolve(
+            config,
+            registry,
+            CapabilityKind::Asr,
+            &ModelRef::new("qwen", id),
+        )
+        .unwrap();
+        QwenConfig::settings(&model).unwrap()
+    }
 
     async fn sockets() -> (WebSocketStream<DuplexStream>, WebSocketStream<DuplexStream>) {
         let (a, b) = tokio::io::duplex(64 * 1024);
@@ -810,11 +858,9 @@ mod tests {
 
     #[test]
     fn endpoints_and_parameters_are_validated_without_domain_routing() {
-        let mut config = QwenConfig {
-            url: "  ".into(),
-            ..Default::default()
-        };
-        assert_eq!(config.endpoint(), DEFAULT_URL);
+        // The address comes from the provider; a blank one is not an endpoint.
+        let mut config = QwenConfig::default();
+        assert!(config.validate().is_err());
         for url in [
             "wss://gateway.example/asr",
             "wss://space.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference",
@@ -832,7 +878,7 @@ mod tests {
             config.url = url.into();
             assert!(config.validate().is_err(), "{url}");
         }
-        config.url = DEFAULT_URL.into();
+        config.url = "wss://gateway.example/asr".into();
         config.max_sentence_silence = 199;
         assert!(config.validate().is_err());
         config.max_sentence_silence = 800;
@@ -849,20 +895,36 @@ mod tests {
     #[test]
     fn canonical_smoothing_overrides_legacy_and_only_wire_name_is_sent() {
         assert_eq!(QwenConfig::default().vad_model, "near_meeting_16k");
-        let mut fields = json!({"enable_ddc":false,"disfluency_removal_enabled":true})
-            .as_object()
-            .unwrap()
-            .clone();
-        normalize_settings(&mut fields);
-        let config: QwenConfig = serde_json::from_value(Value::Object(fields)).unwrap();
-        let params = config.parameters(true, &[]).0;
-        assert_eq!(params["disfluency_removal_enabled"], false);
-        assert!(params.get("enable_ddc").is_none());
+        let registry = fixtures::registry();
+        // The first settings version spelled the switch `disfluency_removal_enabled`.
+        // That value still overrides the catalog default; `enable_ddc` wins when
+        // an entry sets both.
+        for (params, expected) in [
+            (json!({"disfluency_removal_enabled": false}), false),
+            (
+                json!({"disfluency_removal_enabled": false, "enable_ddc": true}),
+                true,
+            ),
+        ] {
+            let config = fixtures::selected("qwen", CapabilityKind::Asr, MESSAGE_ID);
+            let config =
+                fixtures::with_params(config, "qwen", CapabilityKind::Asr, MESSAGE_ID, params);
+            let settings = settings(&config, &registry, MESSAGE_ID);
+            let params = settings.parameters(true, &[]).0;
+            assert_eq!(params["disfluency_removal_enabled"], expected);
+            assert!(params.get("enable_ddc").is_none());
+        }
     }
 
     #[test]
     fn supported_parameters_are_explicit_and_user_overrides_win() {
-        let config: QwenConfig = serde_json::from_value(json!({"intermediate_result_enabled":false,"disfluency_removal_enabled":false,"language_hints":["zh","en"],"speech_noise_threshold":0.2,"format":"mp3","platform":"anything"})).unwrap();
+        let config = QwenConfig {
+            intermediate_result_enabled: false,
+            enable_ddc: false,
+            language_hints: vec!["zh".into(), "en".into()],
+            speech_noise_threshold: Some(0.2),
+            ..Default::default()
+        };
         let (message, _) = config.parameters(true, &[]);
         assert_eq!(message["format"], "pcm");
         assert_eq!(message["sample_rate"], 16000);
@@ -943,13 +1005,12 @@ mod tests {
     #[tokio::test]
     async fn setup_waits_for_started_and_sends_only_supported_parameters() {
         let (client, mut server) = sockets().await;
-        let setup =
-            tokio::spawn(
-                async move { setup_session(client, &QwenConfig::default(), true, &[]).await },
-            );
+        let setup = tokio::spawn(async move {
+            setup_session(client, &QwenConfig::default(), UPSTREAM, true, &[]).await
+        });
         let run = finish_request(&mut server).await;
         assert_eq!(run["header"]["action"], "run-task");
-        assert_eq!(run["payload"]["model"], "qwen-audio-3.1-asr-flash-message");
+        assert_eq!(run["payload"]["model"], UPSTREAM);
         assert_eq!(
             run["payload"]["parameters"]["intermediate_result_enabled"],
             true
@@ -1269,7 +1330,7 @@ mod tests {
         for reject in [true, false] {
             let (client, mut server) = sockets().await;
             let setup = tokio::spawn(async move {
-                setup_session(client, &QwenConfig::default(), false, &[]).await
+                setup_session(client, &QwenConfig::default(), UPSTREAM, false, &[]).await
             });
             let run = finish_request(&mut server).await;
             if reject {
@@ -1332,18 +1393,27 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect("read local config");
         let config: crate::config::AppConfig =
             serde_norway::from_str(&text).unwrap_or_else(|_| panic!("invalid local config"));
-        let registry = serde_json::from_str(include_str!("../../../registry.json")).unwrap();
-        let id = config.audio_provider();
-        assert!(is_qwen_model(id), "select a Qwen ASR model first");
-        let merged = crate::config::AppConfig::resolve_model_config(&registry, id, &config.audio);
-        let params: QwenConfig =
-            serde_json::from_value(merged).unwrap_or_else(|_| panic!("invalid Qwen config"));
+        let registry = fixtures::registry();
+        let model = crate::config::resolve_active(&config, &registry, CapabilityKind::Asr)
+            .expect("select an ASR model first");
+        assert_eq!(
+            model.engine(),
+            Some("qwen-asr"),
+            "select a Qwen ASR model first"
+        );
+        let id = model.id().to_string();
+        let params =
+            QwenConfig::settings(&model).unwrap_or_else(|_| panic!("invalid Qwen settings"));
         eprintln!(
             "LIVE model={} near_field={}",
             id,
             params.vad_model == "near_meeting_16k"
         );
-        let engine = QwenEngine::new(params, id).unwrap_or_else(|_| panic!("invalid model"));
+        let engine = QwenEngine::new(
+            params,
+            model.request_model(),
+            message_entry(model.catalog_entry().unwrap()),
+        );
         let words = active_test_hotwords(&path);
         let (session, mut events) = engine
             .create_session(&words)
@@ -1421,18 +1491,24 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect("read local config");
         let config: crate::config::AppConfig =
             serde_norway::from_str(&text).unwrap_or_else(|_| panic!("invalid local config"));
-        assert!(
-            is_qwen_model(config.audio_provider()),
+        let registry = fixtures::registry();
+        let selected = crate::config::resolve_active(&config, &registry, CapabilityKind::Asr)
+            .expect("select an ASR model first");
+        assert_eq!(
+            selected.engine(),
+            Some("qwen-asr"),
             "select a Qwen model first"
         );
-        let registry = serde_json::from_str(include_str!("../../../registry.json")).unwrap();
-        let merged = crate::config::AppConfig::resolve_model_config(
-            &registry,
-            config.audio_provider(),
-            &config.audio,
-        );
-        let base: QwenConfig =
-            serde_json::from_value(merged).unwrap_or_else(|_| panic!("invalid Qwen config"));
+        let base =
+            QwenConfig::settings(&selected).unwrap_or_else(|_| panic!("invalid Qwen settings"));
+        let upstream = |message: bool| {
+            let id = if message { MESSAGE_ID } else { STREAMING_ID };
+            registry
+                .model(id)
+                .and_then(|entry| entry.request_model.as_deref())
+                .unwrap_or_else(|| panic!("catalog entry {id} names no model"))
+                .to_string()
+        };
         let words = active_test_hotwords(&path);
         let wav = include_bytes!("../tests/fixtures/test-audio-number.wav");
         let mut offset = 12;
@@ -1452,31 +1528,19 @@ mod tests {
         eprintln!("QWEN_LATENCY_CONFIG near_field={} silence_ms={} intermediate={} heartbeat={} words={} audio_ms={}",
             base.vad_model == "near_meeting_16k", base.max_sentence_silence, base.intermediate_result_enabled, base.heartbeat, words.len(),samples.len()*1000/16000);
         let cases = [
-            (
-                "message_polish_on_buffered",
-                MESSAGE_ID,
-                true,
-                true,
-                1000usize,
-            ),
-            ("message_polish_off_buffered", MESSAGE_ID, false, true, 1000),
-            (
-                "message_no_hotwords_buffered",
-                MESSAGE_ID,
-                true,
-                false,
-                1000,
-            ),
-            ("streaming_buffered", STREAMING_ID, false, true, 1000),
-            ("message_no_buffer", MESSAGE_ID, true, true, 0),
-            ("message_baseline_repeat", MESSAGE_ID, true, true, 1000),
+            ("message_polish_on_buffered", true, true, true, 1000usize),
+            ("message_polish_off_buffered", true, false, true, 1000),
+            ("message_no_hotwords_buffered", true, true, false, 1000),
+            ("streaming_buffered", false, false, true, 1000),
+            ("message_no_buffer", true, true, true, 0),
+            ("message_baseline_repeat", true, true, true, 1000),
         ];
         let mut report = Vec::new();
-        for (name, model, polish, hotwords, buffer_ms) in cases {
+        for (name, message, polish, hotwords, buffer_ms) in cases {
             TRACE.records.lock().unwrap().clear();
             let mut params = base.clone();
             params.enable_ddc = polish;
-            let engine = QwenEngine::new(params, model).unwrap_or_else(|_| panic!("invalid model"));
+            let engine = QwenEngine::new(params, &upstream(message), message);
             let connecting = Instant::now();
             let session_result = engine
                 .create_session(if hotwords { &words } else { &[] })
@@ -1572,12 +1636,29 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect("read local config");
         let config: crate::config::AppConfig =
             serde_norway::from_str(&text).unwrap_or_else(|_| panic!("invalid local config"));
-        let registry = serde_json::from_str(include_str!("../../../registry.json")).unwrap();
-        let merged =
-            crate::config::AppConfig::resolve_model_config(&registry, MESSAGE_ID, &config.audio);
-        let params: QwenConfig =
-            serde_json::from_value(merged).unwrap_or_else(|_| panic!("invalid Qwen config"));
+        let registry = fixtures::registry();
+        let selected = crate::config::resolve_active(&config, &registry, CapabilityKind::Asr)
+            .expect("select an ASR model first");
+        let params =
+            QwenConfig::settings(&selected).unwrap_or_else(|_| panic!("invalid Qwen settings"));
         params.validate().unwrap();
+        let upstream = registry
+            .model(MESSAGE_ID)
+            .and_then(|entry| entry.request_model.as_deref())
+            .expect("the message entry names a model")
+            .to_string();
+        // The address the provider declares, used while the user leaves it empty.
+        let default_url = registry
+            .provider("qwen")
+            .and_then(|provider| {
+                provider
+                    .spec(CredentialScope::Asr)
+                    .fields
+                    .iter()
+                    .find(|field| field.key == "url")
+            })
+            .and_then(|field| field.default.as_deref())
+            .unwrap_or_default();
         let words = active_test_hotwords(&path);
         let wav = include_bytes!("../tests/fixtures/test-audio-number.wav");
         let mut offset = 12;
@@ -1618,7 +1699,7 @@ mod tests {
                     .unwrap_or_else(|_| panic!("handshake failed"));
             let connected = Instant::now();
             let task = uuid::Uuid::new_v4().to_string();
-            let run = json!({"header":{"action":"run-task","task_id":task,"streaming":"duplex"},"payload":{"task_group":"audio","task":"asr","function":"recognition","model":"qwen-audio-3.1-asr-flash-message","parameters":case_params.parameters(true,&words).0,"input":{}}});
+            let run = json!({"header":{"action":"run-task","task_id":task,"streaming":"duplex"},"payload":{"task_group":"audio","task":"asr","function":"recognition","model":upstream,"parameters":case_params.parameters(true,&words).0,"input":{}}});
             socket
                 .send(Message::Text(run.to_string().into()))
                 .await
@@ -1757,7 +1838,7 @@ mod tests {
                 .collect();
             let row = match result {
                 Ok((finished, sentence, first, usage)) => {
-                    json!({"case":name,"polish":polish,"endpoint_is_default":params.endpoint()==DEFAULT_URL,"ping_ms":ping_ms,"handshake_ms":ms(connected,connecting),"task_start_ms":ms(ready,connected),"first_text_after_ready_ms":first.map(|t|ms(t,ready)),"stop_to_finish_ms":ms(finish_sent,stopped),"stop_to_sentence_ms":sentence.map(|t|ms(t,stopped)),"sentence_to_task_ms":sentence.map(|t|ms(finished,t)),"stop_to_task_ms":ms(finished,stopped),"max_audio_write_ms":max_write_ms,"usage":usage,"success":true})
+                    json!({"case":name,"polish":polish,"endpoint_is_default":params.endpoint()==default_url,"ping_ms":ping_ms,"handshake_ms":ms(connected,connecting),"task_start_ms":ms(ready,connected),"first_text_after_ready_ms":first.map(|t|ms(t,ready)),"stop_to_finish_ms":ms(finish_sent,stopped),"stop_to_sentence_ms":sentence.map(|t|ms(t,stopped)),"sentence_to_task_ms":sentence.map(|t|ms(finished,t)),"stop_to_task_ms":ms(finished,stopped),"max_audio_write_ms":max_write_ms,"usage":usage,"success":true})
                 }
                 Err(error) => json!({"case":name,"success":false,"error":error.as_str()}),
             };

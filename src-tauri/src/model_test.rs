@@ -8,8 +8,9 @@ use tokio::sync::oneshot;
 
 use crate::asr::{AsrEvent, AsrSession};
 use crate::config::AppConfig;
+use crate::config::ModelRef;
 use crate::errors::{AppError, AppErrorCode};
-use crate::model::{ModelCategory, ModelRegistry};
+use crate::model::{CapabilityKind, ModelRegistry};
 
 const TIMEOUT: Duration = Duration::from_secs(45);
 const SPEECH: &[u8] = include_bytes!("../../assets/model-test/test-speech.pcm");
@@ -65,26 +66,19 @@ impl Drop for SessionGuard {
     }
 }
 
+/// The config with `model` of `provider` selected for recognition, so a test
+/// of that model runs exactly as a recording with it would.
 fn select_asr_model(
     config: &AppConfig,
-    registry: &ModelRegistry,
     provider: &str,
     model: &str,
 ) -> Result<AppConfig, AppError> {
-    if provider.trim().is_empty()
-        || model.trim().is_empty()
-        || !registry.models.iter().any(|entry| {
-            entry.id == model
-                && entry.provider.as_deref() == Some(provider)
-                && entry.category == ModelCategory::Asr
-        })
-    {
+    let selection = ModelRef::new(provider, model);
+    if !config.is_added(CapabilityKind::Asr, &selection) {
         return Err(AppError::new(AppErrorCode::AsrModelNotInRegistry).with_param("model", model));
     }
     let mut selected = config.clone();
-    selected
-        .audio
-        .insert("provider".into(), serde_norway::Value::String(model.into()));
+    selected.active.set(CapabilityKind::Asr, Some(selection));
     Ok(selected)
 }
 
@@ -184,8 +178,7 @@ pub async fn test_model(
             .map_err(|e| AppError::new(AppErrorCode::Unexpected).with_detail(e.to_string()))?;
         let registry = crate::model::load_registry(&config, &resource_dir);
         if capability == "llm" {
-            let selected =
-                crate::llm::select_test_model(&config.llm, &registry, &provider_id, &model_id)?;
+            let selected = crate::llm::select_test_model(&config, &provider_id, &model_id)?;
             crate::llm::validate_llm_config(&selected, &registry)?;
             // The same requests a real polish would send, over a built-in
             // transcript; nothing is recorded in the model's settings.
@@ -199,7 +192,7 @@ pub async fn test_model(
             .await?;
             Ok((reply.text, Some(reply.reasoning_step)))
         } else {
-            let selected = select_asr_model(&config, &registry, &provider_id, &model_id)?;
+            let selected = select_asr_model(&config, &provider_id, &model_id)?;
             run_asr(selected, &registry, data_dir, resource_dir)
                 .await
                 .map(|output| (output, None))
@@ -257,20 +250,21 @@ pub fn cancel_model_test(test_id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{LlmModelEntry, ProviderConfig};
-    use crate::llm::LlmModelParams;
+    use crate::config::fixtures::{
+        self, config, selecting, with_credentials, with_model, with_params, with_request_model,
+    };
+    use crate::model::{CredentialScope, ModelCategory};
 
     fn registry() -> ModelRegistry {
-        serde_json::from_str(include_str!("../../registry.json")).unwrap()
+        fixtures::registry()
     }
 
     #[test]
     fn accepts_json_config_snapshot() {
-        let mut config = AppConfig::default();
-        config.audio.insert(
-            "provider".into(),
-            serde_norway::Value::String("example".into()),
-        );
+        let config = config(serde_json::json!({
+            "providers": {"qwen": {"credentials": {"api_key": "example"}}},
+            "active": {"llm": {"provider": "qwen", "model_id": "example"}}
+        }));
         let json = serde_json::to_value(&config).unwrap();
         let decoded: AppConfig = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), json);
@@ -278,8 +272,6 @@ mod tests {
 
     #[test]
     fn asr_selection_is_exact_and_does_not_change_snapshot() {
-        let config = AppConfig::default();
-        let before = serde_json::to_value(&config).unwrap();
         let registry = registry();
         let entry = registry
             .models
@@ -287,11 +279,21 @@ mod tests {
             .find(|entry| entry.category == ModelCategory::Asr && entry.provider.is_some())
             .unwrap();
         let provider = entry.provider.as_deref().unwrap();
-        let selected = select_asr_model(&config, &registry, provider, &entry.id).unwrap();
-        assert_eq!(selected.audio_provider(), entry.id);
+        let config = with_model(
+            config(serde_json::json!({})),
+            provider,
+            CapabilityKind::Asr,
+            &entry.id,
+        );
+        let before = serde_json::to_value(&config).unwrap();
+        let selected = select_asr_model(&config, provider, &entry.id).unwrap();
+        assert_eq!(
+            selected.selection(CapabilityKind::Asr),
+            Some(&ModelRef::new(provider, &entry.id))
+        );
         assert_eq!(serde_json::to_value(&config).unwrap(), before);
-        assert!(select_asr_model(&config, &registry, "wrong-provider", &entry.id).is_err());
-        assert!(select_asr_model(&config, &registry, provider, "missing").is_err());
+        assert!(select_asr_model(&config, "wrong-provider", &entry.id).is_err());
+        assert!(select_asr_model(&config, provider, "missing").is_err());
     }
 
     #[test]
@@ -479,27 +481,35 @@ mod tests {
             .and(body_partial_json(serde_json::json!({"model":"vendor-target", "temperature":0.3, "max_tokens":42})))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":"Hello there"},"finish_reason":"stop"}]})))
             .expect(1).mount(&server).await;
-        let mut config = AppConfig::default();
-        config.llm.provider = "deepseek".into();
-        config.llm.default_model = Some("other".into());
-        config.llm.openai = Some(ProviderConfig {
-            url: server.uri(),
-            api_key: "test-key".into(),
-            models: Some(vec![LlmModelEntry {
-                id: "target".into(),
-                model_id: Some("vendor-target".into()),
-                params: Some(LlmModelParams {
-                    temperature: Some(0.3),
-                    max_tokens: Some(42),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }]),
-        });
+        let empty = config(serde_json::json!({}));
+        let config = with_credentials(
+            with_params(
+                with_request_model(
+                    with_model(empty, "openai", CapabilityKind::Llm, "target"),
+                    "openai",
+                    CapabilityKind::Llm,
+                    "target",
+                    "vendor-target",
+                ),
+                "openai",
+                CapabilityKind::Llm,
+                "target",
+                serde_json::json!({"temperature": 0.3, "max_tokens": 42}),
+            ),
+            "openai",
+            CredentialScope::Llm,
+            serde_json::json!({"url": server.uri(), "api_key": "test-key"}),
+        );
+        // Another model is in use: the test runs the one it was asked for.
+        let config = selecting(
+            with_model(config, "deepseek", CapabilityKind::Llm, "other"),
+            "deepseek",
+            CapabilityKind::Llm,
+            "other",
+        );
         let before = serde_json::to_value(&config).unwrap();
         let registry = registry();
-        let selected =
-            crate::llm::select_test_model(&config.llm, &registry, "openai", "target").unwrap();
+        let selected = crate::llm::select_test_model(&config, "openai", "target").unwrap();
         let reply = crate::llm::call_llm(
             &selected,
             &registry,
@@ -513,11 +523,7 @@ mod tests {
         // Automatic mode succeeded on "off": that is the first request, not a fallback.
         assert_eq!(reply.reasoning_step, "none");
         assert_eq!(serde_json::to_value(&config).unwrap(), before);
-        assert!(
-            crate::llm::select_test_model(&config.llm, &registry, "deepseek", "target").is_err()
-        );
-        assert!(
-            crate::llm::select_test_model(&config.llm, &registry, "openai", "missing").is_err()
-        );
+        assert!(crate::llm::select_test_model(&config, "deepseek", "target").is_err());
+        assert!(crate::llm::select_test_model(&config, "openai", "missing").is_err());
     }
 }

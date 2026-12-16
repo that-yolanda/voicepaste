@@ -78,6 +78,7 @@ pub(super) async fn connect_and_attach(
     }
 
     // Retry transient setup failures once; permanent provider errors need user action.
+    let engine = super::selected_asr_engine(&app_handle, &config);
     let mut result = create_active_session(&app_handle, &config, &hotwords).await;
     if result.as_ref().err().is_some_and(|error| {
         if matches!(
@@ -86,14 +87,13 @@ pub(super) async fn connect_and_attach(
         ) {
             return false;
         }
-        if crate::asr::qwen::is_qwen_model(config.audio_provider()) {
-            matches!(
+        match engine.as_deref() {
+            Some("qwen-asr") => matches!(
                 error.code,
                 AppErrorCode::AsrNetwork | AppErrorCode::AsrTimeout | AppErrorCode::AsrServerError
-            )
-        } else {
-            !crate::asr::elevenlabs::is_elevenlabs_model(config.audio_provider())
-                || crate::asr::elevenlabs::retryable_start_error(error.code)
+            ),
+            Some("elevenlabs") => crate::asr::elevenlabs::retryable_start_error(error.code),
+            _ => true,
         }
     }) && is_current_epoch(&app_inner, my_epoch)
     {
@@ -212,15 +212,14 @@ pub(super) async fn manage_asr_session(
     let mut reconnect_attempts: u32 = 0;
     // Reconnecting these engines would discard unconfirmed audio/edit state. Fail
     // visibly and retain the full WAV for retry rather than paste a partial prefix.
-    let can_reconnect = app_inner.config_manager.load_config().is_ok_and(|config| {
-        !crate::asr::elevenlabs::is_elevenlabs_model(config.audio_provider())
-            && !crate::asr::qwen::is_qwen_model(config.audio_provider())
-    });
-
-    let mut qwen_hint_pending = app_inner
+    let engine = app_inner
         .config_manager
         .load_config()
-        .is_ok_and(|config| crate::asr::qwen::is_qwen_model(config.audio_provider()));
+        .ok()
+        .and_then(|config| super::selected_asr_engine(&app, &config));
+    let can_reconnect = !matches!(engine.as_deref(), Some("elevenlabs" | "qwen-asr"));
+
+    let mut qwen_hint_pending = engine.as_deref() == Some("qwen-asr");
 
     log_events!(debug, "ASR session manager started (epoch {})", my_epoch);
     'outer: loop {

@@ -20,7 +20,6 @@ use tokio::sync::mpsc;
 use super::{AsrEngine, AsrEvent, AsrSession};
 use crate::errors::{AppError, AppErrorCode};
 
-pub const DEFAULT_URL: &str = "https://openrouter.ai/api/v1";
 const TRANSCRIPTIONS_PATH: &str = "/audio/transcriptions";
 const SAMPLE_RATE: f32 = 16000.0;
 /// Timeout floor: covers DNS + TLS + upload and transcription of a short clip.
@@ -30,15 +29,12 @@ const TIMEOUT_PER_AUDIO_SEC: f32 = 3.0;
 const TIMEOUT_CAP_SECS: f32 = 300.0;
 /// Refuse recordings beyond 10 minutes (~19 MB PCM / ~26 MB base64 JSON).
 const MAX_AUDIO_SECS: f32 = 600.0;
-/// Registry model ids served by this engine all start with this prefix.
-pub fn is_openrouter_model(id: &str) -> bool {
-    id.starts_with("openrouter-")
-}
-
-/// Merged per-model configuration (registry defaults + user overrides +
-/// provider credentials), resolved by `create_engine_session`.
+/// The settings of one transcription request: where it goes, how it
+/// authenticates, which model is asked for and with what options. The address
+/// and the key are the provider's, shared with its language models;
+/// [`OpenRouterAsrConfig::settings`] reads them from a model's resolved
+/// settings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
 pub struct OpenRouterAsrConfig {
     pub url: String,
     pub api_key: String,
@@ -50,10 +46,43 @@ pub struct OpenRouterAsrConfig {
     pub temperature: f64,
 }
 
+impl OpenRouterAsrConfig {
+    /// Read the settings of a model from its resolved settings object: the
+    /// catalog defaults under the user's parameters, then the provider's
+    /// address and key. A value of the wrong shape is refused here rather than
+    /// silently replaced by a default at runtime.
+    pub(crate) fn settings(merged: &Value) -> Result<Self, AppError> {
+        serde_json::from_value(merged.clone())
+            .map_err(|_| AppError::new(AppErrorCode::AsrConfigInvalid))
+    }
+
+    /// Whether the request can be formed: the model, the address and the two
+    /// options. Whether a key is set is left to [`Self::require_key`], so a
+    /// cleared key can still be saved.
+    pub(crate) fn validate(&self) -> Result<(), AppError> {
+        if self.model.trim().is_empty() {
+            return Err(config_missing("model"));
+        }
+        let url = self.url.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) || url.contains("{}") {
+            return Err(config_invalid("url"));
+        }
+        validate_transcription_options(&self.language, self.temperature)
+    }
+
+    /// The provider authenticates every request with its key.
+    fn require_key(&self) -> Result<(), AppError> {
+        if self.api_key.trim().is_empty() {
+            return Err(config_missing("api_key"));
+        }
+        Ok(())
+    }
+}
+
 impl Default for OpenRouterAsrConfig {
     fn default() -> Self {
         Self {
-            url: DEFAULT_URL.to_string(),
+            url: String::new(),
             api_key: String::new(),
             model: "openai/whisper-large-v3".to_string(),
             language: String::new(),
@@ -333,10 +362,11 @@ pub fn custom_model_id(slug: &str) -> String {
     format!("openrouter-{trimmed}")
 }
 
-/// Build the registry entry for a user-added catalog model. The template
-/// lives in code (not in the bundled registry) so no OpenRouter model ships
-/// built-in — users start from an empty list and add what they want from
-/// the online catalog.
+/// Build the catalog entry of a model the user picked from the online
+/// catalog. No OpenRouter model ships built in: the user adds what they want,
+/// and the entry's `request_model` is the slug to ask for. Everything else is
+/// the provider's template, kept here because the bundled registry holds no
+/// OpenRouter model to describe it.
 pub fn custom_entry(slug: &str, display_name: &str) -> crate::model::ModelEntry {
     use crate::model::{Capabilities, ModelCategory, ModelEntry};
     ModelEntry {
@@ -345,6 +375,7 @@ pub fn custom_entry(slug: &str, display_name: &str) -> crate::model::ModelEntry 
         category: ModelCategory::Asr,
         engine: "openrouter".to_string(),
         provider: Some("openrouter".to_string()),
+        request_model: Some(slug.to_string()),
         name: display_name.to_string(),
         name_en: Some(display_name.to_string()),
         description: "一次性整段转写".to_string(),
@@ -369,14 +400,26 @@ pub fn custom_entry(slug: &str, display_name: &str) -> crate::model::ModelEntry 
         mem_size: None,
         model_files: std::collections::HashMap::new(),
         default_config: Some(json!({
-            "url": DEFAULT_URL,
-            "api_key": "",
-            "model": slug,
             "language": "",
             "temperature": 0,
         })),
         custom: true,
     }
+}
+
+/// The catalog entry behind a user-defined OpenRouter model. `None` for an
+/// entry that names no model to ask for.
+pub(crate) fn defined_entry(entry: &crate::config::ModelEntry) -> Option<crate::model::ModelEntry> {
+    let slug = entry.request_model()?;
+    let name = entry
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(slug);
+    let mut catalog = custom_entry(slug, name);
+    catalog.id = entry.id.clone();
+    Some(catalog)
 }
 
 // ---------------------------------------------------------------------------
@@ -422,17 +465,8 @@ impl AsrEngine for OpenRouterEngine {
     ) -> Result<(Box<dyn AsrSession>, mpsc::UnboundedReceiver<AsrEvent>), AppError> {
         // HTTP has no connection handshake, so all checks are local and fail
         // fast here rather than after the user has spoken.
-        if self.config.api_key.trim().is_empty() {
-            return Err(config_missing("api_key"));
-        }
-        if self.config.model.trim().is_empty() {
-            return Err(config_missing("model"));
-        }
-        let url = self.config.url.trim();
-        if !(url.starts_with("http://") || url.starts_with("https://")) || url.contains("{}") {
-            return Err(config_invalid("url"));
-        }
-        validate_transcription_options(&self.config.language, self.config.temperature)?;
+        self.config.require_key()?;
+        self.config.validate()?;
 
         let (event_tx, event_rx) = mpsc::unbounded_channel::<AsrEvent>();
         let session = OpenRouterSession {
@@ -641,15 +675,49 @@ mod tests {
     }
 
     #[test]
-    fn legacy_keyterms_setting_does_not_send_hotwords() {
-        let config: OpenRouterAsrConfig = serde_json::from_value(json!({
-            "language": "ZH",
-            "enable_keyterms": true,
-        }))
+    fn a_retired_setting_of_a_model_is_ignored() {
+        // The first version of this engine had a keyterms switch. A model entry
+        // that still carries it sends no keyterms.
+        use crate::config::fixtures::{self, with_credentials, with_params, with_request_model};
+        use crate::config::{resolve, ModelRef};
+        use crate::model::{CapabilityKind, CredentialScope};
+        let model_id = "openrouter-vendor-model";
+        let config = with_credentials(
+            fixtures::selected("openrouter", CapabilityKind::Asr, model_id),
+            "openrouter",
+            CredentialScope::Shared,
+            json!({"api_key": "test-key"}),
+        );
+        let config = with_request_model(
+            config,
+            "openrouter",
+            CapabilityKind::Asr,
+            model_id,
+            "vendor/asr",
+        );
+        let config = with_params(
+            config,
+            "openrouter",
+            CapabilityKind::Asr,
+            model_id,
+            json!({"language": "ZH", "enable_keyterms": true}),
+        );
+        let resources = tempfile::tempdir().unwrap();
+        let registry = crate::model::load_registry(&config, resources.path());
+        let model = resolve(
+            &config,
+            &registry,
+            CapabilityKind::Asr,
+            &ModelRef::new("openrouter", model_id),
+        )
         .unwrap();
+        let config = OpenRouterAsrConfig::settings(&model.merged()).unwrap();
         let body = build_request_body("AA==", &config);
         assert_eq!(body["language"], "zh");
         assert!(body.get("keyterms").is_none());
+        // The address and the key are the provider's shared ones.
+        assert_eq!(config.url, "https://openrouter.ai/api/v1");
+        assert_eq!(config.api_key, "test-key");
     }
 
     #[test]
@@ -791,8 +859,10 @@ mod tests {
         assert_eq!(entry.provider.as_deref(), Some("openrouter"));
         assert!(entry.custom);
         let defaults = entry.default_config.as_ref().expect("template defaults");
-        assert_eq!(defaults["model"], "qwen/qwen3-asr-1.7b");
-        assert_eq!(defaults["url"], DEFAULT_URL);
+        assert_eq!(entry.request_model.as_deref(), Some("qwen/qwen3-asr-1.7b"));
+        // The address is the provider's, not the model's.
+        assert!(defaults.get("url").is_none());
+        assert!(defaults.get("model").is_none());
         assert!(!entry.capabilities.streaming);
         assert!(!entry.capabilities.hotwords);
         assert!(defaults.get("enable_keyterms").is_none());

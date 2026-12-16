@@ -109,8 +109,10 @@ fn apply_post_asr_cleanup(
     let registry = crate::model::load_registry(config, &resource_dir);
 
     let mut cleaned = text.to_string();
-    let model_id = config.audio_provider();
-    if config.hotword_replace(model_id, &registry) && !hotwords.is_empty() {
+    let restore_casing = config
+        .resolve_asr(&registry)
+        .is_ok_and(|model| config.hotword_replace(&registry, model.user_params()));
+    if restore_casing && !hotwords.is_empty() {
         cleaned = crate::asr::apply_post_asr_corrections(&cleaned, hotwords);
     }
 

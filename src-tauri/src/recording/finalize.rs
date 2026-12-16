@@ -119,9 +119,14 @@ pub(super) async fn finalize_and_paste(
 
     // Restore hotword casing for engines configured to do so (e.g. sherpa-onnx
     // lowercases proper nouns recognized via its hotword list).
-    if let Some(ref config) = config {
-        let model_id = config.audio_provider();
-        if config.hotword_replace(model_id, &registry) {
+    let asr_model = config
+        .as_ref()
+        .and_then(|config| config.resolve_asr(&registry).ok());
+    if let Some(model) = asr_model.as_ref() {
+        let config = config
+            .as_ref()
+            .expect("a resolved model comes from a config");
+        if config.hotword_replace(&registry, model.user_params()) {
             let hotwords = app_inner.hotword_manager.active_words();
             if !hotwords.is_empty() {
                 trimmed = crate::asr::apply_post_asr_corrections(&trimmed, &hotwords);
@@ -144,7 +149,7 @@ pub(super) async fn finalize_and_paste(
     // exactly what would have been polished), instead of downgrading to a
     // one-frame warning followed by an unpolished paste.
     if let (Some(ref cfg), Some(prompt_id)) = (&config, &active_prompt_id) {
-        if let Err(e) = crate::llm::validate_llm_config(&cfg.llm, &registry) {
+        if let Err(e) = crate::llm::validate_llm_config(cfg, &registry) {
             log_rec!(
                 warn,
                 "LLM config invalid, holding text for polish retry: {}",

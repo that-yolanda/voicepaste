@@ -14,10 +14,9 @@
 //! - Conversion stays here; runtime services consume the converted format.
 //! - Config upgrades back up the original and replace it only after validation.
 
-use crate::config::DEFAULT_HOTKEY;
+use crate::config::{CONFIG_VERSION, DEFAULT_HOTKEY};
 use crate::hotword::HotwordManager;
-use crate::model::CustomAsrModel;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -38,17 +37,78 @@ struct MigrationState {
 // Public entry point
 // ---------------------------------------------------------------------------
 
-/// Import Electron data if needed, upgrade the persisted config schema, then
-/// move user-added ASR models out of the old registry copy.
+/// Import Electron data if needed, bring the persisted config schema up to the
+/// format this build reads, then move user-added ASR models out of the old
+/// registry copy.
 /// Must run before `ConfigManager::new`. A failed import or upgrade must stop
 /// startup so old data is never read with new semantics; moving the models
 /// cannot corrupt anything and is simply retried on the next launch.
 pub fn run(data_dir: &Path, resource_dir: &Path) -> Result<bool, String> {
+    // This build reads the current format only. Everything below either turns
+    // older data into a newer format or moves it aside; none of it may run on
+    // data this build cannot read, so the check comes first and writes nothing.
+    check_current_format(data_dir)?;
     let imported = run_legacy(data_dir, resource_dir)?;
-    let upgraded = upgrade_config(data_dir)?;
-    // After the schema upgrade, which still reads the old registry for LLM aliases.
+    let upgraded = upgrade_to_format_1(data_dir)?;
     migrate_custom_asr_models(data_dir);
     Ok(imported || upgraded)
+}
+
+/// The `config_version` of a config file. `None` when there is no file.
+fn config_version(path: &Path) -> Result<Option<u64>, String> {
+    let Some(content) = fs::read_to_string(path).ok() else {
+        return Ok(None);
+    };
+    let config: Value =
+        serde_norway::from_str(&content).map_err(|e| format!("parse config: {e}"))?;
+    Ok(config.get("config_version").and_then(Value::as_u64))
+}
+
+/// Stop startup unless the data directory holds a config of the current format
+/// or nothing yet, leaving every file as it is.
+///
+/// Data of an earlier format — a config without a version number (format 0), a
+/// format 1 config, one that cannot be read, a copy of the old registry, or an
+/// Electron installation waiting to be imported — belongs to the conversion
+/// between the formats, which is release work. Nothing is imported, converted,
+/// moved aside or replaced here.
+fn check_current_format(data_dir: &Path) -> Result<(), String> {
+    let path = data_dir.join("config.yaml");
+    if path.exists() {
+        let content = fs::read_to_string(&path).map_err(|e| format!("read config: {e}"))?;
+        let config: Value = serde_norway::from_str(&content)
+            .map_err(|e| format!("config.yaml cannot be read: {e}"))?;
+        let version = config
+            .get("config_version")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if version != u64::from(CONFIG_VERSION) {
+            return Err(format!(
+                "config.yaml is of format {version}; this build reads format {CONFIG_VERSION} and its \
+                 conversion is release work. The file was left unchanged: use an isolated data directory"
+            ));
+        }
+        return Ok(());
+    }
+    // No config yet. The old registry copy holds models of an earlier format,
+    // which a config of this build would not read.
+    if data_dir.join(LEGACY_REGISTRY_FILE).exists() {
+        return Err(
+            "registry.json holds models of an earlier version; moving them is release work. \
+             Nothing was changed: use an isolated data directory"
+                .to_string(),
+        );
+    }
+    // A first launch of this build would import an Electron installation into
+    // a config of format 0, which it then could not read.
+    if !data_dir.join(".migration_state").exists() && detect_legacy_dir().is_some() {
+        return Err(
+            "a 1.x Electron installation was found; importing it is release work. \
+             Nothing was copied: use an isolated data directory"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 fn run_legacy(data_dir: &Path, resource_dir: &Path) -> Result<bool, String> {
@@ -88,11 +148,13 @@ fn run_legacy(data_dir: &Path, resource_dir: &Path) -> Result<bool, String> {
     }
 }
 
-/// Independent of the app release version and the Electron import marker.
-pub const CONFIG_VERSION: u32 = 1;
+/// The format the first schema upgrade brings a config to. Format 2 has no
+/// conversion step in this build yet; see [`run`].
+const FORMAT_1: u32 = 1;
 
-/// Upgrade persisted configuration before any runtime service reads it.
-fn upgrade_config(data_dir: &Path) -> Result<bool, String> {
+/// Upgrade persisted configuration to format 1, for a config older than that.
+/// Must run before any runtime service reads it.
+fn upgrade_to_format_1(data_dir: &Path) -> Result<bool, String> {
     let path = data_dir.join("config.yaml");
     if !path.exists() {
         return Ok(false);
@@ -104,7 +166,7 @@ fn upgrade_config(data_dir: &Path) -> Result<bool, String> {
         .get("config_version")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    if version >= u64::from(CONFIG_VERSION) {
+    if version >= u64::from(FORMAT_1) {
         return Ok(false);
     }
     let registry_path = data_dir.join("registry.json");
@@ -121,20 +183,63 @@ fn upgrade_config(data_dir: &Path) -> Result<bool, String> {
     config
         .as_mapping_mut()
         .ok_or("config must be a mapping")?
-        .insert(kv("config_version"), Value::from(CONFIG_VERSION));
-    // Validate the converted shape before touching the original file.
-    serde_norway::from_value::<crate::config::AppConfig>(config.clone())
-        .map_err(|e| format!("validate upgraded config: {e}"))?;
+        .insert(kv("config_version"), Value::from(FORMAT_1));
+    check_format_1(&config)?;
     let yaml = serde_norway::to_string(&config).map_err(|e| format!("serialize upgrade: {e}"))?;
-    let backup = data_dir.join(format!("config.before-v{CONFIG_VERSION}.yaml"));
+    let backup = data_dir.join(format!("config.before-v{FORMAT_1}.yaml"));
     if !backup.exists() {
         fs::write(&backup, original).map_err(|e| format!("back up config: {e}"))?;
     }
     let pending = data_dir.join("config.upgrade.yaml");
     fs::write(&pending, yaml).map_err(|e| format!("write upgraded config: {e}"))?;
     fs::rename(&pending, &path).map_err(|e| format!("replace upgraded config: {e}"))?;
-    log_migration!(info, "upgraded config schema to {CONFIG_VERSION}");
+    log_migration!(info, "upgraded config schema to {FORMAT_1}");
     Ok(true)
+}
+
+/// Check the shape of a config as format 1 stores it, before an upgrade
+/// replaces the file with it. This build has no type for format 1, which it
+/// does not read, so the shape is spelled out: what the sections and the model
+/// lists must look like for the conversion to format 2 to find its way.
+fn check_format_1(config: &Value) -> Result<(), String> {
+    let wrong = |what: &str| format!("validate upgraded config: {what}");
+    for section in ["app", "audio", "llm", "model_providers"] {
+        if config
+            .get(section)
+            .is_some_and(|value| !value.is_null() && !value.is_mapping())
+        {
+            return Err(wrong(&format!("{section} must be a mapping")));
+        }
+    }
+    if let Some(llm) = config.get("llm").and_then(Value::as_mapping) {
+        match llm.get(kv("provider")) {
+            None | Some(Value::Null) | Some(Value::String(_)) => {}
+            _ => return Err(wrong("llm.provider must be a string")),
+        }
+        for (key, value) in llm {
+            let Some(key) = key.as_str() else {
+                return Err(wrong("llm has a key that is not a name"));
+            };
+            if matches!(key, "provider" | "default_model") || value.is_null() {
+                continue;
+            }
+            let Some(models) = value.get(kv("models")) else {
+                continue;
+            };
+            let Some(models) = models.as_sequence() else {
+                return Err(wrong(&format!("llm.{key}.models must be a list")));
+            };
+            if models
+                .iter()
+                .any(|entry| entry.get(kv("id")).and_then(Value::as_str).is_none())
+            {
+                return Err(wrong(&format!(
+                    "llm.{key}.models lists a model without an id"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Name of the registry copy older versions kept in the data directory.
@@ -188,7 +293,12 @@ fn set_aside(from: &Path, stem: &str) -> std::io::Result<()> {
 /// everything for the next launch. A failure is logged, never fatal.
 fn migrate_custom_asr_models(data_dir: &Path) -> bool {
     let legacy = data_dir.join(LEGACY_REGISTRY_FILE);
-    if !legacy.is_file() || !data_dir.join("config.yaml").is_file() {
+    let config_path = data_dir.join("config.yaml");
+    // The models move into a key of format 1. A config that is already at a
+    // later format has been through this step, and must not get the key back.
+    let current =
+        matches!(config_version(&config_path), Ok(Some(version)) if version > u64::from(FORMAT_1));
+    if current || !legacy.is_file() || !config_path.is_file() {
         return false;
     }
     let content = match fs::read_to_string(&legacy) {
@@ -248,7 +358,7 @@ fn keep_retrying(error: String) -> bool {
 /// The catalog models a legacy registry holds, plus the ids of the entries
 /// marked custom that are not catalog models. Everything else in it is
 /// bundled data, which the app now reads from the bundle.
-fn legacy_models(registry: &serde_json::Value) -> (Vec<CustomAsrModel>, Vec<String>) {
+fn legacy_models(registry: &serde_json::Value) -> (Vec<LegacyAsrModel>, Vec<String>) {
     fn text(value: Option<&serde_json::Value>) -> Option<&str> {
         value
             .and_then(serde_json::Value::as_str)
@@ -283,7 +393,7 @@ fn legacy_models(registry: &serde_json::Value) -> (Vec<CustomAsrModel>, Vec<Stri
         // The id is kept verbatim: the recording flow dispatches on its
         // prefix and the overrides are keyed by it.
         let name = text(entry.get("name")).unwrap_or(slug);
-        models.push(CustomAsrModel {
+        models.push(LegacyAsrModel {
             id: id.to_string(),
             name: name.to_string(),
             model: slug.to_string(),
@@ -292,16 +402,70 @@ fn legacy_models(registry: &serde_json::Value) -> (Vec<CustomAsrModel>, Vec<Stri
     (models, hand_written)
 }
 
+/// A model the user added from the online catalog, as format 1 stored it under
+/// `audio.custom_models`: `{id, name, model}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct LegacyAsrModel {
+    id: String,
+    name: String,
+    model: String,
+}
+
+/// The models stored under `audio.custom_models`. An entry that cannot be read
+/// is an error: a write must not silently drop a model.
+fn custom_models_of(config: &Value) -> Result<Vec<LegacyAsrModel>, String> {
+    let unreadable = || "an entry of audio.custom_models cannot be read".to_string();
+    let Some(value) = config
+        .get("audio")
+        .and_then(|audio| audio.get("custom_models"))
+    else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    value
+        .as_sequence()
+        .ok_or_else(unreadable)?
+        .iter()
+        .map(|entry| serde_norway::from_value(entry.clone()).map_err(|_| unreadable()))
+        .collect()
+}
+
+/// Store the models under `audio.custom_models`. An empty list removes the key.
+fn write_custom_models(config: &mut Value, models: &[LegacyAsrModel]) -> Result<(), String> {
+    if !config.is_mapping()
+        || config
+            .get("audio")
+            .is_some_and(|audio| !audio.is_null() && !audio.is_mapping())
+    {
+        return Err("audio must be a mapping".to_string());
+    }
+    if models.is_empty() {
+        if let Some(audio) = config.get_mut("audio").and_then(Value::as_mapping_mut) {
+            audio.remove("custom_models");
+        }
+        return Ok(());
+    }
+    let entries = models
+        .iter()
+        .map(serde_norway::to_value)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    config["audio"]["custom_models"] = Value::Sequence(entries);
+    Ok(())
+}
+
 /// Add the legacy models to `audio.custom_models`, skipping ids already there.
 /// Returns how many were added; the config is only rewritten when some were.
-fn move_into_config(data_dir: &Path, legacy: &[CustomAsrModel]) -> Result<usize, String> {
+fn move_into_config(data_dir: &Path, legacy: &[LegacyAsrModel]) -> Result<usize, String> {
     let config_path = data_dir.join("config.yaml");
     let original =
         fs::read_to_string(&config_path).map_err(|error| format!("read config: {error}"))?;
     let mut config: Value =
         serde_norway::from_str(&original).map_err(|error| format!("parse config: {error}"))?;
-    let mut models = crate::config::custom_asr_models_of(&config)
-        .map_err(|error| format!("read the added models: {error}"))?;
+    let mut models =
+        custom_models_of(&config).map_err(|error| format!("read the added models: {error}"))?;
     let before = models.len();
     for model in legacy {
         if models.iter().any(|known| known.id == model.id) {
@@ -311,11 +475,8 @@ fn move_into_config(data_dir: &Path, legacy: &[CustomAsrModel]) -> Result<usize,
     }
     let added = models.len() - before;
     if added > 0 {
-        crate::config::write_custom_asr_models(&mut config, &models)
+        write_custom_models(&mut config, &models)
             .map_err(|error| format!("write the added models: {error}"))?;
-        // Never let a shape the app cannot read reach the file.
-        serde_norway::from_value::<crate::config::AppConfig>(config.clone())
-            .map_err(|error| format!("validate config: {error}"))?;
         let yaml = serde_norway::to_string(&config)
             .map_err(|error| format!("serialize config: {error}"))?;
         // Its own staging name: this runs outside the config lock and must
@@ -640,7 +801,12 @@ fn migrate_config(src: &Path, dst: &Path, resource_dir: &Path) -> Result<(), Str
         }
     }
 
-    out.as_mapping_mut().unwrap().remove(kv("config_version"));
+    // The result is a config of the format before version numbers, which
+    // `upgrade_to_format_1` then versions. Keys of the template that belong to
+    // a later format are not carried along: a conversion builds them itself.
+    for key in ["config_version", "providers", "active"] {
+        out.as_mapping_mut().unwrap().remove(kv(key));
+    }
     let yaml = serde_norway::to_string(&out).map_err(|e| format!("serialize config: {e}"))?;
     fs::write(dst, yaml).map_err(|e| format!("write config: {e}"))?;
     log_migration!(info, "migrated config.yaml");
@@ -1426,10 +1592,12 @@ llm:
 mod config_upgrade_tests {
     use super::*;
 
-    /// Opt-in smoke test for a private config; never modifies the source or logs secrets.
+    /// Opt-in smoke test for a private config; never modifies the source or
+    /// logs secrets. Only a config of the format this build reads may start;
+    /// any other one stops startup and is left untouched.
     #[test]
     #[ignore = "requires VOICEPASTE_UPGRADE_CONFIG pointing to a private config"]
-    fn private_config_upgrade_preserves_settings_and_restarts() {
+    fn a_private_config_of_another_format_stops_startup() {
         let source = PathBuf::from(std::env::var_os("VOICEPASTE_UPGRADE_CONFIG").unwrap());
         let original = fs::read_to_string(&source).unwrap();
         let before: Value = serde_norway::from_str(&original).unwrap();
@@ -1441,43 +1609,24 @@ mod config_upgrade_tests {
         if registry_path.exists() {
             fs::copy(registry_path, data.path().join("registry.json")).unwrap();
         }
-        let needs_upgrade =
-            before["config_version"].as_u64().unwrap_or(0) < u64::from(CONFIG_VERSION);
-        assert_eq!(run(data.path(), &resources).unwrap(), needs_upgrade);
-        let migrated = fs::read_to_string(data.path().join("config.yaml")).unwrap();
-        let after: Value = serde_norway::from_str(&migrated).unwrap();
-        assert!(before["app"] == after["app"], "app settings changed");
-        assert!(before["audio"] == after["audio"], "audio settings changed");
-        assert!(before["llm"]["provider"] == after["llm"]["provider"]);
-        assert!(before["llm"]["deepseek"]["api_key"] == after["llm"]["deepseek"]["api_key"]);
-        if needs_upgrade {
-            assert!(
-                fs::read_to_string(data.path().join("config.before-v1.yaml")).unwrap() == original
-            );
-            assert!(after["llm"]["deepseek"]["model"].is_null());
-            assert!(after["llm"]["deepseek"]["models"].is_sequence());
-        } else {
+        let version = before["config_version"].as_u64().unwrap_or(0);
+        let started = run(data.path(), &resources);
+        if version == u64::from(CONFIG_VERSION) {
+            assert!(!started.unwrap());
+            let migrated = fs::read_to_string(data.path().join("config.yaml")).unwrap();
             assert!(migrated == original, "current config was rewritten");
+            let manager = crate::config::ConfigManager::new(data.path(), &resources);
+            let loaded: Value = serde_norway::to_value(manager.load_config().unwrap()).unwrap();
+            assert_eq!(loaded["app"], before["app"], "app settings changed");
+        } else {
+            assert!(started.is_err(), "startup must not read format {version}");
+            assert_eq!(
+                fs::read_to_string(data.path().join("config.yaml")).unwrap(),
+                original,
+                "an earlier config was rewritten"
+            );
             assert!(!data.path().join("config.before-v1.yaml").exists());
         }
-        let registry = crate::model::bundled_registry(&resources);
-        let before_typed: crate::config::AppConfig = serde_norway::from_value(before).unwrap();
-        let manager = crate::config::ConfigManager::new(data.path(), &resources);
-        let loaded = manager.load_config().unwrap();
-        let model_id = loaded.audio_provider();
-        assert!(
-            crate::config::AppConfig::resolve_model_config(
-                &registry,
-                model_id,
-                &before_typed.audio
-            ) == crate::config::AppConfig::resolve_model_config(&registry, model_id, &loaded.audio),
-            "effective ASR settings changed"
-        );
-        assert!(!run(data.path(), &resources).unwrap());
-        assert!(
-            fs::read_to_string(data.path().join("config.yaml")).unwrap() == migrated,
-            "restart rewrote config"
-        );
     }
 
     fn config_with_llm(llm: &str) -> Value {
@@ -1491,7 +1640,7 @@ mod config_upgrade_tests {
     }
 
     #[test]
-    fn existing_electron_marker_does_not_skip_config_upgrade() {
+    fn a_format_0_config_stops_startup_without_being_converted() {
         let data = tempfile::tempdir().unwrap();
         let resources = tempfile::tempdir().unwrap();
         fs::write(data.path().join(".migration_state"), "{}").unwrap();
@@ -1499,9 +1648,21 @@ mod config_upgrade_tests {
         config["model_providers"] = serde_norway::from_str("added: [openai_compatible]\ncredentials:\n  openai_compatible: {api_key: shared-key}\n").unwrap();
         let original = serde_norway::to_string(&config).unwrap();
         fs::write(data.path().join("config.yaml"), &original).unwrap();
-        assert!(run(data.path(), resources.path()).unwrap());
-        let upgraded = fs::read_to_string(data.path().join("config.yaml")).unwrap();
-        let value: Value = serde_norway::from_str(&upgraded).unwrap();
+
+        let error = run(data.path(), resources.path()).unwrap_err();
+
+        assert!(error.contains("format 0"), "{error}");
+        assert_eq!(
+            fs::read_to_string(data.path().join("config.yaml")).unwrap(),
+            original
+        );
+        assert!(!data.path().join("config.before-v1.yaml").exists());
+        assert!(!data.path().join("config.upgrade.yaml").exists());
+        // The released upgrade itself is still there for the conversion to use.
+        assert!(upgrade_to_format_1(data.path()).unwrap());
+        let value: Value =
+            serde_norway::from_str(&fs::read_to_string(data.path().join("config.yaml")).unwrap())
+                .unwrap();
         assert_eq!(value["config_version"].as_u64(), Some(1));
         assert_eq!(value["llm"]["provider"].as_str(), Some("custom_openai"));
         assert_eq!(
@@ -1534,14 +1695,131 @@ mod config_upgrade_tests {
             fs::read_to_string(data.path().join("config.before-v1.yaml")).unwrap(),
             original
         );
-        assert!(!run(data.path(), resources.path()).unwrap());
+        // And the second launch stops there too, without touching the file.
+        let upgraded = fs::read_to_string(data.path().join("config.yaml")).unwrap();
+        assert!(run(data.path(), resources.path()).is_err());
         assert_eq!(
             fs::read_to_string(data.path().join("config.yaml")).unwrap(),
             upgraded
         );
-        let runtime: crate::config::AppConfig = serde_norway::from_value(value).unwrap();
-        let registry = crate::model::bundled_registry(resources.path());
-        crate::llm::validate_llm_config(&runtime.llm, &registry).unwrap();
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_or_of_another_format_stops_startup() {
+        let resources = tempfile::tempdir().unwrap();
+        let files = [
+            // Unreadable as YAML.
+            "not: [valid",
+            // No version number: format 0.
+            "app:\n  hotkey: F13\n",
+            // A later format than this build knows.
+            "config_version: 3\nproviders: {}\n",
+            // The version number of the wrong shape.
+            "config_version: two\nproviders: {}\n",
+        ];
+        for content in files {
+            let data = tempfile::tempdir().unwrap();
+            fs::write(data.path().join("config.yaml"), content).unwrap();
+            fs::write(data.path().join(".migration_state"), "{}").unwrap();
+
+            let error = run(data.path(), resources.path()).unwrap_err();
+
+            assert!(!error.is_empty(), "{content:?}");
+            assert_eq!(
+                fs::read_to_string(data.path().join("config.yaml")).unwrap(),
+                content
+            );
+            let mut names: Vec<_> = fs::read_dir(data.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(names, [".migration_state", "config.yaml"], "{content:?}");
+        }
+    }
+
+    #[test]
+    fn an_old_registry_copy_without_a_config_stops_startup() {
+        let data = tempfile::tempdir().unwrap();
+        let resources = tempfile::tempdir().unwrap();
+        let legacy = "{\"models\":[{\"id\":\"openrouter-mine\",\"custom\":true,\"engine\":\"openrouter\",\"default_config\":{\"model\":\"vendor/mine\"}}]}";
+        fs::write(data.path().join("registry.json"), legacy).unwrap();
+
+        let error = run(data.path(), resources.path()).unwrap_err();
+
+        assert!(error.contains("registry.json"), "{error}");
+        assert_eq!(
+            fs::read_to_string(data.path().join("registry.json")).unwrap(),
+            legacy
+        );
+        assert_eq!(fs::read_dir(data.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn startup_stops_on_format_1_without_touching_a_file() {
+        let data = tempfile::tempdir().unwrap();
+        let resources = tempfile::tempdir().unwrap();
+        // What a data directory of the previous format holds: the config, a
+        // marker, the old registry copy with its user-added models and prompts.
+        let files = [
+            (
+                "config.yaml",
+                "config_version: 1\naudio:\n  provider: doubao-streaming\n",
+            ),
+            (".migration_state", "{}"),
+            (
+                "registry.json",
+                r#"{"models":[{"id":"openrouter-mine","custom":true,"engine":"openrouter","default_config":{"model":"vendor/mine"}}]}"#,
+            ),
+            ("prompts.json", "[]"),
+        ];
+        for (name, content) in files {
+            fs::write(data.path().join(name), content).unwrap();
+        }
+
+        let error = run(data.path(), resources.path()).unwrap_err();
+
+        assert!(error.contains("format 1"), "{error}");
+        for (name, content) in files {
+            assert_eq!(fs::read_to_string(data.path().join(name)).unwrap(), content);
+        }
+        let mut names: Vec<_> = std::fs::read_dir(data.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let mut expected: Vec<_> = files.iter().map(|(name, _)| name.to_string()).collect();
+        expected.sort();
+        // No backup, no retired copy and no staging file: nothing was written.
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn an_unreadable_shape_never_replaces_the_file() {
+        for (shape, accepted) in [
+            ("llm: text", "llm must be a mapping"),
+            ("llm:\n  provider: 3\n", "llm.provider must be a string"),
+            (
+                "llm:\n  provider: deepseek\n  deepseek:\n    models: text\n",
+                "models must be a list",
+            ),
+            (
+                "llm:\n  provider: deepseek\n  deepseek:\n    models:\n      - name: no id\n",
+                "without an id",
+            ),
+        ] {
+            let config: Value = serde_norway::from_str(shape).unwrap();
+            let error = check_format_1(&config).unwrap_err();
+            assert!(
+                error.contains(accepted),
+                "{shape:?} was reported as {error}"
+            );
+        }
+        let config: Value = serde_norway::from_str(
+            "llm:\n  provider: deepseek\n  deepseek:\n    api_key: k\n    models:\n      - id: m\n  custom_openai: null\n",
+        )
+        .unwrap();
+        check_format_1(&config).unwrap();
     }
 
     #[test]
@@ -1625,18 +1903,15 @@ mod config_upgrade_tests {
     }
 
     #[test]
-    fn fresh_template_does_not_receive_legacy_defaults() {
+    fn a_config_of_the_current_format_is_left_to_the_application() {
         let data = tempfile::tempdir().unwrap();
         let template = include_str!("../../config.yaml.example");
         fs::write(data.path().join("config.yaml"), template).unwrap();
-        assert!(!upgrade_config(data.path()).unwrap());
+        assert!(!upgrade_to_format_1(data.path()).unwrap());
         assert_eq!(
             fs::read_to_string(data.path().join("config.yaml")).unwrap(),
             template
         );
-        let config: crate::config::AppConfig = serde_norway::from_str(template).unwrap();
-        assert_eq!(config.llm.provider, "");
-        assert!(config.llm.deepseek.is_none());
         assert!(!data.path().join("config.before-v1.yaml").exists());
     }
 
@@ -1649,7 +1924,7 @@ mod config_upgrade_tests {
         .unwrap();
         fs::write(data.path().join("config.yaml"), &original).unwrap();
         fs::create_dir(data.path().join("config.upgrade.yaml")).unwrap();
-        assert!(upgrade_config(data.path()).is_err());
+        assert!(upgrade_to_format_1(data.path()).is_err());
         assert_eq!(
             fs::read_to_string(data.path().join("config.yaml")).unwrap(),
             original
@@ -1666,51 +1941,12 @@ mod config_upgrade_tests {
         let config = config_with_llm("provider: custom_openai\ncustom_openai:\n  url: https://gateway.example/chat/completions?token=test\n  model: custom\n");
         let original = serde_norway::to_string(&config).unwrap();
         fs::write(data.path().join("config.yaml"), &original).unwrap();
-        assert!(upgrade_config(data.path()).is_err());
+        assert!(upgrade_to_format_1(data.path()).is_err());
         assert_eq!(
             fs::read_to_string(data.path().join("config.yaml")).unwrap(),
             original
         );
         assert!(!data.path().join("config.upgrade.yaml").exists());
-    }
-
-    #[tokio::test]
-    async fn upgraded_config_sends_one_completion_path_and_the_saved_request_model() {
-        use wiremock::{
-            matchers::{body_partial_json, header, method, path},
-            Mock, MockServer, ResponseTemplate,
-        };
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .and(header("authorization", "Bearer test-key"))
-            .and(body_partial_json(serde_json::json!({"model":"doubao-seed-1-6-flash-250715"})))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":"Hello"},"finish_reason":"stop"}]})))
-            .expect(1).mount(&server).await;
-        let data = tempfile::tempdir().unwrap();
-        let resources = tempfile::tempdir().unwrap();
-        let config = config_with_llm(&format!("provider: bytedance\nbytedance:\n  api_key: test-key\n  url: {}/v1/chat/completions\n  model: doubao-seed-1-6-flash\n", server.uri()));
-        fs::write(
-            data.path().join("config.yaml"),
-            serde_norway::to_string(&config).unwrap(),
-        )
-        .unwrap();
-        upgrade_config(data.path()).unwrap();
-        let config: crate::config::AppConfig =
-            serde_norway::from_str(&fs::read_to_string(data.path().join("config.yaml")).unwrap())
-                .unwrap();
-        let registry = crate::model::bundled_registry(resources.path());
-        let result = crate::llm::call_llm(
-            &config.llm,
-            &registry,
-            "hi",
-            "polish",
-            crate::llm::LlmPurpose::Test,
-        )
-        .await
-        .unwrap()
-        .text;
-        assert_eq!(result, "Hello");
     }
 
     #[test]
@@ -1738,45 +1974,50 @@ mod config_upgrade_tests {
 #[cfg(test)]
 mod custom_model_migration_tests {
     use super::*;
-    use crate::config::AppConfig;
-    use crate::model::CustomAsrModel;
 
     const WHISPER_ID: &str = "openrouter-openai-whisper-large-v3";
     const QWEN_ID: &str = "openrouter-qwen-qwen3-asr-1.7b";
 
-    /// What an older version left behind: a `config.yaml` that already
-    /// selects a user-added model, and a `registry.json` copy holding it.
+    /// `config.yaml` as format 1 stored it, already selecting a user-added model.
+    const FORMAT_1_CONFIG: &str = "config_version: 1\naudio:\n  provider: openrouter-openai-whisper-large-v3\n  openrouter-openai-whisper-large-v3:\n    language: en\n    temperature: 0.4\n  models:\n    - doubao-streaming\n";
+
+    fn whisper() -> LegacyAsrModel {
+        LegacyAsrModel {
+            id: WHISPER_ID.into(),
+            name: "Whisper Large v3".into(),
+            model: "openai/whisper-large-v3".into(),
+        }
+    }
+
+    fn qwen() -> LegacyAsrModel {
+        LegacyAsrModel {
+            id: QWEN_ID.into(),
+            name: "qwen/qwen3-asr-1.7b".into(),
+            model: "qwen/qwen3-asr-1.7b".into(),
+        }
+    }
+
+    /// The models a config lists under `audio.custom_models`.
+    fn added_models(data: &tempfile::TempDir) -> Vec<LegacyAsrModel> {
+        let config: Value = serde_norway::from_str(&read(data, "config.yaml")).unwrap();
+        custom_models_of(&config).unwrap()
+    }
+
+    /// What an older version left behind: a `config.yaml` of format 1 that
+    /// already selects a user-added model, and a `registry.json` copy holding it.
     fn legacy_install() -> (tempfile::TempDir, tempfile::TempDir) {
         let data = tempfile::tempdir().unwrap();
         let resources = tempfile::tempdir().unwrap();
-        let mut audio = std::collections::BTreeMap::new();
-        audio.insert("provider".to_string(), WHISPER_ID.into());
-        audio.insert(
-            WHISPER_ID.to_string(),
-            serde_norway::from_str("language: en\ntemperature: 0.4\n").unwrap(),
-        );
-        audio.insert(
-            "models".to_string(),
-            serde_norway::from_str("[doubao-streaming]").unwrap(),
-        );
-        let config = AppConfig {
-            audio,
-            ..Default::default()
-        };
-        fs::write(
-            data.path().join("config.yaml"),
-            serde_norway::to_string(&config).unwrap(),
-        )
-        .unwrap();
+        fs::write(data.path().join("config.yaml"), FORMAT_1_CONFIG).unwrap();
         let mut registry = crate::model::bundled_registry(resources.path());
-        registry.models.push(crate::asr::openrouter::custom_entry(
-            "openai/whisper-large-v3",
-            "Whisper Large v3",
-        ));
+        // As the older version wrote the copy: the slug under `default_config.model`.
+        let mut whisper =
+            crate::asr::openrouter::custom_entry("openai/whisper-large-v3", "Whisper Large v3");
+        whisper.default_config = Some(serde_json::json!({"model": "openai/whisper-large-v3"}));
+        registry.models.push(whisper);
         // Added without a name: the slug is what the model was shown as.
-        let mut nameless =
-            crate::asr::openrouter::custom_entry("qwen/qwen3-asr-1.7b", "placeholder");
-        nameless.name = "  ".into();
+        let mut nameless = crate::asr::openrouter::custom_entry("qwen/qwen3-asr-1.7b", "  ");
+        nameless.default_config = Some(serde_json::json!({"model": "qwen/qwen3-asr-1.7b"}));
         registry.models.push(nameless);
         write_registry(&data, &registry);
         (data, resources)
@@ -1804,53 +2045,26 @@ mod custom_model_migration_tests {
     }
 
     #[test]
-    fn user_added_models_move_into_config_and_stay_usable() {
-        let (data, resources) = legacy_install();
+    fn user_added_models_move_into_config() {
+        let (data, _resources) = legacy_install();
         assert!(!read(&data, "config.yaml").contains("custom_models"));
 
         assert!(migrate_custom_asr_models(data.path()));
 
-        let config: AppConfig = serde_norway::from_str(&read(&data, "config.yaml")).unwrap();
-        assert_eq!(
-            config.custom_asr_models(),
-            vec![
-                CustomAsrModel {
-                    id: WHISPER_ID.to_string(),
-                    name: "Whisper Large v3".to_string(),
-                    model: "openai/whisper-large-v3".to_string(),
-                },
-                CustomAsrModel {
-                    id: QWEN_ID.to_string(),
-                    name: "qwen/qwen3-asr-1.7b".to_string(),
-                    model: "qwen/qwen3-asr-1.7b".to_string(),
-                },
-            ]
-        );
+        // The definition lives in config.yaml again; a restart reads it back.
+        assert_eq!(added_models(&data), vec![whisper(), qwen()]);
         // The selection and the model's settings were already in config.yaml.
-        assert_eq!(config.audio_provider(), WHISPER_ID);
-        assert_eq!(config.audio[WHISPER_ID]["language"].as_str(), Some("en"));
+        let config: Value = serde_norway::from_str(&read(&data, "config.yaml")).unwrap();
+        assert_eq!(config["audio"]["provider"].as_str(), Some(WHISPER_ID));
+        assert_eq!(config["audio"][WHISPER_ID]["language"].as_str(), Some("en"));
+        assert_eq!(
+            config["audio"][WHISPER_ID]["temperature"].as_f64(),
+            Some(0.4)
+        );
+        assert_eq!(config["config_version"].as_u64(), Some(1));
         // Retired for inspection rather than deleted.
         assert!(data.path().join("registry.legacy.json").exists());
         assert!(!data.path().join("registry.json").exists());
-
-        // Listed, resolvable and removable exactly as before the upgrade.
-        let manager = crate::config::ConfigManager::new(data.path(), resources.path());
-        let current = manager.load_config().unwrap();
-        let registry = crate::model::load_registry(&current, resources.path());
-        let entry = registry
-            .models
-            .iter()
-            .find(|model| model.id == WHISPER_ID)
-            .expect("listed");
-        assert!(entry.custom);
-        assert_eq!(entry.name, "Whisper Large v3");
-        let resolved = AppConfig::resolve_model_config(&registry, WHISPER_ID, &current.audio);
-        assert_eq!(resolved["model"], "openai/whisper-large-v3");
-        assert_eq!(resolved["language"], "en");
-
-        manager.remove_custom_asr_model(WHISPER_ID).unwrap();
-        let after: AppConfig = serde_norway::from_str(&read(&data, "config.yaml")).unwrap();
-        assert_eq!(after.custom_asr_models().len(), 1);
     }
 
     #[test]
@@ -1891,8 +2105,7 @@ mod custom_model_migration_tests {
 
         assert!(migrate_custom_asr_models(data.path()));
 
-        let config: AppConfig = serde_norway::from_str(&read(&data, "config.yaml")).unwrap();
-        assert_eq!(config.custom_asr_models().len(), 2);
+        assert_eq!(added_models(&data), vec![whisper(), qwen()]);
     }
 
     #[test]
@@ -1903,6 +2116,8 @@ mod custom_model_migration_tests {
         let mut entry = crate::asr::openrouter::custom_entry("local/mine", "My local model");
         entry.id = "my-local-model".into();
         entry.engine = "sherpa-onnx".into();
+        entry.request_model = None;
+        entry.default_config = Some(serde_json::json!({"model": "local/mine"}));
         registry.models.push(entry);
         write_registry(&data, &registry);
 
@@ -1910,8 +2125,7 @@ mod custom_model_migration_tests {
 
         // Only what the catalog feature added is moved. The hand-written entry
         // has no counterpart in config.yaml and stays in the retired copy.
-        let config: AppConfig = serde_norway::from_str(&read(&data, "config.yaml")).unwrap();
-        assert_eq!(config.custom_asr_models().len(), 2);
+        assert_eq!(added_models(&data), vec![whisper(), qwen()]);
         let retired: crate::model::ModelRegistry =
             serde_json::from_str(&read(&data, "registry.legacy.json")).unwrap();
         assert!(retired
@@ -1999,8 +2213,7 @@ mod custom_model_migration_tests {
         // The next launch moves them once the name is free again.
         fs::remove_dir(&staging).unwrap();
         assert!(migrate_custom_asr_models(data.path()));
-        let config: AppConfig = serde_norway::from_str(&read(&data, "config.yaml")).unwrap();
-        assert_eq!(config.custom_asr_models().len(), 2);
+        assert_eq!(added_models(&data), vec![whisper(), qwen()]);
         assert!(data.path().join("registry.legacy.json").exists());
     }
 
@@ -2044,15 +2257,22 @@ mod custom_model_migration_tests {
     }
 
     #[test]
-    fn startup_moves_the_models_after_the_schema_upgrade() {
+    fn startup_stops_at_format_1_before_the_old_registry_is_touched() {
         let (data, resources) = legacy_install();
         // The Electron import is already settled; only config steps remain.
         fs::write(data.path().join(".migration_state"), "{}").unwrap();
+        let files = [
+            ("config.yaml", read(&data, "config.yaml")),
+            ("registry.json", read(&data, "registry.json")),
+        ];
 
-        run(data.path(), resources.path()).unwrap();
+        // Moving the models writes a key of format 1 into `config.yaml`. That
+        // belongs to the conversion between the formats, which is release work.
+        assert!(run(data.path(), resources.path()).is_err());
 
-        assert!(data.path().join("registry.legacy.json").exists());
-        let config: AppConfig = serde_norway::from_str(&read(&data, "config.yaml")).unwrap();
-        assert_eq!(config.custom_asr_models().len(), 2);
+        for (name, content) in files {
+            assert_eq!(read(&data, name), content);
+        }
+        assert!(!data.path().join("registry.legacy.json").exists());
     }
 }

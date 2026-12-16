@@ -40,7 +40,10 @@ pub(super) async fn start_recording(app_handle: AppHandle) {
             return;
         }
     };
-    if config.audio_provider().trim().is_empty() {
+    if config
+        .selection(crate::model::CapabilityKind::Asr)
+        .is_none()
+    {
         *recording_state.0.lock().unwrap() = false;
         reset_matcher_recording(&app_handle);
         overlay::show_restart_error(
@@ -155,11 +158,12 @@ pub(super) async fn stop_recording(app_handle: AppHandle) {
     let my_epoch = app_inner
         .session_epoch
         .load(std::sync::atomic::Ordering::SeqCst);
-    let server_final_only = app_inner.config_manager.load_config().is_ok_and(|config| {
-        crate::asr::elevenlabs::is_elevenlabs_model(config.audio_provider())
-            || crate::asr::qwen::is_qwen_model(config.audio_provider())
-            || crate::asr::openrouter::is_openrouter_model(config.audio_provider())
-    });
+    let server_final_only = app_inner
+        .config_manager
+        .load_config()
+        .ok()
+        .and_then(|config| super::selected_asr_engine(&app_handle, &config))
+        .is_some_and(|engine| matches!(engine.as_str(), "elevenlabs" | "qwen-asr" | "openrouter"));
 
     // 1. Set state to finishing
     set_app_state(&app_handle, &app_inner, app_state::AppState::Finishing).await;

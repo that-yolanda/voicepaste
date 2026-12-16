@@ -1,6 +1,6 @@
 use crate::app_state::AppHandle as AppState;
 use crate::app_state::HotkeyMode;
-use crate::config::{AsrDefaults, PromptItem};
+use crate::config::PromptItem;
 use crate::errors::{AppError, AppErrorCode};
 use crate::hotword::HotwordData;
 use crate::llm::AutoReasoningStep;
@@ -122,10 +122,12 @@ pub async fn get_overlay_layout_metrics() -> Result<crate::overlay::shared::Layo
     Ok(crate::overlay::shared::LayoutMetrics::current())
 }
 
-/// Get audio config defaults used as runtime fallback.
+/// The shared recognition settings before anything the user saved, as the
+/// runtime resolves them from the catalog.
 #[tauri::command]
-pub async fn get_audio_config_defaults() -> Result<serde_json::Value, AppError> {
-    serde_json::to_value(AsrDefaults::default()).map_err(|e| {
+pub async fn get_audio_config_defaults(app: AppHandle) -> Result<serde_json::Value, AppError> {
+    let registry = model::bundled_registry(&resource_dir(&app)?);
+    serde_json::to_value(crate::config::AppConfig::default().asr_defaults(&registry)).map_err(|e| {
         AppError::new(AppErrorCode::Unexpected)
             .with_detail(format!("Failed to serialize audio defaults: {}", e))
     })
@@ -802,11 +804,12 @@ pub async fn download_model(
     Ok(serde_json::json!({ "ok": true }))
 }
 
-/// Delete a downloaded model.
+/// Delete a downloaded model's files. Its entry in the model list, and a
+/// selection that points at it, are removed by the settings page in the config
+/// it saves; nothing here reads or rewrites the configuration.
 #[tauri::command]
 pub async fn delete_model(
     app: AppHandle,
-    state: State<'_, AppState>,
     model_id: String,
 ) -> Result<serde_json::Value, crate::errors::AppError> {
     let data_dir = app.path().app_data_dir().map_err(|e| {
@@ -814,14 +817,14 @@ pub async fn delete_model(
             .with_detail(format!("Failed to resolve data dir: {}", e))
     })?;
     model::delete_model(&data_dir, &model_id)?;
-    state
-        .config_manager
-        .clear_asr_selection_if(|config| config.audio_provider() == model_id)?;
     Ok(serde_json::json!({ "ok": true }))
 }
 
+/// The language models a provider offers, read with the address and the key
+/// polishing uses.
 #[tauri::command]
 pub async fn list_llm_models(
+    app: AppHandle,
     state: State<'_, AppState>,
     provider_id: String,
 ) -> Result<serde_json::Value, AppError> {
@@ -829,13 +832,14 @@ pub async fn list_llm_models(
         .config_manager
         .load_config()
         .map_err(|_| AppError::new(AppErrorCode::ConfigInvalid))?;
-    crate::llm::list_provider_models(&config.llm, &provider_id).await
+    let catalog = model::bundled_registry(&resource_dir(&app)?);
+    crate::llm::list_provider_models(&config, &catalog, &provider_id).await
 }
 
-/// List a provider's online ASR model catalog (v1: OpenRouter STT models).
-/// The URL and optional API key come from the provider credential card
-/// (`audio.credentials.openrouter`); the catalog endpoint itself is public,
-/// so a missing key still works.
+/// List a provider's online ASR model catalog (OpenRouter STT models). The
+/// address and the optional key are the ones the provider's models share with
+/// its language models; the catalog endpoint itself is public, so a missing
+/// key still works.
 #[tauri::command]
 pub async fn list_asr_models(
     app: AppHandle,
@@ -850,116 +854,41 @@ pub async fn list_asr_models(
         .config_manager
         .load_config()
         .map_err(|_| AppError::new(AppErrorCode::ConfigInvalid))?;
-    let credentials = config
-        .audio
-        .get("credentials")
-        .and_then(|block| block.get("openrouter"));
-    let url = credentials
-        .and_then(|block| block.get("url"))
-        .and_then(serde_norway::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(crate::asr::openrouter::DEFAULT_URL);
-    let api_key = credentials
-        .and_then(|block| block.get("api_key"))
-        .and_then(serde_norway::Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let catalog = crate::asr::openrouter::list_stt_models(url, &api_key).await?;
-    let active = config.audio_provider();
+    let registry = model::load_registry(&config, &resource_dir(&app)?);
+    let credentials = crate::config::provider_credentials(
+        &config,
+        &registry,
+        &provider_id,
+        model::CapabilityKind::Asr,
+    )?;
+    let url = credentials.url();
+    let catalog = crate::asr::openrouter::list_stt_models(&url, credentials.api_key()).await?;
     let mut result = crate::asr::openrouter::catalog_entries(&catalog);
-    if crate::asr::openrouter::is_openrouter_model(active) {
-        let registry = model::load_registry(&config, &resource_dir(&app)?);
-        let selected = registry.models.iter().any(|entry| {
-            entry.id == active
-                && entry.category == model::ModelCategory::Asr
-                && entry.engine == "openrouter"
-        });
-        if selected {
-            let effective =
-                crate::config::AppConfig::resolve_model_config(&registry, active, &config.audio);
-            let same_catalog = effective["url"].as_str().is_some_and(|model_url| {
-                model_url.trim().trim_end_matches('/') == url.trim().trim_end_matches('/')
-            });
+    // The model in use is gone from the catalog its own address serves: its
+    // selection is cleared in the same breath. Nothing is selected instead.
+    if let Some(selected) = config
+        .selection(model::CapabilityKind::Asr)
+        .filter(|selected| selected.provider == provider_id)
+    {
+        let model =
+            crate::config::resolve(&config, &registry, model::CapabilityKind::Asr, selected);
+        if let Ok(model) = model {
+            let same_catalog = model
+                .credential("url")
+                .is_some_and(|model_url| model_url.trim() == url);
             if same_catalog
-                && effective["model"].as_str().is_some_and(|slug| {
-                    crate::asr::openrouter::catalog_excludes_model(&catalog, slug)
-                })
+                && crate::asr::openrouter::catalog_excludes_model(&catalog, model.request_model())
             {
                 result["selectionCleared"] = serde_json::json!(state
                     .config_manager
-                    .clear_asr_selection_if(|current| current.audio == config.audio)?);
+                    .clear_selection_if(model::CapabilityKind::Asr, |current| {
+                        current.selection(model::CapabilityKind::Asr)
+                            == config.selection(model::CapabilityKind::Asr)
+                    })?);
             }
         }
     }
     Ok(result)
-}
-
-#[derive(Default, serde::Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct NewAsrModelOptions {
-    use_model: bool,
-    language: Option<String>,
-    temperature: Option<f64>,
-}
-
-/// Register an OpenRouter model with optional overrides and selection.
-#[tauri::command]
-pub async fn add_asr_model(
-    state: State<'_, AppState>,
-    provider_id: String,
-    slug: String,
-    name: Option<String>,
-    options: Option<NewAsrModelOptions>,
-) -> Result<serde_json::Value, AppError> {
-    if provider_id != "openrouter" {
-        return Err(AppError::new(AppErrorCode::AsrRequestInvalid)
-            .with_detail(format!("provider {provider_id} has no online ASR catalog")));
-    }
-    let slug = slug.trim();
-    if slug.is_empty() || slug.len() > 200 {
-        return Err(AppError::new(AppErrorCode::AsrRequestInvalid)
-            .with_detail("model slug must be 1-200 characters"));
-    }
-    let options = options.unwrap_or_default();
-    crate::asr::openrouter::validate_transcription_options(
-        options.language.as_deref().unwrap_or_default(),
-        options.temperature.unwrap_or_default(),
-    )?;
-    let mut settings = serde_norway::Mapping::new();
-    if let Some(language) = options.language {
-        settings.insert("language".into(), language.trim().into());
-    }
-    if let Some(temperature) = options.temperature {
-        settings.insert("temperature".into(), temperature.into());
-    }
-    let model = model::CustomAsrModel {
-        id: crate::asr::openrouter::custom_model_id(slug),
-        name: name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(slug)
-            .to_string(),
-        model: slug.to_string(),
-    };
-    state
-        .config_manager
-        .save_new_asr_model(&model, settings, options.use_model)?;
-    Ok(serde_json::json!({ "ok": true, "id": model.id }))
-}
-
-/// Remove a model the user added from the online catalog, together with its
-/// selection. Built-in entries are rejected (they are hidden via config
-/// visibility instead).
-#[tauri::command]
-pub async fn remove_asr_model(
-    state: State<'_, AppState>,
-    model_id: String,
-) -> Result<serde_json::Value, AppError> {
-    state.config_manager.remove_custom_asr_model(&model_id)?;
-    Ok(serde_json::json!({ "ok": true }))
 }
 
 /// Record the automatic reasoning step a detection of the settings page

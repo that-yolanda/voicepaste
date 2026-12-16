@@ -56,13 +56,6 @@ pub struct AsrVadDefaults {
 }
 
 // Default value functions
-pub(super) fn default_audio_settings() -> BTreeMap<String, serde_norway::Value> {
-    BTreeMap::from([(
-        "provider".into(),
-        serde_norway::Value::String(String::new()),
-    )])
-}
-
 pub fn default_format() -> String {
     "pcm".to_string()
 }
@@ -98,10 +91,6 @@ pub(super) fn default_vad_min_speech() -> f32 {
 }
 pub(super) fn default_vad_max_speech() -> f32 {
     10.0
-}
-
-pub(super) fn profile_to_json(value: &serde_norway::Value) -> Option<serde_json::Value> {
-    serde_json::to_value(value).ok()
 }
 
 pub(super) fn profile_has_key(value: Option<&serde_norway::Value>, key: &str) -> bool {
@@ -286,33 +275,73 @@ impl AppConfig {
         params
     }
 
-    /// Whether to enable simulated streaming for non-streaming models.
-    pub fn stream_simulate(&self, model_id: &str, registry: &ModelRegistry) -> bool {
+    /// Whether to enable simulated streaming for non-streaming models. The
+    /// shared setting applies unless the user set it for this model alone.
+    pub fn stream_simulate(
+        &self,
+        registry: &ModelRegistry,
+        user_params: &BTreeMap<String, serde_norway::Value>,
+    ) -> bool {
         self.model_bool(
-            model_id,
+            user_params,
             "stream_simulate",
             self.asr_defaults(registry).stream_simulate,
         )
     }
 
-    pub fn hotword_replace(&self, model_id: &str, registry: &ModelRegistry) -> bool {
+    pub fn hotword_replace(
+        &self,
+        registry: &ModelRegistry,
+        user_params: &BTreeMap<String, serde_norway::Value>,
+    ) -> bool {
         self.model_bool(
-            model_id,
+            user_params,
             "hotword_replace",
             self.asr_defaults(registry).hotword_replace,
         )
     }
 
-    pub fn hotword_llm_mode(&self, model_id: &str, registry: &ModelRegistry) -> String {
+    pub fn hotword_llm_mode(
+        &self,
+        registry: &ModelRegistry,
+        user_params: &BTreeMap<String, serde_norway::Value>,
+    ) -> String {
         normalize_choice(
             &self.model_string(
-                model_id,
+                user_params,
                 "hotword_llm_mode",
                 self.asr_defaults(registry).hotword_llm_mode(),
             ),
             &["auto", "disabled", "force"],
             "auto",
         )
+    }
+
+    fn model_bool(
+        &self,
+        user_params: &BTreeMap<String, serde_norway::Value>,
+        key: &str,
+        fallback: bool,
+    ) -> bool {
+        user_params
+            .get(key)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(fallback)
+    }
+
+    fn model_string(
+        &self,
+        user_params: &BTreeMap<String, serde_norway::Value>,
+        key: &str,
+        fallback: String,
+    ) -> String {
+        user_params
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or(fallback)
     }
 }
 

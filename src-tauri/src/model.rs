@@ -26,7 +26,7 @@ pub enum ProviderKind {
 
 /// Capability a provider offers. Mirrors the model categories it can host,
 /// minus the internal vad/punctuation helpers.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CapabilityKind {
     Asr,
@@ -42,13 +42,71 @@ pub struct CredentialField {
     /// "text" (default) or "password".
     #[serde(default)]
     pub r#type: String,
+    /// Value used while the user leaves the field empty, such as the
+    /// provider's default address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
 }
 
-/// Credential fields for one scope ("shared" | "asr" | "llm").
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The credential fields of one scope.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CredentialSpec {
     #[serde(default)]
     pub fields: Vec<CredentialField>,
+}
+
+impl CredentialSpec {
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.fields.iter().any(|field| field.key == key)
+    }
+}
+
+/// Where a credential field is stored. A provider that serves several
+/// capabilities keeps the fields they all use in one block and the rest with
+/// the capability alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialScope {
+    /// `providers.<id>.credentials`: one value for every capability.
+    Shared,
+    /// `providers.<id>.asr.credentials`.
+    Asr,
+    /// `providers.<id>.llm.credentials`.
+    Llm,
+}
+
+impl From<CapabilityKind> for CredentialScope {
+    fn from(capability: CapabilityKind) -> Self {
+        match capability {
+            CapabilityKind::Asr => Self::Asr,
+            CapabilityKind::Llm => Self::Llm,
+        }
+    }
+}
+
+/// The credential declarations of a provider, by scope. Every key belongs to
+/// exactly one of them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Credentials {
+    #[serde(default, skip_serializing_if = "CredentialSpec::is_empty")]
+    pub shared: CredentialSpec,
+    #[serde(default, skip_serializing_if = "CredentialSpec::is_empty")]
+    pub asr: CredentialSpec,
+    #[serde(default, skip_serializing_if = "CredentialSpec::is_empty")]
+    pub llm: CredentialSpec,
+}
+
+impl Credentials {
+    pub fn spec(&self, scope: CredentialScope) -> &CredentialSpec {
+        match scope {
+            CredentialScope::Shared => &self.shared,
+            CredentialScope::Asr => &self.asr,
+            CredentialScope::Llm => &self.llm,
+        }
+    }
 }
 
 /// Provider entry in the registry: owns display metadata, capabilities,
@@ -62,19 +120,40 @@ pub struct ProviderEntry {
     pub name_en: Option<String>,
     pub kind: ProviderKind,
     pub capabilities: Vec<CapabilityKind>,
-    /// Default chat-completions endpoint for LLM-capability providers; shown
-    /// as the placeholder in the credential card and used by llm.rs as the
-    /// fallback when the user leaves the URL empty.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_llm_url: Option<String>,
     /// "How to apply" documentation URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs_url: Option<String>,
-    /// Credential declarations keyed by scope: "shared" (provider-wide,
-    /// rendered above the capability tabs), "asr" / "llm" (capability-wide,
-    /// rendered inside the matching tab).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credentials: Option<std::collections::HashMap<String, CredentialSpec>>,
+    /// Credential declarations by scope: "shared" (provider-wide, rendered
+    /// above the capability tabs), "asr" / "llm" (capability-wide, rendered
+    /// inside the matching tab).
+    #[serde(default)]
+    pub credentials: Credentials,
+}
+
+impl ProviderEntry {
+    pub fn spec(&self, scope: CredentialScope) -> &CredentialSpec {
+        self.credentials.spec(scope)
+    }
+
+    /// The scope that stores `key` for `capability`: the provider-wide block
+    /// when the key is shared, else the capability's own. `None` for a key the
+    /// provider does not declare, which is therefore not a credential.
+    pub fn scope_of(&self, capability: CapabilityKind, key: &str) -> Option<CredentialScope> {
+        if self.credentials.shared.contains(key) {
+            Some(CredentialScope::Shared)
+        } else if self.spec(CredentialScope::from(capability)).contains(key) {
+            Some(CredentialScope::from(capability))
+        } else {
+            None
+        }
+    }
+
+    /// Whether `key` is a credential of any of the provider's capabilities.
+    pub fn is_credential(&self, key: &str) -> bool {
+        self.credentials.shared.contains(key)
+            || self.credentials.asr.contains(key)
+            || self.credentials.llm.contains(key)
+    }
 }
 
 /// Engine capabilities.
@@ -104,6 +183,10 @@ pub struct ModelEntry {
     /// Owning provider id (see ProviderEntry.id). Absent in legacy v20 data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// Upstream model the entry asks for by default: an endpoint model or a
+    /// catalog slug. The user's entry may point at another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_model: Option<String>,
     /// Display name in the UI.
     pub name: String,
     /// English display name; the UI falls back to `name` when absent.
@@ -190,34 +273,35 @@ pub(crate) fn bundled_registry(resource_dir: &Path) -> ModelRegistry {
         .unwrap_or_else(minimal_registry)
 }
 
-/// An ASR model the user added from the online catalog. Stored in
-/// `config.yaml` under `audio.custom_models`; the registry entry is rebuilt
-/// from it by `ModelEntry::from_custom`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CustomAsrModel {
-    /// Registry id, `openrouter-<slug>`; also the key of the model's overrides.
-    pub id: String,
-    /// Display name; the slug when the model was added without one.
-    pub name: String,
-    /// Upstream slug, sent as `model` unless overridden under `audio.<id>`.
-    pub model: String,
-}
-
-/// The registry the app works with: the bundled data plus the ASR models the
-/// user added, which live in `config.yaml`.
+/// The registry the app works with: the bundled data plus the models the user
+/// defined, which live in `config.yaml`.
 ///
 /// The bundled registry is only ever read. Nothing is copied into the user's
 /// data directory, so an upgrade brings the new built-in definitions along by
 /// itself instead of relying on a version comparison with a stale copy.
 pub fn load_registry(config: &AppConfig, resource_dir: &Path) -> ModelRegistry {
     let mut registry = bundled_registry(resource_dir);
-    registry.models.extend(
-        config
-            .custom_asr_models()
-            .iter()
-            .map(ModelEntry::from_custom),
-    );
+    let defined: Vec<ModelEntry> = config
+        .user_defined_models()
+        .filter_map(|(provider, entry)| {
+            let bundled = registry.models.iter().any(|model| model.id == entry.id);
+            (!bundled)
+                .then(|| crate::asr::defined_entry(provider, entry))
+                .flatten()
+        })
+        .collect();
+    registry.models.extend(defined);
     registry
+}
+
+impl ModelRegistry {
+    pub fn provider(&self, id: &str) -> Option<&ProviderEntry> {
+        self.providers.iter().find(|provider| provider.id == id)
+    }
+
+    pub fn model(&self, id: &str) -> Option<&ModelEntry> {
+        self.models.iter().find(|model| model.id == id)
+    }
 }
 
 fn read_registry_file(path: &Path) -> Option<ModelRegistry> {
@@ -237,6 +321,7 @@ fn minimal_registry() -> ModelRegistry {
             category: ModelCategory::Asr,
             engine: "volcengine".to_string(),
             provider: Some("bytedance".to_string()),
+            request_model: None,
             name: "豆包流式语音识别模型2.0".to_string(),
             description: "基于豆包大模型的流式语音识别服务".to_string(),
             name_en: Some("Doubao streaming ASR 2.0".to_string()),
@@ -270,14 +355,6 @@ impl ModelEntry {
     /// Whether this model can be downloaded (has a download_url and is offline).
     pub fn is_downloadable(&self) -> bool {
         self.download_url.is_some()
-    }
-
-    /// Rebuild the registry entry of a user-added ASR model. Everything but
-    /// the id, name and slug is the catalog template kept in code.
-    pub fn from_custom(custom: &CustomAsrModel) -> Self {
-        let mut entry = crate::asr::openrouter::custom_entry(&custom.model, &custom.name);
-        entry.id = custom.id.clone();
-        entry
     }
 }
 
@@ -515,83 +592,54 @@ pub fn model_path(data_dir: &Path, model_id: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{AppConfig, ModelEntry as UserEntry, ProviderConfig};
+    use std::collections::BTreeMap;
 
-    #[test]
-    fn model_entry_is_downloadable_with_url() {
-        let entry = ModelEntry {
-            id: "test".to_string(),
-            model_type: "offline".to_string(),
+    fn entry(id: &str, download_url: Option<&str>) -> ModelEntry {
+        ModelEntry {
+            id: id.to_string(),
+            model_type: if download_url.is_some() {
+                "offline"
+            } else {
+                "online"
+            }
+            .to_string(),
             category: ModelCategory::Asr,
             engine: "sherpa-onnx".to_string(),
             provider: None,
+            request_model: None,
             name: "Test".to_string(),
             description: "Test model".to_string(),
             name_en: None,
             description_en: None,
-            capabilities: Capabilities {
-                streaming: false,
-                hotwords: false,
-                punctuation: false,
-                itn: false,
-            },
+            capabilities: Capabilities::default(),
             languages: vec![],
             requires_config: None,
             architecture: None,
-            download_url: Some("https://example.com/model.tar.gz".to_string()),
-            file_size: Some(100),
-            mem_size: None,
-            model_files: std::collections::HashMap::new(),
-            default_config: None,
-            custom: false,
-        };
-        assert!(entry.is_downloadable());
-    }
-
-    #[test]
-    fn model_entry_not_downloadable_without_url() {
-        let entry = ModelEntry {
-            id: "doubao".to_string(),
-            model_type: "online".to_string(),
-            category: ModelCategory::Asr,
-            engine: "volcengine".to_string(),
-            provider: None,
-            name: "Doubao".to_string(),
-            description: "Online ASR".to_string(),
-            name_en: None,
-            description_en: None,
-            capabilities: Capabilities {
-                streaming: true,
-                hotwords: true,
-                punctuation: true,
-                itn: true,
-            },
-            languages: vec!["zh".to_string()],
-            requires_config: Some(vec!["url".to_string()]),
-            architecture: None,
-            download_url: None,
+            download_url: download_url.map(str::to_string),
             file_size: None,
             mem_size: None,
             model_files: std::collections::HashMap::new(),
             default_config: None,
             custom: false,
-        };
-        assert!(!entry.is_downloadable());
+        }
     }
 
     #[test]
-    fn embedded_registry_is_version_28() {
+    fn model_entry_is_downloadable_with_url() {
+        assert!(entry("test", Some("https://example.com/model.tar.gz")).is_downloadable());
+    }
+
+    #[test]
+    fn model_entry_not_downloadable_without_url() {
+        assert!(!entry("doubao", None).is_downloadable());
+    }
+
+    #[test]
+    fn embedded_registry_is_version_29() {
         let registry: ModelRegistry =
             serde_json::from_str(EMBEDDED_REGISTRY).expect("EMBEDDED_REGISTRY should parse");
-        assert_eq!(
-            registry.version, 28,
-            "EMBEDDED_REGISTRY version should be 28, got {}",
-            registry.version
-        );
-        assert!(
-            registry.models.len() > 1,
-            "EMBEDDED_REGISTRY should have more than 1 model, got {}",
-            registry.models.len()
-        );
+        assert_eq!(registry.version, 29);
         assert!(
             registry.defaults.is_some(),
             "EMBEDDED_REGISTRY should have defaults"
@@ -599,43 +647,18 @@ mod tests {
     }
 
     #[test]
-    fn embedded_registry_has_provider_layer() {
-        let registry: ModelRegistry =
-            serde_json::from_str(EMBEDDED_REGISTRY).expect("EMBEDDED_REGISTRY should parse");
-        assert!(
-            registry.providers.iter().any(|p| p.id == "bytedance"),
-            "bytedance provider should exist"
-        );
-        // Every model should reference a known provider.
-        for model in &registry.models {
-            let provider = model.provider.as_deref().unwrap_or_default();
-            assert!(
-                registry.providers.iter().any(|p| p.id == provider),
-                "model {} references unknown provider {:?}",
-                model.id,
-                model.provider
-            );
-        }
-        // Bytedance exposes both capabilities with capability-scoped credentials.
-        let bytedance = registry
-            .providers
-            .iter()
-            .find(|p| p.id == "bytedance")
-            .expect("bytedance provider");
-        assert!(bytedance.capabilities.contains(&CapabilityKind::Asr));
-        assert!(bytedance.capabilities.contains(&CapabilityKind::Llm));
-        let creds = bytedance
-            .credentials
-            .as_ref()
-            .expect("bytedance credentials");
-        assert!(creds.contains_key("asr") && creds.contains_key("llm"));
-        // LLM models are discovered from providers rather than bundled.
-        let llm_models = registry
-            .models
-            .iter()
-            .filter(|m| m.category == ModelCategory::Llm)
-            .count();
-        assert_eq!(llm_models, 0);
+    fn bundled_registry_uses_embedded_fallback() {
+        // When the resource directory has no registry.json, the embedded copy answers.
+        let registry = bundled_registry(Path::new("/nonexistent"));
+        assert_eq!(registry.version, 29);
+    }
+
+    #[test]
+    fn minimal_registry_contains_doubao() {
+        // The hard-coded registry is only the last resort when neither the
+        // resource file nor the embedded copy can be read.
+        let registry = minimal_registry();
+        assert!(registry.models.iter().any(|m| m.id == "doubao-streaming"));
     }
 
     #[test]
@@ -652,50 +675,206 @@ mod tests {
         let registry: ModelRegistry = serde_json::from_value(v20).expect("v20 parses");
         assert!(registry.providers.is_empty());
         assert_eq!(registry.models[0].provider, None);
+        assert_eq!(registry.models[0].request_model, None);
+    }
+
+    /* ---------- credential ownership ---------- */
+
+    fn provider<'a>(registry: &'a ModelRegistry, id: &str) -> &'a ProviderEntry {
+        registry
+            .provider(id)
+            .unwrap_or_else(|| panic!("provider {id} should exist"))
+    }
+
+    fn keys(spec: &CredentialSpec) -> Vec<&str> {
+        spec.fields.iter().map(|field| field.key.as_str()).collect()
     }
 
     #[test]
-    fn bundled_registry_uses_embedded_fallback() {
-        // When the resource directory has no registry.json, should fall back to embedded
-        let fake_dir = std::path::Path::new("/nonexistent");
-        let registry = bundled_registry(fake_dir);
+    fn every_model_belongs_to_a_declared_provider() {
+        let registry: ModelRegistry = serde_json::from_str(EMBEDDED_REGISTRY).unwrap();
+        assert!(!registry.providers.is_empty());
+        for model in &registry.models {
+            let owner = model.provider.as_deref().unwrap_or_default();
+            let owner = registry.provider(owner).unwrap_or_else(|| {
+                panic!("model {} references unknown provider {owner:?}", model.id)
+            });
+            let capability = match model.category {
+                ModelCategory::Asr => CapabilityKind::Asr,
+                ModelCategory::Llm => CapabilityKind::Llm,
+                _ => continue,
+            };
+            assert!(
+                owner.capabilities.contains(&capability),
+                "model {} needs {} from provider {}, which does not offer it",
+                model.id,
+                serde_json::to_value(capability).unwrap(),
+                owner.id
+            );
+        }
+        // Models come from the providers' lists, not from the bundled registry.
+        assert!(!registry
+            .models
+            .iter()
+            .any(|model| model.category == ModelCategory::Llm));
+    }
+
+    #[test]
+    fn every_credential_belongs_to_exactly_one_scope() {
+        let registry: ModelRegistry = serde_json::from_str(EMBEDDED_REGISTRY).unwrap();
+        for owner in &registry.providers {
+            for field in &owner.credentials.shared.fields {
+                assert!(
+                    !owner.credentials.asr.contains(&field.key)
+                        && !owner.credentials.llm.contains(&field.key),
+                    "{}: shared field {} is declared twice",
+                    owner.id,
+                    field.key
+                );
+            }
+            for (scope, spec) in [
+                (CapabilityKind::Asr, &owner.credentials.asr),
+                (CapabilityKind::Llm, &owner.credentials.llm),
+            ] {
+                assert!(
+                    spec.is_empty() || owner.capabilities.contains(&scope),
+                    "{}: credentials declared for a capability it does not offer",
+                    owner.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn openrouter_shares_one_key_and_one_address() {
+        let registry: ModelRegistry = serde_json::from_str(EMBEDDED_REGISTRY).unwrap();
+        let openrouter = provider(&registry, "openrouter");
+        assert_eq!(keys(&openrouter.credentials.shared), ["url", "api_key"]);
+        assert!(openrouter.credentials.asr.is_empty());
+        assert!(openrouter.credentials.llm.is_empty());
+        for capability in [CapabilityKind::Asr, CapabilityKind::Llm] {
+            assert_eq!(
+                openrouter.scope_of(capability, "api_key"),
+                Some(CredentialScope::Shared)
+            );
+            assert_eq!(
+                openrouter.scope_of(capability, "url"),
+                Some(CredentialScope::Shared)
+            );
+        }
+        assert_eq!(openrouter.scope_of(CapabilityKind::Llm, "language"), None);
+    }
+
+    #[test]
+    fn qwen_shares_its_key_but_keeps_an_address_per_capability() {
+        let registry: ModelRegistry = serde_json::from_str(EMBEDDED_REGISTRY).unwrap();
+        let qwen = provider(&registry, "qwen");
+        assert_eq!(keys(&qwen.credentials.shared), ["api_key"]);
+        assert_eq!(keys(&qwen.credentials.asr), ["url"]);
+        assert_eq!(keys(&qwen.credentials.llm), ["url"]);
+        let default = |scope: CredentialScope| {
+            qwen.spec(scope).fields[0]
+                .default
+                .as_deref()
+                .unwrap_or_default()
+        };
+        assert!(default(CredentialScope::Asr).starts_with("wss://"));
+        assert!(default(CredentialScope::Llm).starts_with("https://"));
+        assert_ne!(default(CredentialScope::Asr), default(CredentialScope::Llm));
         assert_eq!(
-            registry.version, 28,
-            "bundled_registry should return version 28 from embedded, got {}",
-            registry.version
+            qwen.scope_of(CapabilityKind::Asr, "api_key"),
+            Some(CredentialScope::Shared)
+        );
+        assert_eq!(
+            qwen.scope_of(CapabilityKind::Llm, "url"),
+            Some(CredentialScope::Llm)
         );
     }
 
     #[test]
-    fn minimal_registry_contains_doubao() {
-        // The hard-coded registry is only the last resort when neither the
-        // resource file nor the embedded copy can be read.
-        let registry = minimal_registry();
-        assert!(registry.models.iter().any(|m| m.id == "doubao-streaming"));
+    fn volcengine_keeps_each_capability_to_its_own_key_and_address() {
+        let registry: ModelRegistry = serde_json::from_str(EMBEDDED_REGISTRY).unwrap();
+        let volcengine = provider(&registry, "bytedance");
+        assert!(volcengine.credentials.shared.is_empty());
+        assert_eq!(
+            keys(&volcengine.credentials.asr),
+            ["url", "api_key", "app_id", "access_token", "auth_mode"]
+        );
+        assert_eq!(keys(&volcengine.credentials.llm), ["url", "api_key"]);
+        for key in ["url", "api_key"] {
+            assert_eq!(
+                volcengine.scope_of(CapabilityKind::Asr, key),
+                Some(CredentialScope::Asr)
+            );
+            assert_eq!(
+                volcengine.scope_of(CapabilityKind::Llm, key),
+                Some(CredentialScope::Llm)
+            );
+        }
+        assert!(volcengine.is_credential("auth_mode"));
+        assert!(!volcengine.is_credential("resource_id"));
     }
 
-    // ── loading the registry ───────────────────────────────────────────────
-    //
-    // `load_registry` takes no data directory, so a copy an older version left
-    // there cannot be read by construction; `migration` covers moving it.
+    #[test]
+    fn every_online_address_has_a_default_unless_the_user_must_supply_one() {
+        let registry: ModelRegistry = serde_json::from_str(EMBEDDED_REGISTRY).unwrap();
+        for owner in &registry.providers {
+            for scope in [
+                CredentialScope::Shared,
+                CredentialScope::Asr,
+                CredentialScope::Llm,
+            ] {
+                for field in owner.spec(scope).fields.iter().filter(|f| f.key == "url") {
+                    if owner.id == "custom_openai" {
+                        assert!(field.default.is_none());
+                    } else {
+                        let default = field.default.as_deref().unwrap_or_else(|| {
+                            panic!(
+                                "{}: {} url has no default address",
+                                owner.id,
+                                scope_name(scope)
+                            )
+                        });
+                        assert!(default.contains("://"), "{}: {default}", owner.id);
+                    }
+                }
+            }
+        }
+    }
 
-    fn config_with_custom_models(custom_models: &str) -> AppConfig {
-        let mut audio = std::collections::BTreeMap::new();
-        audio.insert(
-            "custom_models".to_string(),
-            serde_norway::from_str(custom_models).unwrap(),
+    fn scope_name(scope: CredentialScope) -> &'static str {
+        match scope {
+            CredentialScope::Shared => "shared",
+            CredentialScope::Asr => "asr",
+            CredentialScope::Llm => "llm",
+        }
+    }
+
+    /* ---------- loading the registry ---------- */
+
+    fn config_with_openrouter_models(yaml: &str) -> AppConfig {
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "openrouter".to_string(),
+            ProviderConfig {
+                asr: Some(crate::config::CapabilityConfig {
+                    models: Some(serde_norway::from_str(yaml).unwrap()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
         );
         AppConfig {
-            audio,
+            providers,
             ..Default::default()
         }
     }
 
     #[test]
-    fn user_added_models_join_the_bundled_data() {
+    fn user_defined_models_join_the_bundled_data() {
         let resources = tempfile::tempdir().unwrap();
-        let config = config_with_custom_models(
-            "[{id: openrouter-openai-whisper-large-v3, name: Whisper, model: openai/whisper-large-v3}]",
+        let config = config_with_openrouter_models(
+            "[{id: openrouter-openai-whisper-large-v3, name: Whisper, request_model: openai/whisper-large-v3}]",
         );
 
         let registry = load_registry(&config, resources.path());
@@ -712,43 +891,71 @@ mod tests {
             .collect();
         assert_eq!(ids[..bundled_ids.len()], bundled_ids);
         let added = registry
-            .models
-            .iter()
-            .find(|model| model.id == "openrouter-openai-whisper-large-v3")
-            .expect("user-added model");
+            .model("openrouter-openai-whisper-large-v3")
+            .expect("user-defined model");
         assert!(added.custom);
         assert_eq!(added.provider.as_deref(), Some("openrouter"));
         assert_eq!(added.engine, "openrouter");
         assert_eq!(added.name, "Whisper");
-        // The slug is what gets sent upstream; the id is kept verbatim because
-        // the recording flow dispatches on its prefix and overrides are keyed by it.
+        // The slug is what gets sent upstream; the id is kept verbatim.
         assert_eq!(
-            added.default_config.as_ref().unwrap()["model"],
-            "openai/whisper-large-v3"
+            added.request_model.as_deref(),
+            Some("openai/whisper-large-v3")
         );
+        assert!(registry
+            .model("openrouter-openai-whisper-large-v3")
+            .is_some());
+        assert!(registry.provider("openrouter").is_some());
     }
 
     #[test]
-    fn custom_models_that_cannot_be_read_are_skipped() {
-        let config = config_with_custom_models(
+    fn user_defined_models_that_cannot_be_built_are_skipped() {
+        let resources = tempfile::tempdir().unwrap();
+        let config = config_with_openrouter_models(
             &[
-                "{id: openrouter-good, name: Good, model: vendor/good}",
+                "{id: openrouter-good, name: Good, request_model: vendor/good}",
                 "{id: openrouter-no-slug, name: No slug}",
-                "{id: '', name: No id, model: vendor/x}",
-                "{id: openrouter-empty-slug, name: Empty slug, model: ''}",
-                "not a mapping",
-                "{id: 42, name: Wrong type, model: vendor/y}",
+                "{id: openrouter-empty-slug, name: Empty slug, request_model: '  '}",
             ]
             .map(|line| format!("- {line}\n"))
             .concat(),
         );
+        let registry = load_registry(&config, resources.path());
+        let added: Vec<&ModelEntry> = registry
+            .models
+            .iter()
+            .filter(|model| model.custom)
+            .collect();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].id, "openrouter-good");
+
+        // A bundled model the user added is the bundled entry, not a new one.
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "bytedance".to_string(),
+            ProviderConfig {
+                asr: Some(crate::config::CapabilityConfig {
+                    models: Some(vec![UserEntry {
+                        id: "doubao-streaming".into(),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let config = AppConfig {
+            providers,
+            ..Default::default()
+        };
+        let registry = load_registry(&config, resources.path());
         assert_eq!(
-            config.custom_asr_models(),
-            vec![CustomAsrModel {
-                id: "openrouter-good".to_string(),
-                name: "Good".to_string(),
-                model: "vendor/good".to_string(),
-            }]
+            registry
+                .models
+                .iter()
+                .filter(|model| model.id == "doubao-streaming")
+                .count(),
+            1
         );
     }
 }

@@ -352,7 +352,7 @@ pub(crate) async fn repolish_history_entry(
         .load_config()
         .map_err(|_| AppError::new(AppErrorCode::InvalidConfig))?;
     let registry = load_registry(&app_handle, &config);
-    crate::llm::validate_llm_config(&config.llm, &registry)?;
+    crate::llm::validate_llm_config(&config, &registry)?;
 
     let prompts = app_inner.config_manager.load_prompts();
     let hotwords = app_inner.hotword_manager.active_words();
