@@ -15,7 +15,7 @@ This directory contains VoicePaste’s independent Next.js website. Keep its dep
 Run inside `website/`:
 
 ```bash
-pnpm install --frozen-lockfile
+pnpm install
 pnpm dev        # Local server on port 3000
 pnpm lint       # ESLint
 pnpm typecheck  # TypeScript

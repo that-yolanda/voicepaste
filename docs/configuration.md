@@ -2,108 +2,45 @@
 
 ## ConfigManager Design
 
-```
-┌─────────────────────────────────────────────┐
-│               ConfigManager                  │
-│  ┌───────────────────────────────────────┐  │
-│  │  RwLock<AppConfig>  (memory cache)    │  │
-│  └───────────────────────────────────────┘  │
-│                                              │
-│  load_config() → copy from disk if stale    │
-│  save_config() → write YAML, then re-read   │
-│  reset_to_defaults() → copy from example    │
-│  get_editable_config() → fresh disk read    │
-└──────────────────┬──────────────────────────┘
-                   │ reads/writes
-                   ▼
-┌─────────────────────────────────────────────┐
-│  {app_data_dir}/                             │
-│  ├── config.yaml        (runtime config)     │
-│  ├── prompts.json       (prompt templates)   │
-│  └── hotwords.json      (hotword library)    │
-└─────────────────────────────────────────────┘
-                   │ bundled as resources
-                   ▼
-┌─────────────────────────────────────────────┐
-│  {resource_dir}/                             │
-│  ├── config.yaml.example  (default template) │
-│  ├── prompts.json         (default prompts)  │
-│  ├── hotwords.json        (default hotwords) │
-│  └── registry.json        (model registry)   │
-└─────────────────────────────────────────────┘
-```
+[ConfigManager](../src-tauri/src/config.rs) manages the runtime `config.yaml`
+in the app data directory. New installs start from [config.yaml.example](../config.yaml.example).
+`load_config` reads the in-memory cache. `get_editable_config` reads the file
+directly so settings can preserve fields outside the typed runtime configuration.
 
-**Key behaviors:**
-- On first run, copies example files from resource dir to app data dir
-- The model registry is the exception: it is only ever read from the bundle and never copied into the app data directory (see [ModelRegistry](#modelregistry-registryjson))
-- `save_config()` writes then re-reads from disk — avoids YAML-to-JSON round-trip precision loss
-- `get_editable_config()` bypasses the cache, reading fresh from disk for the settings UI
-- Hot-reload: saving config emits `overlay:event` (appearance) + `settings:event` (theme-changed)
+The app keeps prompt templates in `prompts.json` and hotwords in `hotwords.json`.
+Built-in models come from the [bundled registry](#modelregistry-registryjson).
 
 ## Default Value Resolution
 
-All ASR parameters are resolved through a **3-layer merge chain**, with `registry.json` as the single source of truth for defaults.
-
 ### Merge Order
 
-For every engine (doubao, sherpa-onnx, VAD), the effective configuration is determined by shallow-merging three layers:
+For cloud ASR, `AppConfig::resolve_model_config` overlays fields in the
+following order. Each later value replaces the earlier value for the same key.
 
-```
-Layer 1: registry.json → defaults.asr           ← shared defaults (rate, channel, vad, …)
-    ↓
-Layer 2: registry.json → <model>.default_config  ← model-specific defaults (url, model_name, …)
-    ↓
-Layer 3: config.yaml → audio.<model_id>          ← user overrides (only what user changed)
-    ↓
-Effective Config
-```
+| Order | Source | Purpose |
+| --- | --- | --- |
+| 1 | `registry.json` → `defaults.asr` | Shared defaults |
+| 2 | Selected model's `default_config` | Model-specific defaults |
+| 3 | `config.yaml` → `audio.<model_id>` | User overrides and any legacy credentials |
+| 4 | `config.yaml` → `audio.credentials.<provider>` | Shared ASR credentials for the model's provider |
 
-Layer 3 wins over Layer 2, which wins over Layer 1. Keys not present in a higher layer fall through to the layer below.
+`audio.provider` selects a **model ID**. The model entry's `provider` selects
+the credential block. For example, both ElevenLabs models read
+`audio.credentials.elevenlabs.api_key`. This value takes precedence over a stale
+key stored under either model. Doubao also combines a configured provider
+`url_base` with the selected mode when resolving its endpoint.
 
-### `config.yaml` Role
+### Local models and voice activity detection
 
-`config.yaml` now serves as a **user override file** — it records only parameters the user has explicitly changed from defaults via the settings UI:
+The [sherpa-onnx setup](../src-tauri/src/asr/mod.rs) passes shared settings,
+model overrides, punctuation settings and voice activity detection (VAD) parameters
+to the engine separately.
 
-- If a model section (`audio.doubao-streaming`, `audio.sherpa-onnx-*`, etc.) does not exist in `config.yaml`, all parameters use registry defaults.
-- If a model section exists but only contains certain keys (e.g., just `app_id` + `access_token`), those keys override the registry defaults; all other keys still fall through to registry.
-- The `audio.asr_defaults` section can override shared defaults for all models (e.g., VAD thresholds, num_threads).
-
-### Registry Structure
-
-```json
-{
-  "version": …,                                   // descriptive only, see ModelRegistry below
-  "updated_at": …,
-  "providers": [
-    {
-      "id": "openrouter",                          // what the settings page shows for a provider
-      "capabilities": ["asr", "llm"],
-      "default_llm_url": "https://openrouter.ai/api/v1",
-      "credentials": { "llm": { "fields": [{ "key": "url" }, { "key": "api_key", "type": "password" }] } }
-    }
-  ],
-  "defaults": {
-    "asr": { "rate": 16000, "channel": 1, … },    // shared across all ASR models
-    "vad": { "threshold": 0.5, … }                 // VAD-specific shared defaults
-  },
-  "models": [
-    {
-      "id": "doubao-streaming",
-      "default_config": { "url": "wss://…", "show_utterances": true, … }
-    },
-    {
-      "id": "silero-vad",
-      "default_config": { "threshold": 0.5, … }
-    }
-  ]
-}
-```
-
-### Fallbacks When the Bundled Registry Is Unavailable
-
-`registry.json` in the bundle is the only copy. If it cannot be read or parsed, the `ModelRegistry` falls back to the compile-time embedded version (`EMBEDDED_REGISTRY`). As a last resort, `DoubaoStreamingConfig` and `AsrDefaults` have Rust-level serde defaults that match the registry values.
-
-A `registry.json` left in the app data directory by an older version is not read when the registry is loaded. Only the [one-time migration](#one-time-migration-from-the-old-user-copy) reads it.
+- `asr_defaults` combines `defaults.asr` with `audio.asr_defaults`.
+- `vad_params` starts with `defaults.vad` and the `silero-vad` model defaults.
+  It takes the threshold and speech and silence durations from the resolved
+  shared VAD settings, including overrides in `audio.asr_defaults.vad`.
+  Shared thread and execution provider settings fill missing values.
 
 ### Adding a New Parameter
 
@@ -121,7 +58,9 @@ No need to update `config.yaml.example` — it only shows the file structure, no
 
 ## config.yaml Structure
 
-Three top-level sections:
+The template records the schema version in `config_version` and added providers
+in `model_providers.added`. New installs start with empty ASR and LLM selections.
+See [configuration upgrades](testing-and-release.md#configuration-upgrades) for existing installs.
 
 ### app — Application Settings
 
@@ -133,6 +72,8 @@ Platform-specific hotkey defaults are resolved by the backend rather than set in
 | `hotkey_mode` | string | `"toggle"` | Raw-input mode: `"toggle"` or `"hold"` |
 | `voice_hotkey` | string | Same as the global wake key | Raw-input stop key in toggle mode, or independent 500ms hold shortcut; empty disables this binding |
 | `remove_trailing_period` | bool | `true` | Strip trailing period from ASR output |
+| `language` | string | `"auto"` | Follow the system language or select `zh-CN` or `en` |
+| `keep_recordings` | bool | `false` | Retain successful recordings as well as failed recordings available for retry |
 | `keep_clipboard` | bool | `true` | Keep text in clipboard after paste |
 | `theme` | string | `"system"` | `"dark"` / `"light"` / `"system"` |
 | `overlay_style` | string | `"liquid"` | macOS: `liquid` = Regular (标准), `liquid-standard` = Clear (通透), `vibrancy` = Classic (经典) |
@@ -145,20 +86,17 @@ On macOS, Regular is the default adaptive Liquid Glass style; Clear preserves mo
 
 Shortcut hints use their own background with the same material and Liquid Glass variant as the transcript pill. During recording and processing, the transcript uses one secondary text level regardless of which segments the recognizer has confirmed; completed text uses the primary level. Text uses the regular system font. Overflow fades only near the top edge.
 
-Settings navigation switches directly without timers or hidden pre-rendering. Model selectors and configured global/voice shortcuts use their real controls from the first render; only unresolved provider and template lists show local placeholders. Model selectors stay disabled until their dependencies finish loading. Permission checks reserve status and progress space. Failed reads offer retry. Segmented controls draw the selected option directly without measuring or animating its initial width. Scroll resets on navigation.
-
 ### audio — ASR Configuration
 
-`config.yaml` only records user overrides — all default values come from `registry.json`. See [Default Value Resolution](#default-value-resolution) above.
+See [Default Value Resolution](#default-value-resolution) for how these fields interact.
 
 | Field | Type | Default Source | Description |
-|-------|------|----------------|-------------|
-| `provider` | string | — | Active ASR model ID (e.g. `doubao-streaming`, `sherpa-onnx-streaming-zipformer-zh-en`) |
-| `asr_defaults` | object | `registry.json → defaults.asr` | User overrides for shared defaults (rate, channel, num_threads, vad, provider, etc.) |
-| `doubao-streaming` | object | `registry.json → doubao-streaming.default_config` | Doubao credentials + parameter overrides (url, app_id, show_utterances, etc.) |
-| `elevenlabs-realtime` | object | `registry.json → elevenlabs-realtime.default_config` | ElevenLabs — Scribe v2 Realtime credentials and overrides (api_key, language, commit_strategy, enable_keyterms, etc.) |
-| `elevenlabs-scribe-v3-live` | object | `registry.json → elevenlabs-scribe-v3-live.default_config` | ElevenLabs — Scribe v3 Live overrides; shares the provider-level `api_key` with the v2 entry |
-| `<model-id>` | object | `registry.json → <model>.default_config` | Per-model overrides for any registered model |
+| --- | --- | --- | --- |
+| `provider` | string | `""` | Selected ASR model ID |
+| `models` | list | `[]` | ASR models added in settings |
+| `credentials` | object | — | ASR credentials keyed by provider ID |
+| `asr_defaults` | object | `defaults.asr` | Shared settings including local recognition and VAD |
+| `<model_id>` | object | Model's `default_config` | Per-model settings such as language and recognition mode |
 | `custom_models` | list | — | ASR models the user added from the online catalog, each `{id, name, model}`. Written by the app when a model is added or removed; see [User-Added ASR Models](#user-added-asr-models) |
 
 Per-model configs are keyed by model ID (matching `registry.json`). Each model can override any field from its `default_config`.
@@ -167,7 +105,7 @@ Per-model configs are keyed by model ID (matching `registry.json`). Each model c
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `provider` | string | `"bytedance"` | Active provider |
+| `provider` | string | `""` | Selected LLM provider |
 | `default_model` | string | — | Active model within that provider; unset means the first of its `models` list |
 | `url` | string | `""` | Top-level fallback URL, used when the provider section leaves `url` blank |
 | `api_key` | string | `""` | Top-level fallback API key, used the same way |
@@ -178,16 +116,15 @@ Configuration layering: provider-specific fields override top-level fields. See 
 
 ## ModelRegistry (`registry.json`)
 
-The model registry declares all available models (ASR, VAD, punctuation) with their capabilities, download URLs, and configuration schemas.
+Maintain built-in definitions in [registry.json](../registry.json) and validate
+them against the [registry schema](../schemas/registry.schema.json). The registry
+version is descriptive. Bundled definitions ship with the app.
 
-The registry is **bundled data**. Its only copy is the repository-root `registry.json` (validated against `schemas/registry.schema.json`), shipped as an app resource. It is read where it is used and is never copied into, merged with or written under the app data directory, so a new release brings its built-in definitions along by itself. Its `version` field is descriptive: raising it triggers nothing at runtime.
-
-`model::load_registry(config, resource_dir)` builds the registry the app works with:
-
-1. The bundled registry: `{resource_dir}/registry.json`, else the compile-time copy embedded in the binary, else a hard-coded minimal registry that keeps Doubao usable.
-2. Plus the ASR models the user added from the online catalog. Those are user data and live in `config.yaml` (see [User-Added ASR Models](#user-added-asr-models)).
-
-Callers that only need built-in entries (local models, VAD, punctuation, downloads) call `model::bundled_registry` directly.
+- `model::bundled_registry` reads the bundled resource, with the embedded copy
+  and a minimal registry as fallbacks. Downloads, VAD and punctuation use this data.
+- `model::load_registry` adds the user's [catalog models](#user-added-asr-models)
+  in memory. Only the [legacy migration](#one-time-migration-from-the-old-user-copy)
+  reads an old registry from the app data directory.
 
 ### ModelEntry Structure
 
@@ -197,7 +134,7 @@ ModelEntry (one item of `models`)
 ├── provider: "bytedance" | "qwen" | "local_asr" | …
 ├── type: "online" | "offline"
 ├── category: "asr" | "vad" | "punctuation"
-├── engine: "volcengine" | "elevenlabs" | "qwen-asr" | "sherpa-onnx"
+├── engine: "volcengine" | "elevenlabs" | "qwen-asr" | "openrouter" | "sherpa-onnx"
 ├── name / name_en, description / description_en
 ├── languages: ["zh", "en"]
 ├── capabilities:
@@ -218,11 +155,7 @@ ModelEntry (one item of `models`)
 
 ### Model Resolution
 
-When `audio.provider` is set to a model ID, the engine:
-1. Loads the registry: bundled data plus the user-added models from `config.yaml`
-2. Finds the entry matching the ID
-3. Reads `entry.engine` to choose the engine: Volcengine (Doubao), ElevenLabs, Qwen ASR or sherpa-onnx
-4. For sherpa-onnx: reads `entry.architecture` and `entry.capabilities.streaming` to dispatch to the correct recognizer builder
+See [engine dispatch](asr-engine.md#engine-dispatch-flow) for model lookup and session creation.
 
 ### User-Added ASR Models
 
@@ -310,36 +243,19 @@ LLM prompt templates for text polishing:
 ]
 ```
 
-- Each prompt can have its own hotkey and mode
-- Prompts with hotkeys trigger recording with LLM polishing
-- Main hotkey (no prompt) bypasses LLM
+[Prompt shortcuts](hotkey-system.md#per-prompt-hotkeys) select a template.
+A toggle shortcut finishes an active recording. A hold shortcut starts its own
+recording. The raw input binding skips template processing.
 
 ## Configuration Flow
 
-```mermaid
-sequenceDiagram
-    participant User
-    participant FE as Settings UI
-    participant BE as Backend
-    participant Disk as Filesystem
-
-    User->>FE: Open settings
-    FE->>BE: get_settings_data()
-    BE->>Disk: Read config.yaml
-    Disk-->>BE: Raw data
-    BE-->>FE: SettingsData (config + runtime + parsed)
-    FE->>BE: getModelRegistry()
-    BE->>Disk: Read the bundled registry.json + audio.custom_models
-
-    User->>FE: Edit + save
-    FE->>BE: save_config_object({ audio: { provider: "..." } })
-    BE->>Disk: Write config.yaml
-    BE->>Disk: Re-read config.yaml (avoid round-trip loss)
-    Disk-->>BE: Fresh config
-
-    BE->>BE: reload_hotkey_bindings()
-    BE->>FE: emit("overlay:event", { type: "appearance" })
-    BE->>FE: emit("settings:event", { type: "theme-changed" })
-
-    User->>User: Config takes effect immediately (hot-reload)
-```
+1. [SettingsProvider](../web/src/settings/SettingsProvider.tsx) loads settings
+   and refreshes them when the window regains focus.
+2. It queues whole-config saves and builds each payload from the latest loaded
+   configuration when its turn starts. It reloads after each successful save.
+3. `save_config_object` calls `ConfigManager::save_config`. The backend preserves
+   detected reasoning settings, validates the candidate, writes YAML and refreshes
+   the cache from disk.
+4. [The command handler](../src-tauri/src/commands.rs) reloads hotkey bindings.
+   Theme, resolved language or overlay style changes trigger an `appearance`
+   update on `overlay:event`. Theme changes also notify `settings:event`.

@@ -2,22 +2,35 @@
 
 ## Test Strategy
 
-Three-layer testing pyramid:
+Run desktop commands from the repository root. `pnpm test` runs Vitest followed
+by Rust unit tests. Use the smallest relevant suite while working.
 
-| Layer | Location | Trigger | Scope |
-|-------|----------|---------|-------|
-| **Rust unit tests** | Inline `#[cfg(test)] mod tests` in each `.rs` file | `cargo test` | Pure logic — parsing, validation, serialization. Uses `tempfile` for I/O. No network. Runs in CI. |
-| **Rust integration tests** | `src-tauri/src/tests/` (Cargo feature-gated) | `pnpm test:asr` / `pnpm test:llm` | Requires sherpa-onnx models or LLM API keys. NOT run in CI. |
-| **Frontend tests** | `web/tests/` (Vitest + jsdom) | `npx vitest run` | Component logic, pure functions. Mocks `window.__TAURI__` and Web APIs. |
+| Change | Check |
+| --- | --- |
+| Rust logic | Inline tests in the affected module. Run `cargo test --manifest-path src-tauri/Cargo.toml` with an optional test filter |
+| Desktop frontend | `npx vitest run` with an optional path under `web/tests/` |
+| Cross-module behavior | Run the [relevant integration tests](#integration-tests) with their models or credentials |
+| Website | Follow the [website checks](../website/AGENTS.md) |
+| Documentation | Check relative links, heading anchors, commands and `git diff --check` |
+| Desktop code review | Run `pnpm lint:ci` and `pnpm test` |
+| Release | Run all unit and integration suites, including `pnpm test:asr` and `pnpm test:llm` |
 
-### Test Requirements by Phase
+### Product Verification
 
-| Phase | Requirement |
-|-------|-------------|
-| Core feature development | Unit tests for all pure logic functions |
-| Cross-module features | Integration tests as needed |
-| Before code review | All unit tests pass (`cargo test`, `npx vitest run`) |
-| Before release | All unit + integration tests pass (`pnpm test`, `pnpm test:asr`, `pnpm test:llm`) |
+Exercise the main user flow of each complete feature in the running product.
+
+- **Desktop** — Use Computer Use with `pnpm dev`. For settings changes, reopen
+  the affected view and confirm the saved behavior.
+- **Recording and paste** — Focus an editable field in another app, start
+  recording with the configured shortcut, dictate a known phrase and finish.
+  Verify the text in the destination. For clipboard changes, check both
+  [retention modes](frontend-ipc.md#paste-mechanism) and try copying new text
+  during the macOS restore delay.
+- **Website** — Use Browser Use on the running site. Follow the affected
+  navigation or interaction and check the result in each affected locale.
+
+Report the platform, actions and observed results. Name any skipped checks and
+explain why. A mocked WebView test covers UI behavior only.
 
 ## Configuration upgrades
 
@@ -118,70 +131,41 @@ web/tests/
 - Prioritize testing pure logic functions over side-effect-heavy code
 - Mock helpers live alongside test files
 
-```bash
-pnpm test             # Run all tests (vitest + cargo test)
-pnpm test:watch       # Frontend tests in watch mode
-pnpm test:asr         # ASR integration tests
-pnpm test:llm         # LLM integration tests
-```
-
 ## Build Pipeline
 
-### Development Build
-
-```bash
-pnpm dev              # Full Tauri app with hot-reload
-pnpm dev:web          # Vite dev server only (frontend hot-reload on port 1420)
-pnpm build:web        # Production frontend build (Vite → web/dist)
-```
+See [development commands](development.md#quick-start) for local builds.
 
 ### Production Build
 
-```bash
-pnpm pack                           # All platforms, unsigned
-pnpm pack -s                        # All platforms, signed + notarized (macOS)
-pnpm pack -p apple_aarch64          # Single platform
-pnpm pack -s -p apple_aarch64,win_x64  # Signed, specific platforms
-pnpm pack -b                        # Beta channel (adds -beta to version)
-```
+Run the [pack script](../scripts/pack.ts) with `pnpm run pack`. It loads `.env`
+and builds only the requested targets compatible with the host.
 
-**Platform keys:** `apple_aarch64`, `apple_x64`, `win_x64`
+| Option | Effect |
+| --- | --- |
+| `-p apple_aarch64,apple_x64` | Build both macOS architectures on macOS |
+| `-p win_x64` | Build Windows x64 on Windows |
+| `-s` | Enable signing and macOS notarization |
+| `-b` | Select `latest-beta.json` for updater metadata. Set the prerelease version in `package.json` |
+| `-g` | Regenerate the updater manifest from existing artifacts in `dist/` without rebuilding |
 
 ### Version Management
 
-**Single source of truth: `package.json` → `"version"`**
-
-The pack script auto-syncs the version to `Cargo.toml` before building. `tauri.conf.json` omits `version` — Tauri reads it from `Cargo.toml` at build time.
+Set the version in the root `package.json`. Before building, the script syncs
+it to `src-tauri/Cargo.toml`, which supplies the version to Tauri.
 
 ### Pack Script Flow
 
-```
-pnpm pack
-  ├── Read version from package.json
-  ├── Sync version to Cargo.toml
-  ├── Run prepare-assets.ts (icons, tray icons)
-  ├── Run validate-json.ts (schema validation)
-  ├── For each platform:
-  │   ├── cargo tauri build --target <target> --bundles <bundles>
-  │   └── Collect artifacts to dist/
-  └── Generate latest.json / latest-beta.json
-```
+Each host collects its own artifacts into `dist/`. With an updater signing key,
+the script also generates a manifest for available signed artifacts. Combine
+the platform artifacts in one `dist/` directory and regenerate the manifest
+with `pnpm run pack -g` (add `-b` for beta). Verify every target before upload.
 
 ### Code Signing & Notarization (macOS)
 
-Production builds with `-s` require Apple credentials in `.env`:
-
-```
-APPLE_TEAM_ID=...
-APPLE_SIGNING_IDENTITY="Developer ID Application: ..."
-APPLE_ID=...
-APPLE_PASSWORD=...
-APPLE_TEAM_NAME=...
-TAURI_SIGNING_PRIVATE_KEY=...
-TAURI_SIGNING_PRIVATE_KEY_PASSWORD=...
-```
-
-The pack script sets environment variables for Tauri's bundler: `APPLE_SIGNING_IDENTITY`, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`, `TAURI_PRIVATE_KEY`, `TAURI_KEY_PASSWORD`.
+`validateSigningEnv` checks `TAURI_SIGNING_PRIVATE_KEY` for signed builds.
+For macOS, it also checks `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID`.
+The signing identity comes from `APPLE_SIGNING_IDENTITY` with `CSC_NAME` as a
+fallback. Keep signing values and local environment files private.
 
 ## Update System
 
@@ -189,69 +173,21 @@ VoicePaste uses `tauri-plugin-updater` with GitHub Releases as the update endpoi
 
 ### Update Channels
 
-Two channels: stable and beta, controlled by `app.beta_updates` in `config.yaml`.
+[updater.rs](../src-tauri/src/updater.rs) selects one manifest using
+`app.beta_updates`. Both manifest URLs use `/releases/latest/download/`,
+which resolves to the latest stable release.
 
-```
-Stable Release (latest non-prerelease)
-├── latest.json          → points to stable assets
-├── latest-beta.json     → points to beta assets (in prerelease)
-├── VoicePaste_1.0.0_aarch64.dmg
-└── VoicePaste_1.0.0_aarch64.dmg.sig
+| Channel | Manifest on the stable release | Platform entries point to |
+| --- | --- | --- |
+| Stable | `latest.json` | Stable release assets |
+| Beta | `latest-beta.json` | Assets on the beta prerelease |
 
-Beta Release (--prerelease)
-├── VoicePaste_1.1.0-beta_aarch64.app.tar.gz
-└── VoicePaste_1.1.0-beta_aarch64.app.tar.gz.sig
-```
-
-**Why this architecture:**
-- GitHub's `/releases/latest/` only resolves to the latest **non-prerelease** release
-- There is no static URL for prerelease releases
-- `latest-beta.json` is uploaded to the **stable** release so it always resolves
-- Its platform entries point to download assets in the prerelease release
-- `--prerelease` flag ensures the Electron version on `main` branch ignores beta updates
-- SemVer guarantees `1.1.0-beta < 1.1.0` — stable users never see beta updates
-
-### Update Flow
-
-```mermaid
-sequenceDiagram
-    participant App as VoicePaste App
-    participant GH as GitHub Releases
-
-    App->>App: Read app.beta_updates from config
-    App->>GH: GET /releases/latest/download/latest.json (stable)
-    App->>GH: GET /releases/latest/download/latest-beta.json (beta)
-    GH-->>App: Update manifest with version + download URL
-    App->>App: Compare with current version
-    alt Update available
-        App->>GH: Download new version
-        App->>App: Verify signature
-        App->>App: Install (restart required)
-    else No update
-        App->>App: Do nothing
-    end
-```
+Mark beta releases as prereleases so stable clients continue to find the
+stable release. When publishing a beta, update `latest-beta.json` on the
+current stable release after the prerelease assets are available.
 
 ### Release Workflow
 
-Refer to the project skill at `.claude/skills/github-release/SKILL.md` for the full workflow.
-
-**Stable release:**
-```bash
-gh release create v1.3.0 --latest --title "v1.3.0"
-gh release upload v1.3.0 dist/*.dmg dist/*.sig dist/latest.json
-```
-
-**Beta release:**
-```bash
-# 1. Create prerelease with beta artifacts
-gh release create v1.3.1-beta --prerelease --title "v1.3.1-beta"
-gh release upload v1.3.1-beta dist/*.app.tar.gz dist/*.sig
-
-# 2. Upload latest-beta.json to the CURRENT stable release
-#    (so the URL /releases/latest/download/latest-beta.json resolves)
-gh release upload v1.3.0 dist/latest-beta.json --clobber
-```
-
-**Beta → Stable promotion:**
-Create a new stable release (e.g., `v1.3.1`). It becomes `/releases/latest/`. The old beta metadata is no longer reachable since no `latest-beta.json` points to it.
+Follow the [project release skill](../.claude/skills/github-release/SKILL.md)
+for release notes, artifact checks and upload order. Obtain explicit user
+confirmation before pushing, publishing or uploading artifacts.

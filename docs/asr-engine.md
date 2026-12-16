@@ -2,89 +2,33 @@
 
 ## Trait System
 
-All ASR backends implement two traits defined in `asr/mod.rs`. This allows the recording loop in `lib.rs` to work with any engine without knowing its internals.
+[asr/mod.rs](../src-tauri/src/asr/mod.rs) defines the interface between engines
+and the [recording pipeline](architecture.md#recording-data-flow).
 
-```
-┌─────────────────────────────────────┐
-│            AsrEngine                │
-│  (factory trait)                    │
-│  create_session(&self, &[String])   │
-│    → Result<(AsrSession, Receiver)  │
-└──────────────┬──────────────────────┘
-               │ produces
-               ▼
-┌─────────────────────────────────────┐
-│            AsrSession               │
-│  (session trait)                    │
-│  is_ready() → bool                  │
-│  append_audio(&self, &[f32])        │
-│  commit_and_await_final() → String  │
-│  close()                            │
-└─────────────────────────────────────┘
-               │ emits
-               ▼
-┌─────────────────────────────────────┐
-│            AsrEvent                 │
-│  (unified event enum)               │
-│  Open                               │
-│  Transcript { final, partial }      │
-│  Error(String)                      │
-│  Close { code, reason }             │
-└─────────────────────────────────────┘
-```
-
-### AsrEngine
-
-Factory that creates one session per recording. Receives hotwords as input.
-
-### AsrSession
-
-Represents a single recording session lifecycle:
-- `append_audio` — receives 16kHz mono f32 PCM samples
-- `commit_and_await_final` — signals end-of-audio, blocks until final result
-- `close` — releases resources
-
-### AsrEvent
-
-Unified event type emitted by all engines. The `manage_asr_session` task in `recording/session.rs` converts these into `overlay:event` emissions for the frontend.
+- `AsrEngine::create_session` accepts active hotwords and returns a session and event receiver.
+- `AsrSession` exposes readiness, accepts 16 kHz mono f32 PCM through `append_audio`,
+  and returns the transcript or an `AppError` through `commit_and_await_final`.
+  Call `close` to release resources.
+- `AsrEvent` reports opening, warnings, final and partial text, errors and closure.
+  The `fatal` flag tells the recording layer when reconnecting cannot help.
 
 ## Engine Dispatch Flow
 
-```mermaid
-flowchart TD
-    Start([start_recording]) --> LoadConfig[Load config + resolve provider]
-    LoadConfig --> CheckProvider{audio.provider?}
+`create_engine_session` looks up `audio.provider` as an ASR model ID in the
+[combined registry](configuration.md#modelregistry-registryjson). An empty or
+unknown selection returns an error. The entry's `engine` selects the implementation.
 
-    CheckProvider -->|doubao-streaming| Doubao[DoubaoEngine]
-    CheckProvider -->|elevenlabs-realtime| ElevenLabs[ElevenLabsEngine]
-    CheckProvider -->|sherpa-onnx model ID| Sherpa[SherpaOnnxEngine]
+| Engine | Session setup |
+| --- | --- |
+| `volcengine` | Build Doubao connection, audio and request settings for `doubao-streaming` |
+| `elevenlabs` | Resolve the selected Scribe configuration |
+| `qwen-asr` | Pass the model ID and resolved settings to the Qwen engine |
+| `openrouter` | Collect audio for a single request and show a recording hint |
+| `sherpa-onnx` | Use the local model architecture, streaming capability and simulation setting to select a worker |
 
-    Doubao --> CreateSession1[create_session]
-    ElevenLabs --> CreateSession1
-    Sherpa --> LoadRegistry[Load the bundled registry]
-    LoadRegistry --> FindEntry[Find model entry]
-    FindEntry --> CheckStreaming{capabilities.streaming?}
-
-    CheckStreaming -->|true| Online[online::build_online_recognizer]
-    CheckStreaming -->|false| CheckSimulate{stream_simulate?}
-
-    CheckSimulate -->|true| SimStream[simulated_streaming worker]
-    CheckSimulate -->|false| Offline[offline worker]
-
-    Online --> VAD1[Create VAD]
-    SimStream --> VAD2[Create VAD]
-    Offline --> VAD3[Create VAD]
-
-    VAD1 --> Punct1[Optional: PunctuationProcessor]
-    VAD2 --> Punct2[Optional: PunctuationProcessor]
-    VAD3 --> Punct3[Optional: PunctuationProcessor]
-
-    Punct1 --> Session1[(AsrSession + event_rx)]
-    Punct2 --> Session2[(AsrSession + event_rx)]
-    Punct3 --> Session3[(AsrSession + event_rx)]
-
-    CreateSession1 --> Session4[(AsrSession + event_rx)]
-```
+See [configuration precedence](configuration.md#default-value-resolution) for
+provider credentials and [local recognition](#sherpa-onnx-architecture) for
+streaming, voice activity detection and punctuation.
 
 ## ElevenLabs WebSocket ASR
 
@@ -305,9 +249,10 @@ Punctuation is applied during `commit_and_await_final` — the final accumulated
 
 4. **Provide model download** — upload the ONNX model files and update `download_url`.
 
-### For a new cloud ASR provider:
+### For a new cloud ASR provider
 
-1. Implement `AsrEngine` and `AsrSession` traits
-2. Add provider detection in `lib.rs` `start_recording`
-3. Add config fields to `AppConfig` in `config.rs`
-4. Register the model in the repository-root `registry.json` with `engine: "<your-engine>"`
+1. Implement `AsrEngine` and `AsrSession` under `src-tauri/src/asr/`.
+2. Define the provider, credential fields and model entry in `registry.json`.
+3. Dispatch the engine in `asr/mod.rs` through `create_engine_session`.
+   Use [resolved model settings](configuration.md#default-value-resolution).
+4. Verify the model test and recording paths, including finalization and error handling.
