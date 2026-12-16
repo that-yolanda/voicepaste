@@ -419,13 +419,31 @@ export async function cancelModelTest(testId: string): Promise<void> {
  * model; `null` clears it, once the model accepts "off". Only the backend
  * records steps, and it refuses for a model with a manual tier.
  */
+export interface ReasoningStepContext {
+  /** Normalized base address the detection request was sent to. */
+  baseUrl?: string;
+  /** Stored automatic step seen when the detection request began. */
+  expected?: AutoReasoningStep;
+  /** Lifecycle token of the entry the detection request was started for. */
+  revision?: number;
+}
+
 export async function recordAutoReasoningStep(
   providerId: string,
   entryId: string,
   modelId: string | null,
   step: AutoReasoningStep | null,
+  context?: ReasoningStepContext,
 ): Promise<boolean> {
-  return invoke("record_auto_reasoning_step", { providerId, entryId, modelId, step });
+  return invoke("record_auto_reasoning_step", {
+    providerId,
+    entryId,
+    modelId,
+    step,
+    baseUrl: context?.baseUrl ?? null,
+    expected: context?.expected ?? null,
+    revision: context?.revision ?? null,
+  });
 }
 
 export async function listLlmModels(providerId: string): Promise<{ data: RemoteModel[] }> {
@@ -454,6 +472,10 @@ export function onModelDownloadProgress(listener: (p: ModelDownloadProgress) => 
 
 export async function deleteModel(modelId: string): Promise<void> {
   return invoke("delete_model", { modelId });
+}
+
+export async function deleteLocalAsrModel(providerId: string, modelId: string): Promise<void> {
+  return invoke("delete_local_asr_model", { providerId, modelId });
 }
 
 // ---- Hotword management ----

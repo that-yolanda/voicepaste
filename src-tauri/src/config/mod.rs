@@ -34,7 +34,9 @@ pub(crate) use providers::json_object;
 #[cfg(test)]
 pub use providers::CapabilityConfig;
 pub use providers::{ActiveConfig, ModelEntry, ModelRef, ProviderConfig};
-pub use resolve::{credentials as provider_credentials, resolve, resolve_active, ResolvedModel};
+#[cfg(test)]
+pub(crate) use resolve::resolve;
+pub use resolve::{credentials as provider_credentials, resolve_active, ResolvedModel};
 
 /// The `config_version` this build reads and writes.
 ///

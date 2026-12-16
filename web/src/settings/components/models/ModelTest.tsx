@@ -31,6 +31,8 @@ export function useModelTest(
   target: ModelTestTarget | undefined,
   /** Receives the reasoning step of each successful request that names one. */
   onReasoningStep?: (step: string) => void,
+  /** Called when a test request actually starts, before its result is awaited. */
+  onRequestStart?: () => void,
 ) {
   const { t } = useTranslation();
   const [testing, setTesting] = useState(false);
@@ -69,6 +71,7 @@ export function useModelTest(
     if (!target || target.disabled || active.current) return undefined;
     const sent = { id: crypto.randomUUID(), signature: signature() };
     active.current = sent;
+    onRequestStart?.();
     setTesting(true);
     try {
       const result = await testModel(

@@ -175,6 +175,7 @@ pub async fn get_settings_data(state: State<'_, AppState>) -> Result<serde_json:
             "version": version,
             "platform": std::env::consts::OS,
             "hotkeyIssues": crate::hotkey::compile_bindings(&config.app, &state.config_manager.load_prompts()).1,
+            "modelRevisions": state.config_manager.model_revisions(),
             "theme": {
                 "preference": theme_preference.clone(),
                 "resolved": resolve_theme(&theme_preference),
@@ -820,6 +821,20 @@ pub async fn delete_model(
     Ok(serde_json::json!({ "ok": true }))
 }
 
+/// Delete one downloaded offline ASR model and its config entry and selection
+/// together, so the files, `config.yaml` and the in-memory cache cannot disagree.
+#[tauri::command]
+pub async fn delete_local_asr_model(
+    state: State<'_, AppState>,
+    provider_id: String,
+    model_id: String,
+) -> Result<serde_json::Value, AppError> {
+    state
+        .config_manager
+        .delete_local_asr_model(&provider_id, &model_id)?;
+    Ok(serde_json::json!({ "ok": true }))
+}
+
 /// The language models a provider offers, read with the address and the key
 /// polishing uses.
 #[tauri::command]
@@ -862,30 +877,22 @@ pub async fn list_asr_models(
         model::CapabilityKind::Asr,
     )?;
     let url = credentials.url();
+    // What the selection was when the listing was requested. A listing that
+    // arrives after an address, request model or entry changed speaks only for
+    // the selection it was requested for.
+    let snapshot = state.config_manager.asr_selection_snapshot(&provider_id)?;
     let catalog = crate::asr::openrouter::list_stt_models(&url, credentials.api_key()).await?;
     let mut result = crate::asr::openrouter::catalog_entries(&catalog);
     // The model in use is gone from the catalog its own address serves: its
     // selection is cleared in the same breath. Nothing is selected instead.
-    if let Some(selected) = config
-        .selection(model::CapabilityKind::Asr)
-        .filter(|selected| selected.provider == provider_id)
-    {
-        let model =
-            crate::config::resolve(&config, &registry, model::CapabilityKind::Asr, selected);
-        if let Ok(model) = model {
-            let same_catalog = model
-                .credential("url")
-                .is_some_and(|model_url| model_url.trim() == url);
-            if same_catalog
-                && crate::asr::openrouter::catalog_excludes_model(&catalog, model.request_model())
-            {
-                result["selectionCleared"] = serde_json::json!(state
-                    .config_manager
-                    .clear_selection_if(model::CapabilityKind::Asr, |current| {
-                        current.selection(model::CapabilityKind::Asr)
-                            == config.selection(model::CapabilityKind::Asr)
-                    })?);
-            }
+    if let Some(snapshot) = snapshot {
+        let excluded =
+            crate::asr::openrouter::catalog_excludes_model(&catalog, snapshot.request_model());
+        if state
+            .config_manager
+            .clear_openrouter_selection_if_unchanged(&snapshot, excluded)?
+        {
+            result["selectionCleared"] = serde_json::json!(true);
         }
     }
     Ok(result)
@@ -896,16 +903,29 @@ pub async fn list_asr_models(
 /// "off". Nothing happens for a model with a manual tier, one that asks for
 /// another request string than `model_id` (as stored), or an unknown provider.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn record_auto_reasoning_step(
     state: State<'_, AppState>,
     provider_id: String,
     entry_id: String,
     model_id: Option<String>,
+    base_url: Option<String>,
+    expected: Option<AutoReasoningStep>,
+    revision: Option<u64>,
     step: Option<AutoReasoningStep>,
 ) -> Result<bool, AppError> {
-    state
-        .config_manager
-        .record_detected_step(&provider_id, &entry_id, model_id.as_deref(), step)
+    let Some(base_url) = base_url else {
+        return Ok(false);
+    };
+    state.config_manager.record_detected_step_at(
+        &provider_id,
+        &entry_id,
+        model_id.as_deref(),
+        &base_url,
+        expected,
+        revision,
+        step,
+    )
 }
 
 /// Resolve the resource directory, where the bundled registry is read from.

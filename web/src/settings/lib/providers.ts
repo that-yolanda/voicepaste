@@ -145,6 +145,38 @@ export function credentialDefault(
   return typeof field?.default === "string" ? field.default : "";
 }
 
+/**
+ * The base address a capability is called at, normalized the way the backend
+ * spells it for requests: surrounding space and trailing slashes removed, a
+ * blank stored value replaced by the catalog default.
+ */
+export function capabilityUrl(
+  config: Rec,
+  provider: RegistryProvider,
+  capability: CapabilityKind,
+): string {
+  const scope = credentialScopeOf(provider, capability, "url");
+  if (!scope) return "";
+  const stored = credentialValues(config, provider.id, scope).url;
+  const value =
+    typeof stored === "string" && stored.trim() !== ""
+      ? stored
+      : credentialDefault(provider, scope, "url");
+  return value.trim().replace(/\/+$/, "");
+}
+
+/** The lifecycle token of one model entry, from the runtime settings data. */
+export function modelRevision(
+  runtime: unknown,
+  capability: CapabilityKind,
+  providerId: string,
+  entryId: string,
+): number | undefined {
+  const revisions = asRecord(asRecord(runtime).modelRevisions);
+  const value = revisions[`${capability}:${providerId}:${entryId}`];
+  return typeof value === "number" ? value : undefined;
+}
+
 /* ======================================================================
    ASR models
    ====================================================================== */
@@ -543,6 +575,76 @@ export function withModelEntry(
   if (index === -1) models.push(cleaned);
   else models[index] = cleaned;
   block.models = models;
+  return next;
+}
+
+const LLM_PARAM_KEYS = ["reasoning_effort", "temperature", "max_tokens", "top_p"] as const;
+
+/**
+ * Update one saved LLM model entry with only the fields the dialog edits,
+ * leaving parameters this build does not know, and an explicit empty params
+ * object, as they were.
+ */
+export function withLlmEntryEdit(config: Rec, providerId: string, entry: LlmModelEntry): Rec {
+  const next = cloneConfig(config);
+  const provider = ensureProvider(next, providerId);
+  const block = ensureCapability(provider, "llm");
+  const models = Array.isArray(block.models) ? [...block.models] : [];
+  const index = models.findIndex((raw) => asRecord(raw).id === entry.id);
+  if (index === -1) return withModelEntry(next, providerId, "llm", entry);
+  const raw = asRecord(models[index]);
+  const updated: Rec = { ...raw };
+  const beforeName = typeof raw.name === "string" ? raw.name : undefined;
+  if (entry.name !== beforeName) {
+    if (entry.name !== undefined) updated.name = entry.name;
+    else delete updated.name;
+  }
+  const beforeRequest = typeof raw.request_model === "string" ? raw.request_model : undefined;
+  if (entry.request_model !== beforeRequest) {
+    if (entry.request_model !== undefined) updated.request_model = entry.request_model;
+    else delete updated.request_model;
+  }
+  const rawParams =
+    raw.params && typeof raw.params === "object" && !Array.isArray(raw.params)
+      ? { ...(raw.params as Rec) }
+      : {};
+  // The backend alone records the automatic step; the page never sends it.
+  const hadAutoStep = "auto_reasoning_effort" in rawParams;
+  if (hadAutoStep) delete rawParams.auto_reasoning_effort;
+  const editedParams = asRecord(entry.params);
+  let paramsEdited = false;
+  for (const key of LLM_PARAM_KEYS) {
+    const before = rawParams[key];
+    const after = editedParams[key];
+    if (after !== before) {
+      paramsEdited = true;
+      if (after === undefined) delete rawParams[key];
+      else rawParams[key] = after;
+    }
+  }
+  if (paramsEdited || hadAutoStep) {
+    if (Object.keys(rawParams).length > 0) updated.params = rawParams;
+    else delete updated.params;
+  }
+  models[index] = updated;
+  block.models = models;
+  return next;
+}
+
+/** Clear the request model and all parameters of a saved LLM model entry, keeping its name. */
+export function withLlmEntryReset(config: Rec, providerId: string, modelId: string): Rec {
+  const next = cloneConfig(config);
+  const provider = ensureProvider(next, providerId);
+  const block = ensureCapability(provider, "llm");
+  if (!Array.isArray(block.models)) return next;
+  block.models = block.models.map((raw) => {
+    const rec = asRecord(raw);
+    if (rec.id !== modelId) return raw;
+    const updated: Rec = { ...rec };
+    delete updated.request_model;
+    delete updated.params;
+    return updated;
+  });
   return next;
 }
 

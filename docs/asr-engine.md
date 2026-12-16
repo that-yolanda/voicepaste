@@ -51,9 +51,9 @@ ByteDance's proprietary streaming ASR over WebSocket with a custom binary framin
 
 The connection URL is the provider's base address from
 `providers.bytedance.asr.credentials.url` (or its catalog default) followed by
-the recognition mode in the model entry's `params.url` (catalog default
-`bigmodel_async`; `bigmodel_nostream` selects sentence recognition). A base
-that already ends with a mode is refused.
+the recognition mode in the model entry's `params.recognition_mode` (catalog
+default `bigmodel_async`; `bigmodel_nostream` selects sentence recognition). A
+base that already ends with a mode is refused.
 
 ### Binary Protocol
 

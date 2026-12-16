@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   refresh: vi.fn(),
   replace: vi.fn(),
   deleteModel: vi.fn(),
+  deleteLocalAsrModel: vi.fn(),
   downloadModel: vi.fn(),
   getDownloaded: vi.fn(),
 }));
@@ -26,6 +27,7 @@ vi.mock("@/settings/SettingsProvider", () => ({
 vi.mock("@/settings/bridge", () => ({
   saveConfigObject: mocks.save,
   deleteModel: mocks.deleteModel,
+  deleteLocalAsrModel: mocks.deleteLocalAsrModel,
   downloadModel: mocks.downloadModel,
   getAudioConfigDefaults: vi.fn().mockResolvedValue(null),
   getDownloadedModels: mocks.getDownloaded,
@@ -57,6 +59,25 @@ beforeEach(() => {
   mocks.getDownloaded.mockImplementation(async () => [...mocks.downloaded]);
   mocks.deleteModel.mockImplementation(async () => {
     mocks.downloaded = [];
+  });
+  mocks.deleteLocalAsrModel.mockImplementation(async (providerId: string, modelId: string) => {
+    const providers = { ...(mocks.config.providers as Record<string, unknown>) };
+    const provider = { ...(providers[providerId] as Record<string, unknown>) };
+    const asr = { ...(provider.asr as Record<string, unknown>) };
+    const models = Array.isArray(asr.models)
+      ? (asr.models as Array<Record<string, unknown>>).filter((entry) => entry.id !== modelId)
+      : [];
+    asr.models = models;
+    provider.asr = asr;
+    providers[providerId] = provider;
+    const active = { ...(mocks.config.active as Record<string, unknown>) };
+    if (
+      JSON.stringify(active.asr) === JSON.stringify({ provider: providerId, model_id: modelId })
+    ) {
+      active.asr = null;
+    }
+    mocks.config = { ...mocks.config, providers, active };
+    mocks.downloaded = mocks.downloaded.filter((id) => id !== modelId);
   });
   mocks.refresh.mockResolvedValue(undefined);
   // Whole-config saves as the settings provider runs them: one at a time, and
@@ -92,13 +113,9 @@ test("deleting the active local model clears the default without selecting anoth
       screen.queryByRole("button", { name: `配置 ${localModel.name}` }),
     ).not.toBeInTheDocument(),
   );
-  expect(mocks.deleteModel).toHaveBeenCalledWith(localModel.id);
-  expect(mocks.save).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({
-      providers: { local_asr: { asr: { models: [] } } },
-      active: { asr: null, llm: null },
-    }),
-  );
+  expect(mocks.deleteLocalAsrModel).toHaveBeenCalledWith("local_asr", localModel.id);
+  expect(mocks.deleteModel).not.toHaveBeenCalled();
+  expect(mocks.save).not.toHaveBeenCalled();
   expect(mocks.refresh).toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: /本地语音识别模型/ }));
   expect(asr).toHaveValue("");
@@ -131,7 +148,7 @@ test("deleting the active local model clears the default without selecting anoth
 });
 
 test("a failed local model deletion keeps the current selection", async () => {
-  mocks.deleteModel.mockRejectedValueOnce("Cannot delete the model");
+  mocks.deleteLocalAsrModel.mockRejectedValueOnce("Cannot delete the model");
   render(<ModelServicesPage />);
   const asr = await screen.findByRole("combobox", { name: "语音识别" });
   fireEvent.click(await screen.findByRole("button", { name: /本地语音识别模型/ }));

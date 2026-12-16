@@ -32,6 +32,18 @@ function Harness() {
       <button
         type="button"
         onClick={() =>
+          void replaceConfig((latest) => {
+            const next = { ...latest };
+            delete next.providers;
+            return next;
+          })
+        }
+      >
+        remove providers
+      </button>
+      <button
+        type="button"
+        onClick={() =>
           void replaceConfig((latest) => ({
             ...latest,
             app: { ...(latest.app as Record<string, unknown>), language: "en" },
@@ -147,5 +159,61 @@ describe("whole-config saves", () => {
       app: { theme: "light", language: "en" },
       llm: { provider: "qwen" },
     });
+  });
+
+  it("an earlier refresh cannot put a provider back after a save removed it", async () => {
+    let focused: (value: boolean) => void = () => {};
+    mocks.onWindowFocus.mockImplementation((listener: (value: boolean) => void) => {
+      focused = listener;
+      return () => {};
+    });
+    const oldSnapshot: SettingsData = {
+      parsedConfig: { app: { theme: "light" }, providers: { qwen: { api_key: "old" } } },
+    };
+    let onDisk: ConfigPayload = {
+      app: { theme: "light" },
+      providers: { qwen: { api_key: "old" } },
+    };
+    let call = 0;
+    let releaseRefresh: (data: SettingsData) => void = () => {};
+    mocks.getData.mockImplementation(async () => {
+      call += 1;
+      if (call === 2) {
+        return await new Promise<SettingsData>((resolve) => {
+          releaseRefresh = resolve;
+        });
+      }
+      return { parsedConfig: onDisk };
+    });
+    mocks.saveConfigObject.mockImplementation(async (next: ConfigPayload) => {
+      onDisk = next;
+    });
+    render(
+      <SettingsProvider>
+        <Harness />
+      </SettingsProvider>,
+    );
+    await screen.findByText("light");
+
+    // A focus refresh read the old config and has not answered yet.
+    act(() => focused(true));
+    await waitFor(() => expect(mocks.getData).toHaveBeenCalledTimes(2));
+
+    fireEvent.click(screen.getByText("remove providers"));
+    await waitFor(() =>
+      expect(mocks.saveConfigObject).toHaveBeenCalledWith({ app: { theme: "light" } }),
+    );
+    await waitFor(() => expect(mocks.getData).toHaveBeenCalledTimes(3));
+
+    // The old read answers after the save's own reload completed.
+    await act(async () => releaseRefresh(oldSnapshot));
+    expect(onDisk).toEqual({ app: { theme: "light" } });
+
+    // The next ordinary edit is built from the saved config, not the stale read.
+    fireEvent.click(screen.getByText("save"));
+    await waitFor(() =>
+      expect(mocks.saveConfigObject).toHaveBeenLastCalledWith({ app: { theme: "dark" } }),
+    );
+    expect(mocks.saveConfigObject).toHaveBeenLastCalledWith({ app: { theme: "dark" } });
   });
 });

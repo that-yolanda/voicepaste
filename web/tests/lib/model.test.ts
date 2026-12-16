@@ -193,15 +193,12 @@ describe("Doubao mode-specific controls", () => {
     engine: "openrouter",
     name: "Other",
   };
-  const sentence = { url: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream" };
-  const live = {
-    url: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
-    end_window_size: 800,
-  };
+  const sentence = { recognition_mode: "bigmodel_nostream" };
+  const live = { recognition_mode: "bigmodel_async", end_window_size: 800 };
   it("uses named choices only for Doubao", () => {
-    expect(getFieldMeta("url", "", DOUBAO).type).toBe("select");
+    expect(getFieldMeta("recognition_mode", "", DOUBAO).type).toBe("select");
     expect(getFieldMeta("resource_id", "", DOUBAO).options).toHaveLength(2);
-    expect(getFieldMeta("url", "", OTHER).type).toBe("text");
+    expect(getFieldMeta("recognition_mode", "", OTHER).type).toBe("text");
   });
   it("shows language only for sentence recognition and refinement only for live recognition", () => {
     expect(isModelFieldVisible(DOUBAO, "language", sentence)).toBe(true);
@@ -210,6 +207,7 @@ describe("Doubao mode-specific controls", () => {
     expect(isModelFieldVisible(DOUBAO, "enable_nonstream", live)).toBe(true);
     expect(isModelFieldVisible(DOUBAO, "vad_segment_duration", live)).toBe(false);
     expect(isModelFieldVisible(DOUBAO, "result_type", live)).toBe(false);
+    expect(isModelFieldVisible(DOUBAO, "url", live)).toBe(false);
     expect(isModelFieldVisible(DOUBAO, "ssd_version", live)).toBe(false);
   });
 });

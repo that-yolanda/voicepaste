@@ -292,20 +292,14 @@ export const FIELD_META: Record<string, FieldMeta> = {
 };
 
 const DOUBAO_FIELDS: Record<string, Partial<FieldMeta>> = {
-  url: {
+  recognition_mode: {
     label: "field.doubao.mode",
     type: "select",
     group: "basic",
     tooltip: "field.doubao.mode.tooltip",
     options: [
-      {
-        value: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream",
-        label: "field.doubao.mode.sentence",
-      },
-      {
-        value: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
-        label: "field.doubao.mode.realtime",
-      },
+      { value: "bigmodel_nostream", label: "field.doubao.mode.sentence" },
+      { value: "bigmodel_async", label: "field.doubao.mode.realtime" },
     ],
   },
   resource_id: {
@@ -559,6 +553,7 @@ export function isModelFieldVisible(
   if (engine === "volcengine") {
     if (
       [
+        "url",
         "result_type",
         "model_name",
         "model_version",
@@ -568,7 +563,7 @@ export function isModelFieldVisible(
       ].includes(key)
     )
       return false;
-    const sentence = String(config.url ?? "").endsWith("/bigmodel_nostream");
+    const sentence = config.recognition_mode === "bigmodel_nostream";
     if (key === "language") return sentence;
     if (["enable_nonstream", "enable_accelerate_text"].includes(key)) return !sentence;
     if (key === "accelerate_score") return !sentence && config.enable_accelerate_text === true;

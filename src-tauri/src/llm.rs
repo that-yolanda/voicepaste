@@ -858,6 +858,15 @@ pub(crate) async fn call_llm(
     let started = Instant::now();
     let budget = purpose.budget();
     let resolved = resolve_endpoint(config, catalog)?;
+    // The entry's lifecycle token when the call begins: if the user removes
+    // it and adds another with the same settings while the request is in
+    // flight, the reply must not record its step on the new entry.
+    let revision = match &purpose {
+        LlmPurpose::Polish { persist_to } => {
+            persist_to.model_revision(CapabilityKind::Llm, &resolved.provider, &resolved.entry_id)
+        }
+        LlmPurpose::Test => None,
+    };
     let params = Some(&resolved.params);
 
     // Which steps this call may try, where to start, and whether the tier is
@@ -903,10 +912,10 @@ pub(crate) async fn call_llm(
                 .await
             {
                 Ok(Ok(text)) => {
-                    if let (true, LlmPurpose::Polish { persist_to }) =
-                        (automatic && at > 0, &purpose)
+                    if let (true, LlmPurpose::Polish { persist_to }, Some(revision)) =
+                        (automatic && at > 0, &purpose, revision)
                     {
-                        record_auto_reasoning(persist_to, &resolved, saved, step);
+                        record_auto_reasoning(persist_to, &resolved, saved, revision, step);
                     }
                     return Ok(LlmReply {
                         text,
@@ -992,17 +1001,19 @@ fn record_auto_reasoning(
     persist_to: &ConfigManager,
     resolved: &ResolvedLlm,
     expected: Option<AutoReasoningStep>,
+    revision: u64,
     step: ReasoningStep,
 ) {
     let Some(settled) = step.auto_step() else {
         return;
     };
-    match persist_to.remember_auto_reasoning(
+    match persist_to.remember_auto_reasoning_at(
         &resolved.provider,
         &resolved.entry_id,
         resolved.request_model.as_deref(),
         &resolved.base_url,
         expected,
+        revision,
         settled,
     ) {
         Ok(true) => crate::log_rec!(
@@ -2549,6 +2560,91 @@ mod tests {
                     json!({ "enable_thinking": true, "reasoning_effort": "low" }),
                     json!({ "enable_thinking": true, "reasoning_effort": "low" }),
                 ]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_reply_for_a_model_removed_and_readded_meanwhile_records_nothing() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let release = std::sync::Arc::new(tokio::sync::Notify::new());
+            let server_release = release.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut seen = Vec::new();
+                loop {
+                    let mut chunk = [0u8; 4096];
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "request ended before its headers");
+                    seen.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&seen[..end]).to_lowercase();
+                        let length = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if seen.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                ready_tx.send(()).unwrap();
+                server_release.notified().await;
+                let body = serde_json::json!({
+                    "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+            let config = with_llm_credentials(
+                with_params(
+                    fixtures::selected("qwen", CapabilityKind::Llm, "test-model"),
+                    "qwen",
+                    CapabilityKind::Llm,
+                    "test-model",
+                    serde_json::to_value(with_saved_step(AutoReasoningStep::Low)).unwrap(),
+                ),
+                "qwen",
+                serde_json::json!({"url": format!("http://{addr}/v1"), "api_key": "a-key"}),
+            );
+            let (_data, _resources, manager) = manager_with(&fixtures::to_yaml(&config));
+            let original = manager.load_config().unwrap();
+            let (outcome, ()) = tokio::join!(polish(&manager), async {
+                ready_rx.await.unwrap();
+                // The user removes the model and adds one with the same id and
+                // settings while the old request is still waiting for its reply.
+                let mut removed = original.clone();
+                removed
+                    .providers
+                    .get_mut("qwen")
+                    .unwrap()
+                    .llm
+                    .as_mut()
+                    .unwrap()
+                    .models = Some(vec![]);
+                manager
+                    .save_config(&serde_norway::to_value(&removed).unwrap())
+                    .unwrap();
+                manager
+                    .save_config(&serde_norway::to_value(&original).unwrap())
+                    .unwrap();
+                release.notify_one();
+            });
+            server.await.unwrap();
+            assert!(matches!(outcome, PolishOutcome::Polished(text) if text == "ok"));
+            assert_eq!(
+                stored_auto_step(&manager),
+                None,
+                "the old request's step must not land on the new entry"
             );
         }
 

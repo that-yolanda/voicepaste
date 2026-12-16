@@ -7,6 +7,7 @@ import {
   allVisibleLlmModels,
   asrModelViews,
   asrRequestModel,
+  capabilityUrl,
   catalogAutoStep,
   catalogProviders,
   credentialDefault,
@@ -16,6 +17,7 @@ import {
   customModelId,
   isModelActive,
   llmModelViews,
+  modelRevision,
   openRouterAsrModel,
   selectableAsrModels,
   toModelEntry,
@@ -26,6 +28,8 @@ import {
   withAddedModel,
   withAddedProvider,
   withCredential,
+  withLlmEntryEdit,
+  withLlmEntryReset,
   withModelEntry,
   withModelParams,
   withModelRequestModel,
@@ -639,4 +643,124 @@ test("customModelId mirrors the backend's slug sanitizing", () => {
   expect(customModelId("openai/whisper-large-v3")).toBe("openrouter-openai-whisper-large-v3");
   expect(customModelId(" Qwen/Qwen3-ASR:free ")).toBe("openrouter-qwen-qwen3-asr-free");
   expect(customModelId("--A_B--")).toBe("openrouter-a-b");
+});
+
+describe("credential URL and model revision helpers", () => {
+  test("capabilityUrl normalizes the base address like the backend request URL", () => {
+    const base = {
+      providers: {
+        bytedance: {
+          llm: { credentials: { url: " https://relay.example/v1/ ", api_key: "k" } },
+        },
+        qwen: { credentials: { api_key: "k" } },
+        openrouter: { credentials: { url: "https://openrouter.ai/api/v1/" } },
+      },
+    };
+    expect(capabilityUrl(base, PROVIDERS[0], "llm")).toBe("https://relay.example/v1");
+    expect(capabilityUrl({}, PROVIDERS[0], "llm")).toBe("https://ark.cn-beijing.volces.com/api/v3");
+    // A blank stored value falls back to the catalog default.
+    expect(capabilityUrl(base, PROVIDERS[1], "llm")).toBe(
+      "https://maas.qianwenaiapi.com/compatible-mode/v1",
+    );
+    expect(capabilityUrl(base, PROVIDERS[4], "asr")).toBe("https://openrouter.ai/api/v1");
+    expect(capabilityUrl(base, PROVIDERS[3], "asr")).toBe("");
+  });
+
+  test("modelRevision reads the token of one entry from runtime data", () => {
+    const runtime = { modelRevisions: { "llm:bytedance:chosen": 4, "asr:qwen:m": "7" } };
+    expect(modelRevision(runtime, "llm", "bytedance", "chosen")).toBe(4);
+    expect(modelRevision(runtime, "asr", "qwen", "m")).toBeUndefined();
+    expect(modelRevision(runtime, "llm", "bytedance", "missing")).toBeUndefined();
+    expect(modelRevision(undefined, "llm", "bytedance", "chosen")).toBeUndefined();
+  });
+});
+
+describe("editing saved LLM entries without dropping private parameters", () => {
+  const base = {
+    providers: {
+      qwen: {
+        credentials: { api_key: "k" },
+        llm: {
+          models: [
+            {
+              id: "m1",
+              name: "Old name",
+              request_model: "vendor/old",
+              extra_entry_field: "kept",
+              params: {
+                temperature: 0.2,
+                unknown_option: true,
+                auto_reasoning_effort: "low",
+              },
+            },
+          ],
+        },
+      },
+    },
+  };
+
+  test("a rename keeps unknown params and drops only the backend-owned step", () => {
+    const view = llmModelViews(base, "qwen", [])[0];
+    expect(view.params).toEqual({ temperature: 0.2 });
+    expect(view.autoReasoningStep).toBe("low");
+    const next = withLlmEntryEdit(base, "qwen", { ...toModelEntry(view), name: "New name" });
+    expect(rec(rec(rec(rec(next.providers).qwen).llm).models as Rec[])[0]).toEqual({
+      id: "m1",
+      name: "New name",
+      request_model: "vendor/old",
+      extra_entry_field: "kept",
+      params: { temperature: 0.2, unknown_option: true },
+    });
+  });
+
+  test("an explicit empty params map survives a rename", () => {
+    const empty = {
+      providers: { qwen: { llm: { models: [{ id: "m1", params: {} }] } } },
+    };
+    const view = llmModelViews(empty, "qwen", [])[0];
+    expect(view.params).toBeUndefined();
+    const next = withLlmEntryEdit(empty, "qwen", { ...toModelEntry(view), name: "Renamed" });
+    const entry = rec(rec(rec(rec(next.providers).qwen).llm).models as Rec[])[0];
+    expect(entry).toEqual({ id: "m1", name: "Renamed", params: {} });
+    expect(Object.hasOwn(entry, "params")).toBe(true);
+  });
+
+  test("changing a known parameter still keeps unknown ones", () => {
+    const view = llmModelViews(base, "qwen", [])[0];
+    const next = withLlmEntryEdit(base, "qwen", {
+      ...toModelEntry(view),
+      params: { ...view.params, temperature: 0.6 },
+    });
+    const entry = rec(rec(rec(rec(next.providers).qwen).llm).models as Rec[])[0];
+    expect(rec(entry.params)).toEqual({ temperature: 0.6, unknown_option: true });
+  });
+
+  test("reset clears request_model and params but keeps the name", () => {
+    const next = withLlmEntryReset(base, "qwen", "m1");
+    const entry = rec(rec(rec(rec(next.providers).qwen).llm).models as Rec[])[0];
+    expect(entry).toEqual({ id: "m1", name: "Old name", extra_entry_field: "kept" });
+    expect(Object.hasOwn(entry, "params")).toBe(false);
+    expect(Object.hasOwn(entry, "request_model")).toBe(false);
+  });
+
+  test("an LLM custom id that names an ASR catalog entry has no LLM preset", () => {
+    const config = {
+      providers: { qwen: { llm: { models: [{ id: "qwen-asr-streaming" }] } } },
+    };
+    const presets: RegistryModel[] = [
+      {
+        id: "qwen-asr-streaming",
+        provider: "qwen",
+        type: "online",
+        category: "asr",
+        engine: "qwen-asr",
+        name: "ASR",
+        default_config: { language_hints: [] },
+      },
+    ];
+    const view = llmModelViews(config, "qwen", presets)[0];
+    expect(view.id).toBe("qwen-asr-streaming");
+    expect(view.preset).toBeUndefined();
+    expect(viewRequestId(view)).toBe("qwen-asr-streaming");
+  });
 });

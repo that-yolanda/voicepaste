@@ -22,7 +22,8 @@ use serde_json::{Map, Value as Json};
 
 use crate::errors::{AppError, AppErrorCode};
 use crate::model::{
-    CapabilityKind, CredentialScope, ModelEntry as CatalogEntry, ModelRegistry, ProviderEntry,
+    CapabilityKind, CredentialScope, ModelCategory, ModelEntry as CatalogEntry, ModelRegistry,
+    ProviderEntry,
 };
 
 use super::providers::json_object;
@@ -102,8 +103,14 @@ pub fn resolve<'a>(
     let entry = config
         .selected_entry(capability, selection)
         .ok_or_else(|| missing(&selection.model_id, capability))?;
-    // A recognition model is defined by the catalog; a polishing model by its entry.
-    let catalog_entry = catalog.model(&selection.model_id);
+    // A recognition model is defined by the catalog; a polishing model by its
+    // entry. The catalog entry is only this provider's model of this capability:
+    // an id shared by another provider or serving another purpose is not one.
+    let category = match capability {
+        CapabilityKind::Asr => ModelCategory::Asr,
+        CapabilityKind::Llm => ModelCategory::Llm,
+    };
+    let catalog_entry = catalog.model_for(&selection.provider, category, &selection.model_id);
     if capability == CapabilityKind::Asr && catalog_entry.is_none() {
         return Err(missing(&selection.model_id, capability));
     }

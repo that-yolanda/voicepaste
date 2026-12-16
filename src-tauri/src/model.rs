@@ -302,6 +302,21 @@ impl ModelRegistry {
     pub fn model(&self, id: &str) -> Option<&ModelEntry> {
         self.models.iter().find(|model| model.id == id)
     }
+
+    /// The catalog entry of `id` when it belongs to `provider` and serves
+    /// `category`. A model's id alone does not say what it is or whose it is.
+    pub fn model_for(
+        &self,
+        provider: &str,
+        category: ModelCategory,
+        id: &str,
+    ) -> Option<&ModelEntry> {
+        self.models.iter().find(|model| {
+            model.id == id
+                && model.provider.as_deref() == Some(provider)
+                && model.category == category
+        })
+    }
 }
 
 fn read_registry_file(path: &Path) -> Option<ModelRegistry> {
@@ -578,6 +593,68 @@ pub fn delete_model(data_dir: &Path, model_id: &str) -> Result<(), AppError> {
         })?;
     }
     Ok(())
+}
+
+/// A model directory moved aside inside the models directory, waiting for the
+/// config change that removes it. Same directory, so the rename is atomic on
+/// current filesystems, and the model is still recoverable until committed.
+pub(crate) struct StagedModelDeletion {
+    live: PathBuf,
+    staging: PathBuf,
+}
+
+impl StagedModelDeletion {
+    /// The hidden directory a model's files are moved to while its entry is
+    /// being removed from the config.
+    pub(crate) fn staging_path(data_dir: &Path, model_id: &str) -> PathBuf {
+        models_dir(data_dir).join(format!(".deleting-{model_id}"))
+    }
+
+    /// Move the model's files aside. A leftover staging directory from an
+    /// interrupted attempt is reused; one next to a fresh download is dropped.
+    pub(crate) fn stage(data_dir: &Path, model_id: &str) -> Result<Self, AppError> {
+        let live = models_dir(data_dir).join(model_id);
+        let staging = Self::staging_path(data_dir, model_id);
+        if live.exists() {
+            if staging.exists() {
+                fs::remove_dir_all(&staging).map_err(|error| {
+                    AppError::new(AppErrorCode::ModelDeleteFailed).with_detail(error.to_string())
+                })?;
+            }
+            fs::create_dir_all(models_dir(data_dir)).map_err(|error| {
+                AppError::new(AppErrorCode::ModelDeleteFailed).with_detail(error.to_string())
+            })?;
+            fs::rename(&live, &staging).map_err(|error| {
+                AppError::new(AppErrorCode::ModelDeleteFailed).with_detail(error.to_string())
+            })?;
+        }
+        Ok(Self { live, staging })
+    }
+
+    /// Put the files back as they were when the config could not be saved.
+    pub(crate) fn restore(self) -> Result<(), AppError> {
+        if self.staging.exists() && !self.live.exists() {
+            if let Some(parent) = self.live.parent() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    AppError::new(AppErrorCode::ModelDeleteFailed).with_detail(error.to_string())
+                })?;
+            }
+            fs::rename(&self.staging, &self.live).map_err(|error| {
+                AppError::new(AppErrorCode::ModelDeleteFailed).with_detail(error.to_string())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The config no longer names the model: drop its files.
+    pub(crate) fn finish(self) -> Result<(), AppError> {
+        if self.staging.exists() {
+            fs::remove_dir_all(&self.staging).map_err(|error| {
+                AppError::new(AppErrorCode::ModelDeleteFailed).with_detail(error.to_string())
+            })?;
+        }
+        Ok(())
+    }
 }
 
 /// Resolve the model directory path for a given model ID.

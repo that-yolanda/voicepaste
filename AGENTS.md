@@ -40,7 +40,7 @@ Read the relevant sections before changing a subsystem.
 - Resolve warnings, remove unused code and debug output, and avoid suppressing unused-code warnings in production.
 - Keep credentials, signing keys, local configuration, recordings and user data out of commits.
   Use sanitized examples and preserve existing user data during upgrades.
-- Maintain built-in models in `registry.json`. Store user-added ASR models in `config.yaml` under `audio.custom_models`.
+- Maintain built-in models in `registry.json`. Store user-added ASR models in `config.yaml` under `providers.<id>.asr.models`.
 - Use [project logging macros](docs/development.md#logging-conventions). Limit transcript previews to truncated DEBUG output.
 - Return `AppError` codes and parameters from commands and overlay errors. Never log `detail` or save it in history.
 - Keep [localized messages](docs/frontend-ipc.md#errors-and-localization) in sync across both locales

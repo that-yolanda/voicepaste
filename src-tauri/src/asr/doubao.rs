@@ -24,6 +24,10 @@ use crate::errors::{AppError, AppErrorCode};
 pub struct DoubaoStreamingConfig {
     #[serde(default = "default_doubao_url")]
     pub url: String,
+    /// Which recognition mode the model asks for: "bigmodel_async" (live) or
+    /// "bigmodel_nostream" (sentence). Kept apart from the provider's base URL.
+    #[serde(default = "default_recognition_mode")]
+    pub recognition_mode: String,
     /// Doubao console auth mode: "legacy" = App ID + Access Token,
     /// "v2" = single API Key (new Volcengine console). Defaults to legacy.
     #[serde(default = "default_auth_mode")]
@@ -168,6 +172,9 @@ fn default_result_type() -> String {
 fn default_doubao_url() -> String {
     "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async".to_string()
 }
+fn default_recognition_mode() -> String {
+    "bigmodel_async".to_string()
+}
 fn default_doubao_resource_id() -> String {
     "volc.seedasr.sauc.duration".to_string()
 }
@@ -203,16 +210,24 @@ impl DoubaoStreamingConfig {
     /// the provider's credentials.
     ///
     /// The provider's address is a base. Which of the two recognition modes is
-    /// asked for is the last path segment of the entry's own address, so a
-    /// model entry, or the catalog, names a mode and the provider names the
-    /// host.
+    /// asked for is the entry's own `recognition_mode` parameter, so a model
+    /// entry, or the catalog, names a mode and the provider names the host.
     pub(crate) fn settings(model: &ResolvedModel) -> Result<Self, AppError> {
-        let mode = model
+        let requested = model
             .params()
-            .get("url")
+            .get("recognition_mode")
             .and_then(Value::as_str)
-            .filter(|url| url.trim_end_matches('/').ends_with("/bigmodel_nostream"))
-            .map_or("bigmodel_async", |_| "bigmodel_nostream");
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty())
+            .unwrap_or("bigmodel_async");
+        let mode = match requested {
+            "bigmodel_async" => "bigmodel_async",
+            "bigmodel_nostream" => "bigmodel_nostream",
+            _ => {
+                return Err(AppError::new(AppErrorCode::AsrConfigFieldInvalid)
+                    .with_param("field", "recognition_mode"))
+            }
+        };
         // An address that already names a mode would be asked for as
         // `<mode>/<mode>`.
         let base = model.credential("url").unwrap_or_default().trim();
@@ -230,6 +245,7 @@ impl DoubaoStreamingConfig {
                 "url".into(),
                 json!(format!("{}/{}", base.trim_end_matches('/'), mode)),
             );
+            target.insert("recognition_mode".into(), json!(mode));
         }
         serde_json::from_value(merged).map_err(|_| AppError::new(AppErrorCode::AsrConfigInvalid))
     }
@@ -301,6 +317,7 @@ impl Default for DoubaoStreamingConfig {
     fn default() -> Self {
         Self {
             url: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async".to_string(),
+            recognition_mode: "bigmodel_async".to_string(),
             auth_mode: "legacy".to_string(),
             app_id: String::new(),
             access_token: String::new(),

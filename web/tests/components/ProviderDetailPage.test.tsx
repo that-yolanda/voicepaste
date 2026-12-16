@@ -13,12 +13,14 @@ const rec = (value: unknown): Rec =>
 
 const mocks = vi.hoisted(() => ({
   config: {} as Record<string, unknown>,
+  runtime: {} as Record<string, unknown>,
   save: vi.fn(),
   refresh: vi.fn(),
   replace: vi.fn(),
   listModels: vi.fn(),
   listAsrModels: vi.fn(),
   deleteModel: vi.fn(),
+  deleteLocalAsrModel: vi.fn(),
   downloadModel: vi.fn(),
   registryChange: vi.fn(),
   testModel: vi.fn(),
@@ -30,7 +32,7 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("@/settings/SettingsProvider", () => ({
   useSettings: () => ({
-    settings: { parsedConfig: mocks.config },
+    settings: { parsedConfig: mocks.config, runtime: mocks.runtime },
     refresh: mocks.refresh,
     replaceConfig: mocks.replace,
   }),
@@ -39,6 +41,7 @@ vi.mock("@/settings/bridge", () => ({
   saveConfigObject: mocks.save,
   openExternalUrl: mocks.openExternal,
   deleteModel: mocks.deleteModel,
+  deleteLocalAsrModel: mocks.deleteLocalAsrModel,
   downloadModel: mocks.downloadModel,
   listLlmModels: mocks.listModels,
   listAsrModels: mocks.listAsrModels,
@@ -89,6 +92,7 @@ beforeEach(() => {
   mocks.downloadedChange.mockReset().mockResolvedValue(undefined);
   mocks.registryChange.mockReset().mockImplementation(async () => models);
   mocks.deleteModel.mockReset().mockResolvedValue(undefined);
+  mocks.deleteLocalAsrModel.mockReset().mockResolvedValue(undefined);
   mocks.downloadModel.mockReset().mockResolvedValue(undefined);
   mocks.config = {
     config_version: 2,
@@ -119,6 +123,7 @@ beforeEach(() => {
   mocks.testModel.mockReset().mockResolvedValue({ output: "Hello", elapsed_ms: 1000 });
   mocks.cancelTest.mockReset().mockResolvedValue(undefined);
   mocks.recordStep.mockReset().mockResolvedValue(true);
+  mocks.runtime = {};
 });
 afterEach(cleanup);
 
@@ -599,7 +604,7 @@ test("removing a catalog ASR model removes the entry and clears its selection", 
   expect(mocks.deleteModel).not.toHaveBeenCalled();
 });
 
-test("removing a local ASR model deletes its files and then removes the entry", async () => {
+test("removing a local ASR model asks the backend to delete files and entry together", async () => {
   const localModel = models.find(
     (model) => model.provider === "local_asr" && model.category === "asr",
   ) as RegistryModel;
@@ -614,19 +619,20 @@ test("removing a local ASR model deletes its files and then removes the entry", 
   letSavesApply(view, local);
   fireEvent.click(screen.getByRole("button", { name: `配置 ${localModel.name}` }));
   fireEvent.click(screen.getByRole("button", { name: "删除模型文件" }));
-  await waitFor(() => expect(mocks.deleteModel).toHaveBeenCalledWith(localModel.id));
-  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
-  const saved = mocks.save.mock.calls[0][0];
-  expect(rec(rec(rec(saved.providers).local_asr).asr).models).toEqual([]);
-  expect(rec(saved.active)).toEqual({ asr: null, llm: null });
+  await waitFor(() =>
+    expect(mocks.deleteLocalAsrModel).toHaveBeenCalledWith("local_asr", localModel.id),
+  );
+  await waitFor(() => expect(mocks.refresh).toHaveBeenCalled());
+  expect(mocks.deleteModel).not.toHaveBeenCalled();
+  expect(mocks.save).not.toHaveBeenCalled();
   expect(mocks.downloadedChange).toHaveBeenCalled();
 });
 
-test("a failed local model deletion keeps the entry and selection", async () => {
+test("a failed local model deletion leaves the entry and selection to the backend", async () => {
   const localModel = models.find(
     (model) => model.provider === "local_asr" && model.category === "asr",
   ) as RegistryModel;
-  mocks.deleteModel.mockRejectedValueOnce("Cannot delete the model");
+  mocks.deleteLocalAsrModel.mockRejectedValueOnce("Cannot delete the model");
   mocks.config.providers = {
     local_asr: { asr: { models: [{ id: localModel.id }] } },
   };
@@ -638,7 +644,9 @@ test("a failed local model deletion keeps the entry and selection", async () => 
   fireEvent.click(screen.getByRole("button", { name: `配置 ${localModel.name}` }));
   fireEvent.click(screen.getByRole("button", { name: "删除模型文件" }));
   expect(await screen.findByText("Cannot delete the model")).toBeInTheDocument();
+  expect(mocks.deleteLocalAsrModel).toHaveBeenCalledWith("local_asr", localModel.id);
   expect(mocks.save).not.toHaveBeenCalled();
+  expect(mocks.refresh).not.toHaveBeenCalled();
   expect(mocks.downloadedChange).not.toHaveBeenCalled();
 });
 
@@ -710,15 +718,13 @@ test("Doubao recognition mode is a model param; the provider address stays a bas
   expect(screen.getByDisplayValue("wss://example.test/sauc")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: /配置 豆包/ }));
   const mode = screen.getByRole("combobox", { name: "识别方式" });
-  expect(mode).toHaveValue("wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async");
-  fireEvent.change(mode, {
-    target: { value: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream" },
-  });
+  expect(mode).toHaveValue("bigmodel_async");
+  fireEvent.change(mode, { target: { value: "bigmodel_nostream" } });
   await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
   const qwenBlock = rec(rec(rec(mocks.save.mock.calls.at(-1)?.[0].providers).bytedance).asr);
   expect(rec(qwenBlock.credentials).url).toBe("wss://example.test/sauc");
   expect(rec(rec(qwenBlock.models as Rec[])[0]).params).toEqual({
-    url: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream",
+    recognition_mode: "bigmodel_nostream",
   });
   // Sentence recognition shows the language selector and hides live-only refinements.
   expect(screen.getByText("识别语言")).toBeInTheDocument();
@@ -1381,7 +1387,13 @@ test("adding a model finds its reasoning step with one request and stores it", a
   expect(rec(rec(rec(mocks.save.mock.calls[0][0].providers).bytedance).llm).models).toEqual([
     { id: "new-model", name: "New LLM" },
   ]);
-  expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith("bytedance", "new-model", null, "low");
+  expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith(
+    "bytedance",
+    "new-model",
+    null,
+    "low",
+    expect.anything(),
+  );
   expect(mocks.save.mock.invocationCallOrder[0]).toBeLessThan(
     mocks.recordStep.mock.invocationCallOrder[0],
   );
@@ -1460,7 +1472,13 @@ test("a test made in the add dialog is reused instead of detected again", async 
   await waitFor(GONE);
   expect(mocks.testModel).toHaveBeenCalledOnce();
   expect(screen.queryByText("推理检测结果：low")).not.toBeInTheDocument();
-  expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith("bytedance", "new-model", null, "low");
+  expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith(
+    "bytedance",
+    "new-model",
+    null,
+    "low",
+    expect.anything(),
+  );
 });
 
 test("a model added with a manual tier is not detected", async () => {
@@ -1493,7 +1511,13 @@ test.each([
   ]);
   expect(mocks.recordStep).toHaveBeenCalledTimes(recorded ? 1 : 0);
   if (recorded) {
-    expect(mocks.recordStep).toHaveBeenCalledWith("openrouter", "vendor/model", null, recorded);
+    expect(mocks.recordStep).toHaveBeenCalledWith(
+      "openrouter",
+      "vendor/model",
+      null,
+      recorded,
+      expect.anything(),
+    );
     await waitFor(() =>
       expect(reasoningField(within(screen.getByRole("dialog")))).toHaveValue(recorded),
     );
@@ -1523,6 +1547,7 @@ test("an OpenRouter model the catalog says nothing about is detected once it is 
     "vendor/model",
     null,
     null,
+    expect.anything(),
   );
 });
 
@@ -1538,7 +1563,13 @@ test("a test in automatic mode records the step it found without saving", async 
   fireEvent.click(dialog().getByRole("button", { name: "测试" }));
   expect(await screen.findByText("模型请求成功（本次请求：low）")).toBeInTheDocument();
   await waitFor(() => expect(reasoningField(dialog())).toHaveValue("low"));
-  expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith("bytedance", "chosen", null, "low");
+  expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith(
+    "bytedance",
+    "chosen",
+    null,
+    "low",
+    expect.anything(),
+  );
   expect(mocks.save).not.toHaveBeenCalled();
 });
 
@@ -1554,7 +1585,13 @@ test("a test that finds off again clears the recorded step", async () => {
   fireEvent.click(dialog().getByRole("button", { name: "测试" }));
   expect(await screen.findByText("模型请求成功（本次请求：none）")).toBeInTheDocument();
   await waitFor(() =>
-    expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith("bytedance", "chosen", null, null),
+    expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith(
+      "bytedance",
+      "chosen",
+      null,
+      null,
+      expect.anything(),
+    ),
   );
   await waitFor(() => expect(reasoningField(dialog())).toHaveValue("none"));
 });
@@ -1633,6 +1670,7 @@ test("changing the model ID in automatic mode replaces the recorded step", async
     "chosen",
     "other-model",
     "default",
+    expect.anything(),
   );
   await waitFor(() => expect(reasoningField(dialog())).toHaveValue("default"));
 });
@@ -1654,7 +1692,13 @@ test("clearing the request string looks the model's own id up in the catalog", a
     { id: "chosen" },
   ]);
   await waitFor(() =>
-    expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith("openrouter", "chosen", null, "low"),
+    expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith(
+      "openrouter",
+      "chosen",
+      null,
+      "low",
+      expect.anything(),
+    ),
   );
   expect(mocks.testModel).not.toHaveBeenCalled();
 });
@@ -1757,5 +1801,285 @@ test("a catalog answer that arrives after the model was removed stores nothing",
   await settleAnswers();
   expect(mocks.save).toHaveBeenCalledTimes(2);
   expect(rec(rec(rec(mocks.save.mock.calls[1][0].providers).openrouter).llm).models).toEqual([]);
+  expect(mocks.recordStep).not.toHaveBeenCalled();
+});
+
+test("renaming an LLM model keeps parameters the dialog does not edit", async () => {
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view, {
+    temperature: 0.2,
+    unknown_option: "kept",
+    auto_reasoning_effort: "low",
+  });
+  const name = dialog().getByRole("textbox", { name: "显示名称" });
+  fireEvent.change(name, { target: { value: "Renamed" } });
+  fireEvent.blur(name);
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+  expect(rec(rec(rec(mocks.save.mock.calls[0][0].providers).bytedance).llm).models).toEqual([
+    { id: "chosen", name: "Renamed", params: { temperature: 0.2, unknown_option: "kept" } },
+  ]);
+});
+
+test("resetting a saved LLM model clears request model and parameters", async () => {
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view, undefined, bytedance, [
+    {
+      id: "chosen",
+      request_model: "vendor/other",
+      params: { temperature: 0.2, unknown_option: "kept" },
+    },
+  ]);
+  fireEvent.click(dialog().getByRole("button", { name: "恢复默认" }));
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+  expect(rec(rec(rec(mocks.save.mock.calls[0][0].providers).bytedance).llm).models).toEqual([
+    { id: "chosen" },
+  ]);
+});
+
+test("a detection sends the address, initial step and entry revision it started with", async () => {
+  mocks.runtime = { modelRevisions: { "llm:bytedance:chosen": 9 } };
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "low",
+  });
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view, { auto_reasoning_effort: "low" });
+  letBackendRecord(view, bytedance);
+  fireEvent.click(dialog().getByRole("button", { name: "测试" }));
+  expect(await screen.findByText("模型请求成功（本次请求：low）")).toBeInTheDocument();
+  await waitFor(() => expect(mocks.recordStep).toHaveBeenCalledOnce());
+  const call = mocks.recordStep.mock.calls[0];
+  expect(call.slice(0, 4)).toEqual(["bytedance", "chosen", null, "low"]);
+  expect(call[4]).toEqual({
+    baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
+    expected: "low",
+    revision: 9,
+  });
+});
+
+test("a step recorded after one test does not cancel the next one", async () => {
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view);
+  // The first answer is recorded at once. The reload that shows it comes late,
+  // after a second test has begun: the recorded step is nothing a test reads.
+  const reloaded = pendingAnswer<void>();
+  mocks.refresh.mockImplementationOnce(async () => {
+    await reloaded.promise;
+    const providers = { ...rec(mocks.config.providers) };
+    providers.bytedance = {
+      llm: { models: [{ id: "chosen", params: { auto_reasoning_effort: "low" } }] },
+    };
+    mocks.config = { ...mocks.config, providers };
+    view.rerender(detailNode(bytedance));
+  });
+  const second = pendingAnswer<{ output: string; elapsed_ms: number; reasoning_step: string }>();
+  mocks.testModel.mockResolvedValueOnce({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "low",
+  });
+  mocks.testModel.mockReturnValueOnce(second.promise);
+
+  fireEvent.click(dialog().getByRole("button", { name: "测试" }));
+  await waitFor(() => expect(mocks.recordStep).toHaveBeenCalledOnce());
+  fireEvent.click(dialog().getByRole("button", { name: "测试" }));
+  expect(mocks.testModel).toHaveBeenCalledTimes(2);
+
+  reloaded.answer();
+  await settleAnswers();
+  expect(mocks.cancelTest).not.toHaveBeenCalled();
+
+  second.answer({ output: "Hello", elapsed_ms: 1000, reasoning_step: "low" });
+  await waitFor(() => expect(mocks.recordStep).toHaveBeenCalledTimes(2));
+});
+
+test("a test still running when the model ID changes records nothing for the new model", async () => {
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "default",
+  });
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view);
+  letBackendRecord(view, bytedance);
+  const running = pendingAnswer<{
+    output: string;
+    elapsed_ms: number;
+    reasoning_step: string;
+  }>();
+  mocks.testModel.mockReturnValueOnce(running.promise);
+  fireEvent.click(dialog().getByRole("button", { name: "测试" }));
+
+  const written = holdNextSave();
+  rebind(dialog, "other-model");
+  running.answer({ output: "Hello", elapsed_ms: 1000, reasoning_step: "low" });
+  await settleAnswers();
+  expect(mocks.recordStep).not.toHaveBeenCalled();
+
+  written();
+  await waitFor(() => expect(mocks.testModel).toHaveBeenCalledTimes(2));
+  await waitFor(() =>
+    expect(mocks.recordStep).toHaveBeenCalledExactlyOnceWith(
+      "bytedance",
+      "chosen",
+      "other-model",
+      "default",
+      expect.anything(),
+    ),
+  );
+});
+
+test("a catalog lookup that does not answer does not hold up adding past ten seconds", async () => {
+  vi.useFakeTimers();
+  try {
+    mocks.listModels.mockImplementation(
+      () =>
+        new Promise(() => {
+          /* never answers */
+        }),
+    );
+    const dialog = openNewLlmModel("new-model", "New LLM", openrouter);
+    fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9_999);
+    });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(rec(rec(rec(mocks.save.mock.calls[0][0].providers).openrouter).llm).models).toEqual([
+      { id: "new-model", name: "New LLM" },
+    ]);
+    expect(mocks.testModel).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("the catalog lookup and the request behind it share the ten seconds", async () => {
+  vi.useFakeTimers();
+  try {
+    mocks.listModels.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          setTimeout(() => resolve({ data: [{ id: "new-model" }] }), 6_000);
+        }),
+    );
+    mocks.testModel.mockImplementation(
+      () =>
+        new Promise(() => {
+          /* never answers */
+        }),
+    );
+    const dialog = openNewLlmModel("new-model", "New LLM", openrouter);
+    fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6_000);
+    });
+    expect(mocks.testModel).toHaveBeenCalledOnce();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_999);
+    });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(rec(rec(rec(mocks.save.mock.calls[0][0].providers).openrouter).llm).models).toEqual([
+      { id: "new-model", name: "New LLM" },
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a tier that could not be saved goes back to the saved one", async () => {
+  const dialog = openSavedLlmModel(detail(bytedance), { reasoning_effort: "low" });
+  mocks.save.mockRejectedValueOnce(new Error("write failed"));
+
+  typeTier(reasoningField(dialog()), "high");
+  expect(reasoningField(dialog())).toHaveValue("high");
+
+  await waitFor(() => expect(reasoningField(dialog())).toHaveValue("low"));
+  expect(dialog().getByRole("button", { name: "手动" })).toHaveAttribute("aria-pressed", "true");
+});
+
+test("a tier still being saved is kept by a later edit of the same model", async () => {
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view);
+  fireEvent.click(dialog().getByRole("button", { name: "手动" }));
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+  const written = holdNextSave();
+
+  typeTier(reasoningField(dialog()), "high");
+  expect(reasoningField(dialog())).toHaveValue("high");
+  expect(dialog().getByRole("button", { name: "手动" })).toHaveAttribute("aria-pressed", "true");
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
+
+  const temperature = dialog().getByRole("spinbutton", { name: "温度" });
+  fireEvent.change(temperature, { target: { value: "0.6" } });
+  fireEvent.blur(temperature);
+
+  written();
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(3));
+  expect(rec(rec(rec(mocks.save.mock.calls[2][0].providers).bytedance).llm).models).toEqual([
+    { id: "chosen", params: { reasoning_effort: "high", temperature: 0.6 } },
+  ]);
+  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledTimes(3));
+  expect(reasoningField(dialog())).toHaveValue("high");
+});
+
+test("a tier chosen again stays while the earlier choice is still being saved", async () => {
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view);
+  fireEvent.click(dialog().getByRole("button", { name: "手动" }));
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+  const [letHighSave, letMaxSave] = [holdNextSave(), holdNextSave()];
+
+  typeTier(reasoningField(dialog()), "high");
+  typeTier(reasoningField(dialog()), "max");
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
+
+  letHighSave();
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(3));
+  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledTimes(2));
+  expect(reasoningField(dialog())).toHaveValue("max");
+
+  letMaxSave();
+  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledTimes(3));
+  expect(reasoningField(dialog())).toHaveValue("max");
+  expect(rec(rec(rec(mocks.save.mock.calls[2][0].providers).bytedance).llm).models).toEqual([
+    { id: "chosen", params: { reasoning_effort: "max" } },
+  ]);
+});
+
+test("a catalog answer for a model the entry no longer asks for is dropped", async () => {
+  const view = detail(openrouter);
+  letSavesApply(view, openrouter);
+  const lookup = pendingAnswer<{ data: unknown }>();
+  mocks.listModels.mockImplementationOnce(() => lookup.promise);
+  const dialog = openSavedLlmModel(view, undefined, openrouter);
+  rebind(dialog, "first-model");
+  await waitFor(() => expect(mocks.listModels).toHaveBeenCalledOnce());
+  rebind(dialog, "second-model");
+  await waitFor(() => expect(mocks.testModel).toHaveBeenCalledOnce());
+
+  lookup.answer({
+    data: [{ id: "first-model", reasoning: { mandatory: true, supported_efforts: ["low"] } }],
+  });
+  await settleAnswers();
+
+  expect(
+    mocks.save.mock.calls.map(([next]) => rec(rec(rec(next.providers).openrouter).llm).models),
+  ).toEqual([
+    [{ id: "chosen", request_model: "first-model" }],
+    [{ id: "chosen", request_model: "second-model" }],
+  ]);
   expect(mocks.recordStep).not.toHaveBeenCalled();
 });

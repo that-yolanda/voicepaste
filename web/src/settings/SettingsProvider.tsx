@@ -62,20 +62,31 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   // it loaded. Two edits made in quick succession would otherwise both be
   // built from the same screen, and the later save would drop the earlier edit.
   const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  // A read that began before a completed save must not put the pre-save
+  // snapshot back into configRef, or the next edit would build on it and
+  // restore what was deleted. Reads also apply in request order.
+  const loadSeqRef = useRef(0);
+  const appliedLoadRef = useRef(0);
+  const saveEpochRef = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const epoch = saveEpochRef.current;
+    const stale = () => seq < appliedLoadRef.current || saveEpochRef.current !== epoch;
     try {
       setError(false);
       const data = await getData();
+      if (stale()) return;
+      appliedLoadRef.current = seq;
       const parsed = (data.parsedConfig || {}) as ConfigPayload;
       setSettings(data);
       setConfig(parsed as ParsedConfig);
       configRef.current = parsed;
     } catch (cause) {
-      setError(true);
+      if (!stale()) setError(true);
       throw cause;
     } finally {
-      setLoading(false);
+      if (!stale()) setLoading(false);
     }
   }, []);
 
@@ -103,6 +114,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     (build: (latest: ConfigPayload) => ConfigPayload) => {
       const pending = saveChainRef.current.then(async () => {
         await saveConfigObject(build(configRef.current ?? {}));
+        saveEpochRef.current += 1;
         await load();
       });
       // A save that failed must not hold back the ones queued behind it.

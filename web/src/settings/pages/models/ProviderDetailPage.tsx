@@ -16,6 +16,7 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { errText } from "@/i18n/errText";
 import {
+  deleteLocalAsrModel,
   deleteModel,
   downloadModel,
   listAsrModels,
@@ -33,6 +34,7 @@ import { renderControl } from "@/settings/components/models/FieldControl";
 import {
   AsrModelConfigModal,
   LlmModelConfigModal,
+  type LlmStepContext,
   ModelAddActions,
 } from "@/settings/components/models/ModelConfigModal";
 import { SegmentedControl } from "@/settings/components/SegmentedControl";
@@ -64,6 +66,7 @@ import {
   asrModelViews,
   asrRequestModel,
   type CredentialScope,
+  capabilityUrl,
   catalogAutoStep,
   credentialDefault,
   credentialFields,
@@ -72,6 +75,7 @@ import {
   llmModelViews,
   localizedProviderFields,
   type ModelSelection,
+  modelRevision,
   openRouterAsrModel,
   toModelEntry,
   viewBaseRequestId,
@@ -79,7 +83,8 @@ import {
   withActiveSelection,
   withAddedModel,
   withCredential,
-  withModelEntry,
+  withLlmEntryEdit,
+  withLlmEntryReset,
   withModelParams,
   withModelRequestModel,
   withoutProvider,
@@ -143,6 +148,8 @@ export function ProviderDetailPage({
     sourceConfig.current = config;
     testConfig.current = config;
   }
+  const liveRef = useRef({ config, settings });
+  liveRef.current = { config, settings };
   const [tab, setTab] = useState<CapabilityKind>(provider.capabilities[0] ?? "asr");
   /** Switch capability tab; a catalog fetched for one tab must not leak into
    * the other tab's picker, so drop it on switch. */
@@ -302,15 +309,15 @@ export function ProviderDetailPage({
       return;
     }
     if (model.type === "offline") {
-      // Delete the downloaded files first: a failed deletion leaves the entry
-      // and the selection as they were.
+      // The backend moves the files aside, removes the entry and selection,
+      // and drops the files only once the config is saved.
       try {
-        await deleteModel(model.id);
+        await deleteLocalAsrModel(provider.id, model.id);
       } catch (error) {
         showToast(errText(error), "error");
         return;
       }
-      await save((latest) => withRemovedModel(latest, provider.id, "asr", model.id));
+      await refresh();
       await onDownloadedChange();
       return;
     }
@@ -328,9 +335,16 @@ export function ProviderDetailPage({
     entryId: string,
     modelId: string | undefined,
     step: AutoReasoningStep | undefined,
+    context?: LlmStepContext,
   ) => {
     try {
-      await recordAutoReasoningStep(provider.id, entryId, modelId ?? null, step ?? null);
+      const current = liveRef.current;
+      const sent = context ?? {
+        baseUrl: capabilityUrl(current.config, provider, "llm"),
+        expected: undefined,
+        revision: modelRevision(current.settings?.runtime, "llm", provider.id, entryId),
+      };
+      await recordAutoReasoningStep(provider.id, entryId, modelId ?? null, step ?? null, sent);
       await refresh();
     } catch (error) {
       showToast(errText(error), "error");
@@ -842,17 +856,39 @@ export function ProviderDetailPage({
           requestDefault={viewBaseRequestId(modelEntry.view)}
           isCustom={!modelEntry.view.preset}
           onClose={() => setModelModal(null)}
-          onRecordStep={(modelId, step) => recordStep(modelEntry.entry.id, modelId, step)}
+          onRecordStep={(modelId, step, context) =>
+            recordStep(modelEntry.entry.id, modelId, step, context)
+          }
+          getRecordContext={(expected) => ({
+            baseUrl: capabilityUrl(liveRef.current.config, provider, "llm"),
+            expected,
+            revision: modelRevision(
+              liveRef.current.settings?.runtime,
+              "llm",
+              provider.id,
+              modelEntry.entry.id,
+            ),
+          })}
           onChange={(entry) => {
             const seq = ++edits.current;
             setPendingEdit({ entry, seq });
-            return save((latest) => withModelEntry(latest, provider.id, "llm", entry)).then(
-              (saved) => {
-                // A later edit may have replaced it; that one is still being saved.
-                setPendingEdit((current) => (current?.seq === seq ? null : current));
-                return saved;
-              },
-            );
+            return save((latest) => withLlmEntryEdit(latest, provider.id, entry)).then((saved) => {
+              // A later edit may have replaced it; that one is still being saved.
+              setPendingEdit((current) => (current?.seq === seq ? null : current));
+              return saved;
+            });
+          }}
+          onReset={() => {
+            const seq = ++edits.current;
+            const entry: LlmModelEntry = { id: modelEntry.entry.id };
+            if (modelEntry.entry.name !== undefined) entry.name = modelEntry.entry.name;
+            setPendingEdit({ entry, seq });
+            return save((latest) =>
+              withLlmEntryReset(latest, provider.id, modelEntry.entry.id),
+            ).then((saved) => {
+              setPendingEdit((current) => (current?.seq === seq ? null : current));
+              return saved;
+            });
           }}
           onRemove={() => {
             setModelModal(null);

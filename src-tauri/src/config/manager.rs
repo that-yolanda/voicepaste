@@ -3,7 +3,7 @@
 //! whether it is a whole-config save from the settings page or a single value
 //! the backend records on its own.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
@@ -14,13 +14,90 @@ use serde_norway::Value;
 use crate::errors::{AppError, AppErrorCode};
 use crate::llm::AutoReasoningStep;
 use crate::model::{
-    bundled_registry, CapabilityKind, CredentialScope, ModelRegistry, ProviderEntry,
+    bundled_registry, CapabilityKind, CredentialScope, ModelCategory, ModelRegistry, ProviderEntry,
 };
 
 use super::app::normalize_language;
 use super::prompts::{load_default_prompts, normalize_prompt_item, PromptItem};
 use super::resolve::{capability_name, resolve};
 use super::{AppConfig, ModelEntry, ModelRef, CONFIG_VERSION};
+
+/// A token for each model entry that lasts as long as that entry exists in the
+/// running app. Removing an entry drops its token; adding one, even with the
+/// same id and settings, gives it a new token, so a result started for the old
+/// entry cannot land on the new one. Tokens are per process and never written.
+#[derive(Default)]
+struct ModelRevisions {
+    next: u64,
+    tokens: BTreeMap<(String, String, String), u64>,
+}
+
+impl ModelRevisions {
+    fn key(capability: CapabilityKind, provider: &str, entry_id: &str) -> (String, String, String) {
+        (
+            capability_name(capability).to_string(),
+            provider.to_string(),
+            entry_id.to_string(),
+        )
+    }
+
+    fn sync(&mut self, config: &AppConfig) {
+        let mut present = BTreeSet::new();
+        for (provider_id, provider) in &config.providers {
+            for capability in [CapabilityKind::Asr, CapabilityKind::Llm] {
+                let Some(block) = provider.capability(capability) else {
+                    continue;
+                };
+                for entry in block.models() {
+                    present.insert(Self::key(capability, provider_id, &entry.id));
+                }
+            }
+        }
+        self.tokens.retain(|key, _| present.contains(key));
+        for key in present {
+            if !self.tokens.contains_key(&key) {
+                let token = self.allocate();
+                self.tokens.insert(key, token);
+            }
+        }
+    }
+
+    fn allocate(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    fn get(&self, capability: CapabilityKind, provider: &str, entry_id: &str) -> Option<u64> {
+        self.tokens
+            .get(&Self::key(capability, provider, entry_id))
+            .copied()
+    }
+
+    fn ensure(&mut self, capability: CapabilityKind, provider: &str, entry_id: &str) -> u64 {
+        if let Some(token) = self.get(capability, provider, entry_id) {
+            return token;
+        }
+        let token = self.allocate();
+        self.tokens
+            .insert(Self::key(capability, provider, entry_id), token);
+        token
+    }
+}
+
+/// The selected ASR model as it stood when an online catalog was requested.
+/// A listing comes back later and only speaks for this state.
+pub(crate) struct AsrSelectionSnapshot {
+    selection: ModelRef,
+    url: String,
+    request_model: String,
+    revision: u64,
+}
+
+impl AsrSelectionSnapshot {
+    pub(crate) fn request_model(&self) -> &str {
+        &self.request_model
+    }
+}
 
 /// Handles loading, saving and managing the application configuration.
 /// Configuration is cached in memory for fast access and synchronized with disk on write.
@@ -37,6 +114,8 @@ pub struct ConfigManager {
     hotkey_updates: Mutex<()>,
     cached_config: RwLock<AppConfig>,
     cached_prompts: RwLock<Vec<PromptItem>>,
+    /// In-memory lifecycle tokens of model entries, for results that arrive late.
+    model_revisions: Mutex<ModelRevisions>,
 }
 
 impl ConfigManager {
@@ -107,6 +186,8 @@ impl ConfigManager {
             }
         }
         let config = Self::read_config_from_disk(&config_path);
+        let mut revisions = ModelRevisions::default();
+        revisions.sync(&config);
 
         // Load prompts into memory cache (read-only, no default merge).
         let (prompts, prompts_dirty) = Self::read_prompts_from_disk(&prompts_path);
@@ -127,6 +208,7 @@ impl ConfigManager {
             hotkey_updates: Mutex::new(()),
             cached_config: RwLock::new(config),
             cached_prompts: RwLock::new(prompts),
+            model_revisions: Mutex::new(revisions),
         }
     }
 
@@ -174,9 +256,15 @@ impl ConfigManager {
     /// put it, is refused and the file is left as it was.
     pub fn save_config(&self, config: &Value) -> Result<(), AppError> {
         let _guard = self.hotkey_updates.lock().unwrap();
+        self.save_config_locked(config)
+    }
+
+    /// `save_config` with the config lock already held.
+    fn save_config_locked(&self, config: &Value) -> Result<(), AppError> {
         if !config.is_mapping() {
             return Err(invalid("config must be a mapping"));
         }
+        check_format_version(config)?;
         let catalog = bundled_registry(&self.resource_dir);
         let mut raw = config.clone();
         let on_disk = self.get_editable_config().ok();
@@ -209,8 +297,122 @@ impl ConfigManager {
         self.write_config(&raw)
     }
 
+    /// The lifecycle token of an entry as it is in the running app.
+    pub(crate) fn model_revision(
+        &self,
+        capability: CapabilityKind,
+        provider: &str,
+        entry_id: &str,
+    ) -> Option<u64> {
+        self.model_revisions
+            .lock()
+            .unwrap()
+            .get(capability, provider, entry_id)
+    }
+
+    /// Every entry's lifecycle token, keyed `capability:provider:entry`, for
+    /// the settings page to send back with a detection result.
+    pub fn model_revisions(&self) -> serde_json::Value {
+        let revisions = self.model_revisions.lock().unwrap();
+        let mut tokens = serde_json::Map::new();
+        for ((capability, provider, entry), token) in &revisions.tokens {
+            tokens.insert(
+                format!("{capability}:{provider}:{entry}"),
+                serde_json::Value::from(*token),
+            );
+        }
+        serde_json::Value::Object(tokens)
+    }
+
+    /// The selected ASR model of `provider` and the values an online catalog
+    /// listing must still match when it returns to clear that selection.
+    pub(crate) fn asr_selection_snapshot(
+        &self,
+        provider: &str,
+    ) -> Result<Option<AsrSelectionSnapshot>, AppError> {
+        let _guard = self.hotkey_updates.lock().unwrap();
+        let raw = self.get_editable_config()?;
+        let config: AppConfig =
+            serde_norway::from_value(raw).map_err(|error| invalid(&error.to_string()))?;
+        let Some(selection) = config
+            .selection(CapabilityKind::Asr)
+            .filter(|selected| selected.provider == provider)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let catalog = crate::model::load_registry(&config, &self.resource_dir);
+        let Ok(model) = resolve(&config, &catalog, CapabilityKind::Asr, &selection) else {
+            return Ok(None);
+        };
+        let url =
+            super::resolve::credentials(&config, &catalog, provider, CapabilityKind::Asr)?.url();
+        let revision = self.model_revisions.lock().unwrap().ensure(
+            CapabilityKind::Asr,
+            provider,
+            &selection.model_id,
+        );
+        Ok(Some(AsrSelectionSnapshot {
+            selection,
+            url,
+            request_model: model.request_model().to_string(),
+            revision,
+        }))
+    }
+
+    /// Clear the selection a catalog listing was requested for when it is
+    /// still the same selection, asking for the same model at the same
+    /// normalized address, on the same lifecycle token, and the listing says
+    /// that model is gone. Returns whether the selection was cleared.
+    pub(crate) fn clear_openrouter_selection_if_unchanged(
+        &self,
+        snapshot: &AsrSelectionSnapshot,
+        excluded: bool,
+    ) -> Result<bool, AppError> {
+        if !excluded {
+            return Ok(false);
+        }
+        let _guard = self.hotkey_updates.lock().unwrap();
+        let mut raw = self.get_editable_config()?;
+        let current: AppConfig =
+            serde_norway::from_value(raw.clone()).map_err(|error| invalid(&error.to_string()))?;
+        if current.selection(CapabilityKind::Asr) != Some(&snapshot.selection) {
+            return Ok(false);
+        }
+        let catalog = crate::model::load_registry(&current, &self.resource_dir);
+        let Ok(model) = resolve(&current, &catalog, CapabilityKind::Asr, &snapshot.selection)
+        else {
+            return Ok(false);
+        };
+        if model.request_model() != snapshot.request_model {
+            return Ok(false);
+        }
+        let url = super::resolve::credentials(
+            &current,
+            &catalog,
+            &snapshot.selection.provider,
+            CapabilityKind::Asr,
+        )?
+        .url();
+        if url != snapshot.url {
+            return Ok(false);
+        }
+        let revision = self.model_revisions.lock().unwrap().get(
+            CapabilityKind::Asr,
+            &snapshot.selection.provider,
+            &snapshot.selection.model_id,
+        );
+        if revision != Some(snapshot.revision) {
+            return Ok(false);
+        }
+        raw["active"]["asr"] = Value::Null;
+        self.write_config(&raw)?;
+        Ok(true)
+    }
+
     /// Empty the selection of `capability` when `matches` holds for the config
     /// on disk. Nothing is selected in its place.
+    #[cfg(test)]
     pub(crate) fn clear_selection_if(
         &self,
         capability: CapabilityKind,
@@ -228,6 +430,93 @@ impl ConfigManager {
         Ok(true)
     }
 
+    /// Delete a downloaded offline ASR model together with its config entry
+    /// and any selection of it. The files are moved aside inside the models
+    /// directory first; a failed config save moves them back, and only a
+    /// committed save drops them. Shared base models (VAD, punctuation) are
+    /// never accepted here. An interrupted attempt that left only the staging
+    /// directory is completed on retry.
+    pub(crate) fn delete_local_asr_model(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Result<(), AppError> {
+        let _guard = self.hotkey_updates.lock().unwrap();
+        let catalog = bundled_registry(&self.resource_dir);
+        let model = catalog
+            .model_for(provider_id, ModelCategory::Asr, model_id)
+            .filter(|model| model.model_type == "offline" && model.is_downloadable())
+            .ok_or_else(|| {
+                AppError::new(AppErrorCode::ModelNotInRegistry).with_param("model", model_id)
+            })?;
+        if model.id != model_id
+            || model_id.is_empty()
+            || model_id.contains(['/', '\\'])
+            || model_id == "."
+            || model_id == ".."
+        {
+            return Err(
+                AppError::new(AppErrorCode::ModelNotInRegistry).with_param("model", model_id)
+            );
+        }
+        let mut raw = self.get_editable_config()?;
+        let current: AppConfig =
+            serde_norway::from_value(raw.clone()).map_err(|error| invalid(&error.to_string()))?;
+        let data_dir = self
+            .config_path
+            .parent()
+            .ok_or_else(|| invalid("the config has no data directory"))?;
+        let live = crate::model::model_path(data_dir, model_id);
+        let leftover = crate::model::StagedModelDeletion::staging_path(data_dir, model_id);
+        let has_entry = current
+            .provider(provider_id)
+            .and_then(|provider| provider.asr.as_ref())
+            .is_some_and(|asr| asr.model(model_id).is_some());
+        if !has_entry {
+            // A save committed, then the app stopped before dropping the files:
+            // finish the cleanup the next attempt was asked for.
+            if leftover.exists() && !live.exists() {
+                fs::remove_dir_all(&leftover).map_err(|error| {
+                    AppError::new(AppErrorCode::ModelDeleteFailed).with_detail(error.to_string())
+                })?;
+                return Ok(());
+            }
+            return Err(
+                AppError::new(AppErrorCode::ModelNotInRegistry).with_param("model", model_id)
+            );
+        }
+        let staged = crate::model::StagedModelDeletion::stage(data_dir, model_id)?;
+        if let Some(asr) = raw
+            .get_mut("providers")
+            .and_then(|providers| providers.get_mut(provider_id))
+            .and_then(|provider| provider.get_mut("asr"))
+            .and_then(|asr| asr.get_mut("models"))
+            .and_then(Value::as_sequence_mut)
+        {
+            asr.retain(|entry| entry.get("id").and_then(Value::as_str) != Some(model_id));
+        }
+        let selection = current.selection(CapabilityKind::Asr);
+        if selection == Some(&ModelRef::new(provider_id, model_id)) {
+            if !raw.get("active").is_some_and(Value::is_mapping) {
+                raw["active"] = Value::Mapping(Default::default());
+            }
+            raw["active"][capability_name(CapabilityKind::Asr)] = Value::Null;
+        }
+        if let Err(error) = self.save_config_locked(&raw) {
+            let _ = staged.restore();
+            return Err(error);
+        }
+        if let Err(error) = staged.finish() {
+            crate::log_rec!(
+                warn,
+                "Deleted model {} from the config but could not remove its staged files: {}",
+                model_id,
+                error
+            );
+        }
+        Ok(())
+    }
+
     /// Record the step the automatic reasoning chain succeeded on, so the next
     /// polish starts there instead of repeating a rejected request.
     ///
@@ -240,6 +529,7 @@ impl ConfigManager {
     /// `expected` (the value seen when the request began). The comparison
     /// happens under the config lock, so an in-flight request cannot restore a
     /// result the user has just cleared, nor bring back a model they removed.
+    #[cfg(test)]
     pub(crate) fn remember_auto_reasoning(
         &self,
         provider: &str,
@@ -273,11 +563,56 @@ impl ConfigManager {
         self.write_changed_step(raw)
     }
 
+    /// Like `remember_auto_reasoning`, with the lifecycle token of the entry
+    /// the request was started for. A model removed and added again has a new
+    /// token, so the reply of the old request cannot land on the new entry.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn remember_auto_reasoning_at(
+        &self,
+        provider: &str,
+        entry_id: &str,
+        model_id: Option<&str>,
+        base_url: &str,
+        expected: Option<AutoReasoningStep>,
+        revision: u64,
+        step: AutoReasoningStep,
+    ) -> Result<bool, AppError> {
+        let _guard = self.hotkey_updates.lock().unwrap();
+        let current_revision =
+            self.model_revisions
+                .lock()
+                .unwrap()
+                .get(CapabilityKind::Llm, provider, entry_id);
+        if current_revision != Some(revision) {
+            return Ok(false);
+        }
+        let catalog = bundled_registry(&self.resource_dir);
+        let mut raw = self.get_editable_config()?;
+        if llm_base_url(&parse(&raw), &catalog, provider).as_deref() != Some(base_url) {
+            return Ok(false);
+        }
+        let Some(entry) = llm_entry_mut(&mut raw, provider, entry_id) else {
+            return Ok(false);
+        };
+        if entry.get("request_model").and_then(Value::as_str) != model_id
+            || param(entry, "reasoning_effort").is_some()
+        {
+            return Ok(false);
+        }
+        if param(entry, "auto_reasoning_effort").and_then(auto_step_of) != expected {
+            return Ok(false);
+        }
+        let value = serde_norway::to_value(step).map_err(|error| invalid(&error.to_string()))?;
+        set_param(entry, "auto_reasoning_effort", value);
+        self.write_changed_step(raw)
+    }
+
     /// Record what a detection of the settings page settled on for a saved
     /// model: the step, or nothing (`None`) once the model accepts "off". A
     /// detection is not told which step to expect, so it replaces the stored
     /// one. Skipped like `remember_auto_reasoning` when the entry is gone,
     /// now asks for another model (`model_id` as stored), or has a manual tier.
+    #[cfg(test)]
     pub(crate) fn record_detected_step(
         &self,
         provider: &str,
@@ -309,6 +644,62 @@ impl ConfigManager {
         self.write_changed_step(raw)
     }
 
+    /// Like `record_detected_step`, guarded by what the detection was started
+    /// for: the endpoint, the stored step seen then, and the lifecycle token of
+    /// the entry. A reply for a model removed and added again, or for another
+    /// endpoint or after the stored step changed, is dropped without writing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_detected_step_at(
+        &self,
+        provider: &str,
+        entry_id: &str,
+        model_id: Option<&str>,
+        base_url: &str,
+        expected: Option<AutoReasoningStep>,
+        revision: Option<u64>,
+        step: Option<AutoReasoningStep>,
+    ) -> Result<bool, AppError> {
+        let _guard = self.hotkey_updates.lock().unwrap();
+        if let Some(revision) = revision {
+            let current_revision =
+                self.model_revisions
+                    .lock()
+                    .unwrap()
+                    .get(CapabilityKind::Llm, provider, entry_id);
+            if current_revision != Some(revision) {
+                return Ok(false);
+            }
+        }
+        let catalog = bundled_registry(&self.resource_dir);
+        let mut raw = self.get_editable_config()?;
+        if llm_base_url(&parse(&raw), &catalog, provider).as_deref() != Some(base_url) {
+            return Ok(false);
+        }
+        let Some(entry) = llm_entry_mut(&mut raw, provider, entry_id) else {
+            return Ok(false);
+        };
+        if entry.get("request_model").and_then(Value::as_str) != model_id
+            || param(entry, "reasoning_effort").is_some()
+        {
+            return Ok(false);
+        }
+        if param(entry, "auto_reasoning_effort").and_then(auto_step_of) != expected {
+            return Ok(false);
+        }
+        if expected == step {
+            return Ok(false);
+        }
+        match step {
+            Some(step) => {
+                let value =
+                    serde_norway::to_value(step).map_err(|error| invalid(&error.to_string()))?;
+                set_param(entry, "auto_reasoning_effort", value);
+            }
+            None => remove_param(entry, "auto_reasoning_effort"),
+        }
+        self.write_changed_step(raw)
+    }
+
     /// With `hotkey_updates` held: write a config whose only change is a
     /// reasoning step. This path runs unattended, so never let a value the
     /// typed config cannot read reach the file: `read_config_from_disk` would
@@ -321,6 +712,8 @@ impl ConfigManager {
     }
 
     fn write_config(&self, config: &Value) -> Result<(), AppError> {
+        check_format_version(config)?;
+        check_on_disk_format(&self.config_path)?;
         let yaml = serde_norway::to_string(config)
             .map_err(|e| AppError::new(AppErrorCode::ConfigIoWrite).with_detail(e.to_string()))?;
         // Replace the file atomically: write a sibling and rename it over
@@ -335,6 +728,9 @@ impl ConfigManager {
         // Re-read from disk to populate cache, avoiding JSON→YAML value round-trip
         // deserialization issues that can cause silent fallback to defaults.
         *self.cached_config.write().unwrap() = Self::read_config_from_disk(&self.config_path);
+        if let Ok(parsed) = serde_norway::from_value::<AppConfig>(config.clone()) {
+            self.model_revisions.lock().unwrap().sync(&parsed);
+        }
         Ok(())
     }
 
@@ -393,6 +789,29 @@ impl ConfigManager {
 /// A config as JSON, which compares regardless of key order.
 fn json(config: &Value) -> Json {
     serde_json::to_value(config).unwrap_or(Json::Null)
+}
+
+/// The file format this build can read and write is the one it saves. A
+/// config of another version would be refused by the next launch's guard, so
+/// it is refused here instead of being written over the user's file.
+fn check_format_version(config: &Value) -> Result<(), AppError> {
+    if config.get("config_version").and_then(Value::as_u64) == Some(u64::from(CONFIG_VERSION)) {
+        Ok(())
+    } else {
+        Err(invalid("config_version must be the current format"))
+    }
+}
+
+/// Refuse to write over a file the next launch could not read: an older
+/// format put there while the app was running must be left as it is.
+fn check_on_disk_format(path: &Path) -> Result<(), AppError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let content = fs::read_to_string(path).map_err(|error| invalid(&error.to_string()))?;
+    let config: Value =
+        serde_norway::from_str(&content).map_err(|error| invalid(&error.to_string()))?;
+    check_format_version(&config)
 }
 
 fn invalid(detail: &str) -> AppError {
@@ -485,16 +904,23 @@ fn validate_providers(
                 if capability != CapabilityKind::Asr {
                     continue;
                 }
-                // A built-in model keeps its id: an entry of the same name under
-                // another provider would run that model with these credentials.
-                if catalog
-                    .model(&entry.id)
-                    .is_some_and(|model| model.provider.as_deref() != Some(id.as_str()))
-                {
-                    return Err(invalid(&format!(
-                        "{field}: the id belongs to a built-in model of another provider"
-                    ))
-                    .with_param("field", field.clone()));
+                // A built-in model keeps its id and purpose: an entry of the
+                // same name under another provider would run that model with
+                // these credentials, and a non-recognition catalog entry cannot
+                // enter the recognition runtime.
+                if let Some(model) = catalog.model(&entry.id) {
+                    if model.provider.as_deref() != Some(id.as_str()) {
+                        return Err(invalid(&format!(
+                            "{field}: the id belongs to a built-in model of another provider"
+                        ))
+                        .with_param("field", field.clone()));
+                    }
+                    if model.category != ModelCategory::Asr {
+                        return Err(invalid(&format!(
+                            "{field}: the id belongs to a model that is not a recognition model"
+                        ))
+                        .with_param("field", field.clone()));
+                    }
                 }
                 let selection = ModelRef::new(id, &entry.id);
                 // A selected model runs on the next recording, whenever it has
@@ -790,7 +1216,7 @@ mod tests {
         // know: the page sends both back when it saves anything else.
         std::fs::write(
             data.path().join("config.yaml"),
-            "app:\n  onboarding_pending: true\n  hotkey: F13\n  voice_hotkey: F14\nproviders:\n  future-provider:\n    asr:\n      models:\n        - id: future-model\nactive:\n  asr:\n    provider: future-provider\n    model_id: future-model\n",
+            "config_version: 2\napp:\n  onboarding_pending: true\n  hotkey: F13\n  voice_hotkey: F14\nproviders:\n  future-provider:\n    asr:\n      models:\n        - id: future-model\nactive:\n  asr:\n    provider: future-provider\n    model_id: future-model\n",
         )
         .unwrap();
         let manager = ConfigManager::new(data.path(), resources.path());
@@ -1999,6 +2425,20 @@ mod provider_tests {
             .code,
             AppErrorCode::AsrConfigInvalid
         );
+        // The model's mode must be one the adapter implements.
+        let next = with_params(
+            fixtures::selected(BYTEDANCE, CapabilityKind::Asr, DOUBAO),
+            BYTEDANCE,
+            CapabilityKind::Asr,
+            DOUBAO,
+            json!({"recognition_mode": "sentence"}),
+        );
+        let error = refused(&manager, &next);
+        assert_eq!(error.code, AppErrorCode::AsrConfigFieldInvalid);
+        assert_eq!(
+            error.params["field"],
+            "providers.bytedance.asr.models.doubao-streaming.params.recognition_mode"
+        );
         // The provider's address is a base: one that names a mode is refused.
         let next = with_credentials(
             fixtures::selected(BYTEDANCE, CapabilityKind::Asr, DOUBAO),
@@ -2619,5 +3059,517 @@ mod provider_tests {
                 .auto_reasoning_effort,
             Some(steps[2])
         );
+    }
+
+    #[test]
+    fn a_catalog_entry_is_only_the_model_of_the_same_provider_and_capability() {
+        let (data, resources, manager) = manager_with(&AppConfig::default());
+        // A polishing model with an id the catalog uses for recognition keeps
+        // its own id and takes none of that entry's recognition defaults.
+        let next = selecting(
+            with_model(
+                with_credentials(
+                    config(json!({})),
+                    QWEN,
+                    CredentialScope::Shared,
+                    json!({"api_key": "a-key"}),
+                ),
+                QWEN,
+                CapabilityKind::Llm,
+                STREAMING,
+            ),
+            QWEN,
+            CapabilityKind::Llm,
+            STREAMING,
+        );
+        save(&manager, &next);
+        let loaded = on_disk(data.path());
+        let catalog = crate::model::load_registry(&loaded, resources.path());
+        let resolved = resolve(
+            &loaded,
+            &catalog,
+            CapabilityKind::Llm,
+            &ModelRef::new(QWEN, STREAMING),
+        )
+        .unwrap();
+        assert_eq!(resolved.request_model(), STREAMING);
+        assert!(resolved.catalog_entry().is_none());
+        assert!(!resolved.params().contains_key("language_hints"));
+
+        // A same-provider catalog entry that is not a recognition model cannot
+        // be selected as one.
+        let vad = selecting(
+            with_model(
+                config(json!({})),
+                "local_asr",
+                CapabilityKind::Asr,
+                "silero-vad",
+            ),
+            "local_asr",
+            CapabilityKind::Asr,
+            "silero-vad",
+        );
+        let error = refused(&manager, &vad);
+        assert_eq!(error.code, AppErrorCode::ConfigInvalid);
+        assert_eq!(
+            error.params["field"],
+            "providers.local_asr.asr.models.silero-vad"
+        );
+    }
+
+    #[test]
+    fn a_save_refuses_a_version_the_next_launch_would_reject() {
+        let (_data, _resources, manager) = manager_with(&AppConfig::default());
+        let before = fs::read(manager.config_path()).unwrap();
+        for next in [
+            json!({"config_version": 1, "app": {}, "providers": {}, "active": {"asr": null, "llm": null}}),
+            json!({"app": {}, "providers": {}, "active": {"asr": null, "llm": null}}),
+            json!({"config_version": 3, "app": {}, "providers": {}, "active": {"asr": null, "llm": null}}),
+        ] {
+            let next: Value = serde_norway::to_value(next).unwrap();
+            let error = manager.save_config(&next).unwrap_err();
+            assert_eq!(error.code, AppErrorCode::ConfigInvalid);
+            assert_eq!(fs::read(manager.config_path()).unwrap(), before);
+        }
+        // The valid format is still saved.
+        save(&manager, &config(json!({"app": {"theme": "dark"}})));
+    }
+
+    #[test]
+    fn a_file_of_an_earlier_format_swapped_in_while_running_is_not_overwritten() {
+        let first = with_model(
+            with_credentials(
+                config(json!({})),
+                QWEN,
+                CredentialScope::Shared,
+                json!({"api_key": "a-key"}),
+            ),
+            QWEN,
+            CapabilityKind::Llm,
+            "m1",
+        );
+        let (_data, _resources, manager) = manager_with(&first);
+        // Another process replaces the file with an older format.
+        let old = "config_version: 1\napp:\n  theme: dark\n";
+        fs::write(manager.config_path(), old).unwrap();
+        let next = serde_norway::to_value(manager.load_config().unwrap()).unwrap();
+        let error = manager.save_config(&next).unwrap_err();
+        assert_eq!(error.code, AppErrorCode::ConfigInvalid);
+        assert_eq!(
+            fs::read_to_string(manager.config_path()).unwrap(),
+            old,
+            "the older file was left unchanged"
+        );
+        // A background write refuses it too.
+        let error = manager.remember_polish_prompt("prompt-1").unwrap_err();
+        assert_eq!(error.code, AppErrorCode::ConfigInvalid);
+        assert_eq!(fs::read_to_string(manager.config_path()).unwrap(), old);
+    }
+
+    fn openrouter_selected(url: &str, request: &str) -> AppConfig {
+        let model = "openrouter-vendor-model";
+        let config = with_model(
+            with_credentials(
+                config(json!({})),
+                OPENROUTER,
+                CredentialScope::Shared,
+                json!({"url": url, "api_key": "a-key"}),
+            ),
+            OPENROUTER,
+            CapabilityKind::Asr,
+            model,
+        );
+        selecting(
+            with_request_model(config, OPENROUTER, CapabilityKind::Asr, model, request),
+            OPENROUTER,
+            CapabilityKind::Asr,
+            model,
+        )
+    }
+
+    fn selected_asr_ref(manager: &ConfigManager) -> Option<ModelRef> {
+        manager
+            .load_config()
+            .unwrap()
+            .selection(CapabilityKind::Asr)
+            .cloned()
+    }
+
+    #[test]
+    fn an_old_openrouter_listing_only_clears_the_selection_it_was_requested_for() {
+        let model = "openrouter-vendor-model";
+        // A saved base address with a trailing slash is normalized the same way
+        // the request URL is, so a missing model still clears the selection.
+        let first = openrouter_selected("https://openrouter.ai/api/v1/", "vendor/old");
+        let (_data, _resources, manager) = manager_with(&first);
+        let snapshot = manager
+            .asr_selection_snapshot(OPENROUTER)
+            .unwrap()
+            .expect("selected");
+        assert_eq!(snapshot.url, "https://openrouter.ai/api/v1");
+        assert_eq!(snapshot.request_model(), "vendor/old");
+        assert!(manager
+            .clear_openrouter_selection_if_unchanged(&snapshot, true)
+            .unwrap());
+        assert_eq!(selected_asr_ref(&manager), None);
+
+        // Changing the address: the listing for A must not clear the selection at B.
+        let first = openrouter_selected("https://openrouter.ai/api/v1", "vendor/old");
+        let (_data, _resources, manager) = manager_with(&first);
+        let snapshot = manager.asr_selection_snapshot(OPENROUTER).unwrap().unwrap();
+        let mut moved = manager.load_config().unwrap();
+        moved
+            .providers
+            .get_mut(OPENROUTER)
+            .unwrap()
+            .credentials
+            .insert(
+                "url".into(),
+                Value::String("https://relay.example/v1".into()),
+            );
+        save(&manager, &moved);
+        assert!(!manager
+            .clear_openrouter_selection_if_unchanged(&snapshot, true)
+            .unwrap());
+        assert_eq!(
+            selected_asr_ref(&manager),
+            Some(ModelRef::new(OPENROUTER, model))
+        );
+
+        // Changing only the request model: the old listing does not clear it either.
+        let first = openrouter_selected("https://openrouter.ai/api/v1", "vendor/old");
+        let (_data, _resources, manager) = manager_with(&first);
+        let snapshot = manager.asr_selection_snapshot(OPENROUTER).unwrap().unwrap();
+        let mut changed = manager.load_config().unwrap();
+        changed
+            .providers
+            .get_mut(OPENROUTER)
+            .unwrap()
+            .asr
+            .as_mut()
+            .unwrap()
+            .models
+            .as_mut()
+            .unwrap()[0]
+            .request_model = Some("vendor/new".into());
+        save(&manager, &changed);
+        assert!(!manager
+            .clear_openrouter_selection_if_unchanged(&snapshot, true)
+            .unwrap());
+        assert!(selected_asr_ref(&manager).is_some());
+
+        // Removing the entry and adding the same id, request and address again,
+        // then selecting it: the old listing belongs to the first entry.
+        let first = openrouter_selected("https://openrouter.ai/api/v1", "vendor/old");
+        let (_data, _resources, manager) = manager_with(&first);
+        let snapshot = manager.asr_selection_snapshot(OPENROUTER).unwrap().unwrap();
+        let mut removed = manager.load_config().unwrap();
+        removed
+            .providers
+            .get_mut(OPENROUTER)
+            .unwrap()
+            .asr
+            .as_mut()
+            .unwrap()
+            .models = Some(vec![]);
+        save(&manager, &removed);
+        let mut readded = removed;
+        readded
+            .providers
+            .get_mut(OPENROUTER)
+            .unwrap()
+            .asr
+            .as_mut()
+            .unwrap()
+            .models = Some(vec![ModelEntry {
+            id: model.into(),
+            request_model: Some("vendor/old".into()),
+            ..Default::default()
+        }]);
+        readded
+            .active
+            .set(CapabilityKind::Asr, Some(ModelRef::new(OPENROUTER, model)));
+        save(&manager, &readded);
+        assert!(!manager
+            .clear_openrouter_selection_if_unchanged(&snapshot, true)
+            .unwrap());
+        assert_eq!(
+            selected_asr_ref(&manager),
+            Some(ModelRef::new(OPENROUTER, model))
+        );
+        // A new listing requested now does clear it.
+        let current = manager.asr_selection_snapshot(OPENROUTER).unwrap().unwrap();
+        assert!(manager
+            .clear_openrouter_selection_if_unchanged(&current, true)
+            .unwrap());
+        assert_eq!(selected_asr_ref(&manager), None);
+    }
+
+    #[test]
+    fn a_reasoning_result_for_a_removed_and_readded_model_is_dropped() {
+        let first = with_credentials(
+            with_model(config(json!({})), QWEN, CapabilityKind::Llm, "m1"),
+            QWEN,
+            CredentialScope::Shared,
+            json!({"api_key": "k"}),
+        );
+        let (_data, _resources, manager) = manager_with(&first);
+        let base_url = "https://maas.qianwenaiapi.com/compatible-mode/v1";
+        let old = manager
+            .model_revision(CapabilityKind::Llm, QWEN, "m1")
+            .unwrap();
+        let mut removed = manager.load_config().unwrap();
+        removed
+            .providers
+            .get_mut(QWEN)
+            .unwrap()
+            .llm
+            .as_mut()
+            .unwrap()
+            .models = Some(vec![]);
+        save(&manager, &removed);
+        let mut readded = removed;
+        readded
+            .providers
+            .get_mut(QWEN)
+            .unwrap()
+            .llm
+            .as_mut()
+            .unwrap()
+            .models = Some(vec![ModelEntry {
+            id: "m1".into(),
+            ..Default::default()
+        }]);
+        save(&manager, &readded);
+        let new = manager
+            .model_revision(CapabilityKind::Llm, QWEN, "m1")
+            .unwrap();
+        assert_ne!(new, old, "the added entry has its own lifecycle");
+
+        // The automatic polish that began for the old entry cannot write its step.
+        assert!(!manager
+            .remember_auto_reasoning_at(
+                QWEN,
+                "m1",
+                None,
+                base_url,
+                None,
+                old,
+                crate::llm::AutoReasoningStep::Low
+            )
+            .unwrap());
+        // The settings page detection that began for the old entry cannot either,
+        // even with the same request, address and initial step.
+        assert!(!manager
+            .record_detected_step_at(
+                QWEN,
+                "m1",
+                None,
+                base_url,
+                None,
+                Some(old),
+                Some(crate::llm::AutoReasoningStep::On)
+            )
+            .unwrap());
+        let params = manager.load_config().unwrap();
+        assert_eq!(
+            params
+                .provider(QWEN)
+                .unwrap()
+                .llm
+                .as_ref()
+                .unwrap()
+                .models()[0]
+                .llm_params()
+                .auto_reasoning_effort,
+            None
+        );
+
+        // A result for the new entry is recorded under its own token.
+        assert!(manager
+            .record_detected_step_at(
+                QWEN,
+                "m1",
+                None,
+                base_url,
+                None,
+                Some(new),
+                Some(crate::llm::AutoReasoningStep::On)
+            )
+            .unwrap());
+        // The settings page also checks the endpoint and the initial step.
+        assert!(!manager
+            .record_detected_step_at(
+                QWEN,
+                "m1",
+                None,
+                "https://other.example/v1",
+                Some(crate::llm::AutoReasoningStep::On),
+                Some(new),
+                Some(crate::llm::AutoReasoningStep::Low)
+            )
+            .unwrap());
+        assert!(!manager
+            .record_detected_step_at(
+                QWEN,
+                "m1",
+                None,
+                base_url,
+                None,
+                Some(new),
+                Some(crate::llm::AutoReasoningStep::Low)
+            )
+            .unwrap());
+        assert!(manager
+            .record_detected_step_at(
+                QWEN,
+                "m1",
+                None,
+                base_url,
+                Some(crate::llm::AutoReasoningStep::On),
+                Some(new),
+                Some(crate::llm::AutoReasoningStep::Low)
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn deleting_an_offline_asr_model_keeps_files_and_config_together() {
+        const LOCAL: &str = "local_asr";
+        const OFFLINE: &str = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8";
+        let config = selecting(
+            with_model(config(json!({})), LOCAL, CapabilityKind::Asr, OFFLINE),
+            LOCAL,
+            CapabilityKind::Asr,
+            OFFLINE,
+        );
+        let (data, resources, manager) = manager_with(&config);
+        let models = data.path().join("models");
+        let live = models.join(OFFLINE);
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("model.onnx"), "weights").unwrap();
+        // Shared base models live next to the ASR model and are never removed.
+        let vad = models.join("silero-vad");
+        fs::create_dir_all(&vad).unwrap();
+        fs::write(vad.join("silero.onnx"), "vad").unwrap();
+        let punctuation = "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12";
+        let punct = models.join(punctuation);
+        fs::create_dir_all(&punct).unwrap();
+        fs::write(punct.join("model.onnx"), "punct").unwrap();
+
+        // Only this provider's offline recognition model can be deleted through here.
+        for (provider, model) in [
+            (LOCAL, "silero-vad"),
+            (QWEN, OFFLINE),
+            (LOCAL, "../silero-vad"),
+            (LOCAL, punctuation),
+        ] {
+            let error = manager.delete_local_asr_model(provider, model).unwrap_err();
+            assert_eq!(
+                error.code,
+                AppErrorCode::ModelNotInRegistry,
+                "{provider}/{model}"
+            );
+        }
+        assert!(live.exists() && vad.exists() && punct.exists());
+
+        // A config save that fails puts the directory back and leaves the
+        // config, cache and selection as they were.
+        let before_file = fs::read(manager.config_path()).unwrap();
+        let staging = crate::model::StagedModelDeletion::staging_path(data.path(), OFFLINE);
+        let blocker = data.path().join("config.yaml.tmp");
+        fs::create_dir_all(&blocker).unwrap();
+        let error = manager.delete_local_asr_model(LOCAL, OFFLINE).unwrap_err();
+        assert_eq!(error.code, AppErrorCode::ConfigIoWrite);
+        assert!(
+            live.join("model.onnx").exists(),
+            "the model directory was restored"
+        );
+        assert!(!staging.exists());
+        assert_eq!(fs::read(manager.config_path()).unwrap(), before_file);
+        assert!(manager
+            .load_config()
+            .unwrap()
+            .provider(LOCAL)
+            .unwrap()
+            .asr
+            .as_ref()
+            .unwrap()
+            .model(OFFLINE)
+            .is_some());
+        assert_eq!(
+            manager
+                .load_config()
+                .unwrap()
+                .selection(CapabilityKind::Asr),
+            Some(&ModelRef::new(LOCAL, OFFLINE))
+        );
+
+        // Once saving can work, the retry commits both the config and the files.
+        fs::remove_dir_all(&blocker).unwrap();
+        manager.delete_local_asr_model(LOCAL, OFFLINE).unwrap();
+        assert!(!live.exists() && !staging.exists());
+        assert!(vad.join("silero.onnx").exists());
+        assert!(punct.join("model.onnx").exists());
+        let saved = manager.load_config().unwrap();
+        assert!(saved
+            .provider(LOCAL)
+            .unwrap()
+            .asr
+            .as_ref()
+            .unwrap()
+            .model(OFFLINE)
+            .is_none());
+        assert_eq!(saved.selection(CapabilityKind::Asr), None);
+        let restarted = ConfigManager::new(data.path(), resources.path());
+        let reloaded = restarted.load_config().unwrap();
+        assert!(reloaded
+            .provider(LOCAL)
+            .unwrap()
+            .asr
+            .as_ref()
+            .unwrap()
+            .model(OFFLINE)
+            .is_none());
+        assert_eq!(reloaded.selection(CapabilityKind::Asr), None);
+    }
+
+    #[test]
+    fn an_interrupted_offline_deletion_is_completed_on_retry() {
+        const LOCAL: &str = "local_asr";
+        const OFFLINE: &str = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8";
+        let config = selecting(
+            with_model(config(json!({})), LOCAL, CapabilityKind::Asr, OFFLINE),
+            LOCAL,
+            CapabilityKind::Asr,
+            OFFLINE,
+        );
+        let (data, _resources, manager) = manager_with(&config);
+        let live = data.path().join("models").join(OFFLINE);
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("model.onnx"), "weights").unwrap();
+        // The previous attempt stopped after moving the files aside, before
+        // the config save.
+        let staging = crate::model::StagedModelDeletion::staging_path(data.path(), OFFLINE);
+        fs::rename(&live, &staging).unwrap();
+
+        manager.delete_local_asr_model(LOCAL, OFFLINE).unwrap();
+        assert!(!live.exists() && !staging.exists());
+        // If the app stopped after committing the config save and before
+        // dropping the staged files, calling again finishes that cleanup.
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("model.onnx"), "weights").unwrap();
+        manager.delete_local_asr_model(LOCAL, OFFLINE).unwrap();
+        assert!(!live.exists() && !staging.exists());
+        let saved = manager.load_config().unwrap();
+        assert!(saved
+            .provider(LOCAL)
+            .unwrap()
+            .asr
+            .as_ref()
+            .unwrap()
+            .model(OFFLINE)
+            .is_none());
+        assert_eq!(saved.selection(CapabilityKind::Asr), None);
     }
 }

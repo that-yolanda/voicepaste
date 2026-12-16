@@ -400,7 +400,9 @@ mod tests {
         let entry = registry
             .models
             .iter()
-            .find(|model| model.engine == "sherpa-onnx")
+            .find(|model| {
+                model.engine == "sherpa-onnx" && model.category == crate::model::ModelCategory::Asr
+            })
             .expect("a local model");
         let provider = entry.provider.as_deref().unwrap();
         let config = fixtures::selected(provider, CapabilityKind::Asr, &entry.id);
@@ -431,5 +433,95 @@ mod tests {
         assert_eq!(config.vad_params(&registry).threshold, Some(0.2));
         // No credential is read for a local model.
         assert_eq!(model.credential("api_key"), None);
+    }
+
+    /// What the settings page sends for Doubao sentence recognition is saved,
+    /// survives a restart, and opens the session at the sentence path on the
+    /// provider's base address.
+    #[tokio::test]
+    async fn doubao_sentence_recognition_saved_by_the_page_opens_that_path() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let path = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = path.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                      response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    *seen.lock().unwrap() = request.uri().path().to_string();
+                    assert!(request.headers().contains_key("X-Api-Key"));
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap();
+            use futures_util::StreamExt;
+            while let Some(message) = socket.next().await {
+                if !matches!(
+                    message,
+                    Ok(tokio_tungstenite::tungstenite::Message::Binary(_))
+                ) {
+                    break;
+                }
+            }
+        });
+        let data = tempfile::tempdir().unwrap();
+        let resources = tempfile::tempdir().unwrap();
+        let manager = crate::config::ConfigManager::new(data.path(), resources.path());
+        let payload = json!({
+            "config_version": 2,
+            "app": {},
+            "providers": {
+                "bytedance": {
+                    "asr": {
+                        "credentials": {
+                            "url": format!("ws://{addr}/relay/"),
+                            "api_key": "test-key",
+                            "auth_mode": "v2"
+                        },
+                        "models": [{
+                            "id": "doubao-streaming",
+                            "params": {"recognition_mode": "bigmodel_nostream"}
+                        }]
+                    }
+                }
+            },
+            "active": {"asr": {"provider": "bytedance", "model_id": "doubao-streaming"}, "llm": null}
+        });
+        manager
+            .save_config(&serde_norway::to_value(payload).unwrap())
+            .unwrap_or_else(|error| panic!("save failed: {} {:?}", error.code, error.params));
+
+        let restarted = crate::config::ConfigManager::new(data.path(), resources.path());
+        let config = restarted.load_config().unwrap();
+        let registry = crate::model::load_registry(&config, resources.path());
+        let (session, _events, _hint) = create_engine_session(
+            &config,
+            &registry,
+            data.path().to_path_buf(),
+            resources.path().to_path_buf(),
+            &[],
+        )
+        .await
+        .unwrap();
+        let opened = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let current = path.lock().unwrap().clone();
+                if !current.is_empty() {
+                    break current;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        session.close();
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened, "/relay/bigmodel_nostream");
     }
 }

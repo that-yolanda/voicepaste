@@ -345,6 +345,13 @@ async function byDeadline<T>(work: Promise<T>, deadline: number): Promise<T | un
   }
 }
 
+/** What a detection was started for; sent to the backend with its result. */
+export interface LlmStepContext {
+  baseUrl?: string;
+  expected?: AutoReasoningStep;
+  revision?: number;
+}
+
 interface LlmModelConfigModalProps {
   /** The provider the model is configured under: its interface decides what a tier can mean. */
   providerId: string;
@@ -390,7 +397,12 @@ interface LlmModelConfigModalProps {
   onRecordStep?: (
     modelId: string | undefined,
     step: AutoReasoningStep | undefined,
+    context?: LlmStepContext,
   ) => Promise<void>;
+  /** The context a detection is started for, read when the request begins. */
+  getRecordContext?: (expected?: AutoReasoningStep) => LlmStepContext;
+  /** Clear the saved request model and parameters instead of patching them. */
+  onReset?: () => unknown;
   onModelIdHelp?: () => void;
   isCurrent?: boolean;
   onSetDefault?: () => void;
@@ -416,6 +428,8 @@ export function LlmModelConfigModal({
   onRemove,
   onAdd,
   onRecordStep,
+  getRecordContext,
+  onReset,
   onModelIdHelp,
   isCurrent,
   onSetDefault,
@@ -425,9 +439,11 @@ export function LlmModelConfigModal({
   const { t } = useTranslation();
   // Requests resolve after re-renders: what follows them must read the entry
   // as it is by then, not the one from the render that sent the request.
-  const latest = useRef({ entry, onChange });
+  const latest = useRef({ entry, onChange, autoReasoningStep, getRecordContext });
   latest.current.entry = entry;
   latest.current.onChange = onChange;
+  latest.current.autoReasoningStep = autoReasoningStep;
+  latest.current.getRecordContext = getRecordContext;
   const [detecting, setDetecting] = useState(false);
   // True from the moment "add" starts settling the reasoning step until the
   // entry is handed over. The dialog must not close in between, and the form
@@ -456,18 +472,37 @@ export function LlmModelConfigModal({
     mounted.current && requestsModel(latest.current.entry) === model;
 
   /**
+   * What the current request or detection was started for. A result records
+   * only against that context: another endpoint, a newer stored step or a
+   * model removed and added again must reject the late answer.
+   */
+  const requestContext = useRef<LlmStepContext | undefined>(undefined);
+  const captureContext = (expected: AutoReasoningStep | undefined) => {
+    const context = latest.current.getRecordContext?.(expected) ?? { expected };
+    requestContext.current = { ...context, expected: expected ?? context.expected };
+    return requestContext.current;
+  };
+
+  /**
    * Have the backend record the step a detection settled on, so the next
    * request starts there. "off", and anything unknown, clears the record.
    */
-  const recordAutoStep = async (step: string) => {
+  const recordAutoStep = async (step: string, context = requestContext.current) => {
+    requestContext.current = undefined;
     const current = latest.current.entry;
     // A model still being added is not saved yet: `add` hands its step over.
     // In manual mode the tier is the user's, and a gateway of unknown dialect
     // has no reasoning setting at all.
     if (!mounted.current || isNew || !showReasoning || current.params?.reasoning_effort) return;
-    await onRecordStep?.(current.request_model, isAutoReasoningStep(step) ? step : undefined);
+    await onRecordStep?.(
+      current.request_model,
+      isAutoReasoningStep(step) ? step : undefined,
+      context,
+    );
   };
-  const test = useModelTest(testTarget, recordAutoStep);
+  const test = useModelTest(testTarget, recordAutoStep, () =>
+    captureContext(latest.current.autoReasoningStep),
+  );
 
   const tierless = TIERLESS_PROVIDERS[providerId];
   const paramFields = PARAM_FIELDS.filter(
@@ -524,6 +559,7 @@ export function LlmModelConfigModal({
    */
   const detectAutoStep = async (requestId: string): Promise<string | undefined> => {
     const deadline = Date.now() + DETECTION_TIMEOUT_MS;
+    const context = captureContext(latest.current.autoReasoningStep);
     const fromCatalog = await byDeadline(
       catalogStep?.(requestId) ?? Promise.resolve(undefined),
       deadline,
@@ -531,7 +567,7 @@ export function LlmModelConfigModal({
     // The lookup gave the entry time to ask for another model, or the dialog to close.
     if (!detectionIsCurrent(requestId)) return undefined;
     if (fromCatalog) {
-      void recordAutoStep(fromCatalog);
+      void recordAutoStep(fromCatalog, context);
       return fromCatalog;
     }
     setDetecting(true);
@@ -626,7 +662,11 @@ export function LlmModelConfigModal({
             <Button
               variant="ghost"
               disabled={test.testing}
-              onClick={() => onChange({ ...entry, request_model: undefined, params: undefined })}
+              onClick={() =>
+                onReset
+                  ? onReset()
+                  : onChange({ ...entry, request_model: undefined, params: undefined })
+              }
             >
               <RotateCcw size={15} />
               {t("ui.model.reset")}

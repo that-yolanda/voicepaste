@@ -28,6 +28,7 @@ import en from "@/locales/en.json";
 import {
   checkForUpdates,
   deleteHistory,
+  deleteLocalAsrModel,
   deleteModel,
   downloadModel,
   downloadUpdate,
@@ -162,6 +163,14 @@ describe("settings bridge — data methods", () => {
     expect(invoke).toHaveBeenCalledWith("delete_model", { modelId: "test-model" });
   });
 
+  it("deleteLocalAsrModel invokes delete_local_asr_model with provider and model", async () => {
+    await deleteLocalAsrModel("local_asr", "sherpa-model");
+    expect(invoke).toHaveBeenCalledWith("delete_local_asr_model", {
+      providerId: "local_asr",
+      modelId: "sherpa-model",
+    });
+  });
+
   it("listAsrModels invokes list_asr_models with providerId", async () => {
     await listAsrModels("openrouter");
     expect(invoke).toHaveBeenCalledWith("list_asr_models", { providerId: "openrouter" });
@@ -174,13 +183,23 @@ describe("settings bridge — data methods", () => {
       entryId: "m1",
       modelId: null,
       step: "low",
+      baseUrl: null,
+      expected: null,
+      revision: null,
     });
-    await recordAutoReasoningStep("qwen", "m1", "vendor/m", null);
+    await recordAutoReasoningStep("qwen", "m1", "vendor/m", null, {
+      baseUrl: "https://maas.qianwenaiapi.com/compatible-mode/v1",
+      expected: "low",
+      revision: 7,
+    });
     expect(invoke).toHaveBeenLastCalledWith("record_auto_reasoning_step", {
       providerId: "qwen",
       entryId: "m1",
       modelId: "vendor/m",
       step: null,
+      baseUrl: "https://maas.qianwenaiapi.com/compatible-mode/v1",
+      expected: "low",
+      revision: 7,
     });
   });
 

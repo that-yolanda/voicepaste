@@ -62,9 +62,9 @@ otherwise the catalog entry's `request_model`, otherwise `model_id`.
 
 Volcengine stores the provider address as a base in
 `providers.bytedance.asr.credentials.url` and the recognition mode in the model
-entry's `params.url` (catalog default `bigmodel_async`; `bigmodel_nostream` is
-the sentence mode). A base URL that already ends with a mode is refused rather
-than doubled.
+entry's `params.recognition_mode` (catalog default `bigmodel_async`;
+`bigmodel_nostream` is the sentence mode). A base URL that already ends with a
+mode is refused rather than doubled.
 
 ### Local models and voice activity detection
 

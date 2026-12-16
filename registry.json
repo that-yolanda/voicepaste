@@ -305,7 +305,7 @@
         "itn": true
       },
       "default_config": {
-        "url": "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
+        "recognition_mode": "bigmodel_async",
         "resource_id": "volc.seedasr.sauc.duration",
         "format": "pcm",
         "rate": 16000,
@@ -837,7 +837,7 @@
         "system_prompt": "You are a helpful assistant.",
         "user_prompt": "语音转写：",
         "max_new_tokens": 512,
-        "temperature": 0.000001,
+        "temperature": 1e-6,
         "top_p": 0.8,
         "seed": 42,
         "language": "auto",
@@ -947,7 +947,7 @@
       "default_config": {
         "max_total_len": 512,
         "max_new_tokens": 128,
-        "temperature": 0.000001,
+        "temperature": 1e-6,
         "top_p": 0.8,
         "seed": 42
       },
