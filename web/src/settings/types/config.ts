@@ -1,19 +1,47 @@
-/** Full application config shape (maps to config.yaml structure). */
+/** Full application config shape (maps to config.yaml format 2). */
+
+import type { ModelEntry } from "@/settings/types/models";
 
 export interface AppConfig {
+  hotkey?: string | number[];
+  hotkey_mode?: "toggle" | "hold";
+  voice_hotkey?: string;
+  remove_trailing_period?: boolean;
+  keep_clipboard?: boolean;
+  keep_recordings?: boolean;
+  language?: string;
   theme?: "light" | "dark" | "system";
-  hotkey?: string;
-  hotkeyMode?: "toggle" | "hold";
-  removeTrailingPeriod?: boolean;
-  keepClipboard?: boolean;
-  simulatedStreaming?: boolean;
-  overlayStyle?: "liquid" | "liquid-standard" | "vibrancy";
-  autoLaunch?: boolean;
-  preferBeta?: boolean;
+  overlay_style?: "liquid" | "liquid-standard" | "vibrancy";
+  beta_updates?: boolean;
+  sound?: {
+    enabled?: boolean;
+    start_sound?: string;
+    end_sound?: string;
+  };
+}
+
+export interface CapabilityConfig {
+  credentials?: Record<string, unknown>;
+  models?: ModelEntry<Record<string, unknown>>[];
+}
+
+export interface ProviderConfig {
+  credentials?: Record<string, unknown>;
+  asr?: CapabilityConfig;
+  llm?: CapabilityConfig;
+}
+
+export interface ModelSelection {
+  provider: string;
+  model_id: string;
+}
+
+export interface ActiveConfig {
+  asr?: ModelSelection | null;
+  llm?: ModelSelection | null;
 }
 
 export interface AudioConfig {
-  provider?: string;
   asr_defaults?: {
     rate?: number;
     channel?: number;
@@ -30,26 +58,13 @@ export interface AudioConfig {
       max_speech_duration?: number;
     };
   };
-  [modelId: string]: unknown; // per-model config blocks
-}
-
-export interface LlmConfig {
-  provider?: string;
-  apiUrl?: string;
-  apiKey?: string;
-  model?: string;
-}
-
-export interface SoundConfig {
-  enabled?: boolean;
-  startSound?: string;
-  endSound?: string;
 }
 
 export interface ParsedConfig {
+  config_version?: number;
   app?: AppConfig;
   audio?: AudioConfig;
-  llm?: LlmConfig;
-  sound?: SoundConfig;
+  providers?: Record<string, ProviderConfig>;
+  active?: ActiveConfig;
   [key: string]: unknown;
 }

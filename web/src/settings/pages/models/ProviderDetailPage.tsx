@@ -16,7 +16,6 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { errText } from "@/i18n/errText";
 import {
-  addAsrModel,
   deleteModel,
   downloadModel,
   listAsrModels,
@@ -24,7 +23,6 @@ import {
   type ModelDownloadProgress,
   openExternalUrl,
   recordAutoReasoningStep,
-  removeAsrModel as removeAsrModelEntry,
 } from "@/settings/bridge";
 import { Badge } from "@/settings/components/Badge";
 import { Button } from "@/settings/components/Button";
@@ -56,34 +54,36 @@ import {
   effectiveDoubaoAuthMode,
   getFieldMeta,
   hasLegacyDoubaoCreds,
-  isQwenModel,
   localizedModelFields,
-  normalizeQwenSettings,
   resolveFieldMeta,
 } from "@/settings/lib/model";
 import {
-  activeAsrModelId,
+  activeAsrSelection,
+  activeLlmSelection,
   asRecord,
-  asrCredentialDefault,
-  asrCredentialValues,
+  asrModelViews,
+  asrRequestModel,
+  type CredentialScope,
   catalogAutoStep,
-  type LlmModelView,
-  llmCredentialValues,
+  credentialDefault,
+  credentialFields,
+  credentialValues,
+  customModelId,
+  llmModelViews,
   localizedProviderFields,
-  resolveDefaultLlmModel,
-  sharedCredentialValues,
+  type ModelSelection,
+  openRouterAsrModel,
+  toModelEntry,
   viewBaseRequestId,
   viewRequestId,
-  visibleAsrModels,
-  visibleLlmModels,
-  withAsrCredential,
-  withAsrModelVisible,
-  withDefaultLlmModel,
-  withDoubaoBaseUrl,
-  withLlmCredential,
-  withLlmModels,
+  withActiveSelection,
+  withAddedModel,
+  withCredential,
+  withModelEntry,
+  withModelParams,
+  withModelRequestModel,
   withoutProvider,
-  withSharedCredential,
+  withRemovedModel,
 } from "@/settings/lib/providers";
 import { useSettings } from "@/settings/SettingsProvider";
 import type {
@@ -92,6 +92,7 @@ import type {
   CapabilityKind,
   CredentialField,
   LlmModelEntry,
+  ModelEntry,
   RegistryModel,
   RegistryProvider,
   RemoteModel,
@@ -123,7 +124,6 @@ interface ProviderDetailPageProps {
 
 export function ProviderDetailPage({
   provider,
-  providers,
   models,
   asrDefaults,
   downloaded,
@@ -201,14 +201,17 @@ export function ProviderDetailPage({
   const hasLlm = provider.capabilities.includes("llm");
   const showTabs = hasAsr && hasLlm;
 
-  const asrModels = useMemo(
-    () => visibleAsrModels(asRecord(config.audio), provider.id, models),
-    [config.audio, provider.id, models],
+  const asrViews = useMemo(
+    () => asrModelViews(config, provider.id, models),
+    [config, provider.id, models],
   );
   const hiddenAsrPresets = useMemo(() => {
-    const all = models.filter((m) => m.provider === provider.id && m.category === "asr");
-    return all.filter((m) => m.custom !== true && !asrModels.some((v) => v.id === m.id));
-  }, [models, provider.id, asrModels]);
+    const shown = new Set(asrViews.map((view) => view.model.id));
+    return models.filter(
+      (m) =>
+        m.provider === provider.id && m.category === "asr" && m.custom !== true && !shown.has(m.id),
+    );
+  }, [models, provider.id, asrViews]);
   /** The provider exposes an online ASR catalog (fetchable model list). */
   const hasAsrCatalog = provider.id === "openrouter";
   const baseModels = useMemo(
@@ -222,21 +225,24 @@ export function ProviderDetailPage({
     [models, provider.id],
   );
   const llmModels = useMemo(
-    () => visibleLlmModels(asRecord(config.llm), provider.id, models),
-    [config.llm, provider.id, models],
+    () => llmModelViews(config, provider.id, models),
+    [config, provider.id, models],
   );
   const hiddenLlmPresets = useMemo(() => {
-    const all = models.filter((m) => m.provider === provider.id && m.category === "llm");
-    return all.filter((m) => !llmModels.some((v) => v.preset?.id === m.id));
+    const shown = new Set(llmModels.map((view) => view.id));
+    return models.filter(
+      (m) =>
+        m.provider === provider.id && m.category === "llm" && m.custom !== true && !shown.has(m.id),
+    );
   }, [models, provider.id, llmModels]);
+  const activeLlm = activeLlmSelection(config);
   const currentLlm = useMemo(() => {
-    const llm = asRecord(config.llm);
-    const configuredProvider = typeof llm.provider === "string" ? llm.provider : "bytedance";
-    const activeProvider =
-      configuredProvider === "openai_compatible" ? "custom_openai" : configuredProvider;
-    return activeProvider === provider.id ? resolveDefaultLlmModel(llm, provider.id, models) : null;
-  }, [config.llm, provider.id, models]);
-  const activeAsrId = activeAsrModelId(config);
+    if (activeLlm?.provider !== provider.id) return null;
+    return llmModels.find((view) => view.id === activeLlm.model_id) ?? null;
+  }, [activeLlm, llmModels, provider.id]);
+  const activeAsr = activeAsrSelection(config);
+  const isAsrCurrent = (modelId: string) =>
+    activeAsr?.provider === provider.id && activeAsr.model_id === modelId;
 
   const isModelDownloaded = (m: RegistryModel) => m.type === "online" || downloaded.includes(m.id);
   const isDownloading = (id: string) => downloadProgress[id]?.status === "downloading";
@@ -279,40 +285,44 @@ export function ProviderDetailPage({
 
   const removeProvider = async () => {
     setRemoveProviderOpen(false);
-    if (await save((latest) => withoutProvider(latest, provider.id, providers, models))) onBack();
+    if (await save((latest) => withoutProvider(latest, provider.id))) onBack();
   };
 
   const removeAsrModel = async (model: RegistryModel) => {
     setModelModal(null);
-    if (!model.custom && model.type !== "offline") {
-      await save((latest) => withAsrModelVisible(latest, model.id, false, models));
+    if (model.category !== "asr") {
+      // Base models are shared files, not ASR entries: delete their files.
+      try {
+        await deleteModel(model.id);
+      } catch (error) {
+        showToast(errText(error), "error");
+        return;
+      }
+      await onDownloadedChange();
       return;
     }
-    try {
-      if (model.custom) await removeAsrModelEntry(model.id);
-      else await deleteModel(model.id);
-    } catch (error) {
-      showToast(errText(error), "error");
+    if (model.type === "offline") {
+      // Delete the downloaded files first: a failed deletion leaves the entry
+      // and the selection as they were.
+      try {
+        await deleteModel(model.id);
+      } catch (error) {
+        showToast(errText(error), "error");
+        return;
+      }
+      await save((latest) => withRemovedModel(latest, provider.id, "asr", model.id));
+      await onDownloadedChange();
+      return;
     }
-    await Promise.all([refresh(), model.custom ? onRegistryChange() : onDownloadedChange()]);
+    const saved = await save((latest) => withRemovedModel(latest, provider.id, "asr", model.id));
+    if (saved && (model.custom === true || model.engine === "openrouter")) onRegistryChange();
   };
-
-  /** Save the provider's LLM models as `change` makes them from the saved ones. */
-  const changeLlmModels = (change: (views: LlmModelView[]) => LlmModelEntry[]) =>
-    save((latest) =>
-      withLlmModels(
-        latest,
-        provider.id,
-        change(visibleLlmModels(asRecord(latest.llm), provider.id, models)),
-        models,
-      ),
-    );
 
   /**
    * Have the backend record the automatic reasoning step a detection settled
    * on for a saved model; `undefined` clears it. Only the backend records
-   * steps, so this is the settings page's one way to one. A failure is said
-   * rather than thrown: the model works without its step.
+   * steps. A failure is said rather than thrown: the model works without its
+   * step.
    */
   const recordStep = async (
     entryId: string,
@@ -327,26 +337,46 @@ export function ProviderDetailPage({
     }
   };
 
-  /** Catalog additions still open the saved model's configuration. */
+  /** Add an ASR entry; resolves to the reloaded registry, or undefined on failure. */
+  const addAsrEntry = async (
+    entry: ModelEntry<Config>,
+    useModel: boolean,
+  ): Promise<RegistryModel[] | undefined> => {
+    const saved = await save((latest) => {
+      const next = withAddedModel(latest, provider.id, "asr", entry);
+      return useModel
+        ? withActiveSelection(next, "asr", { provider: provider.id, model_id: entry.id })
+        : next;
+    });
+    if (!saved) return undefined;
+    return await onRegistryChange();
+  };
+
+  /** Catalog additions open the saved model's configuration. */
   const addAsrModelFlow = async (slug: string, displayName?: string) => {
-    const cleanName = displayName?.trim() || slug;
-    try {
-      const result = await addAsrModel(provider.id, slug, cleanName);
-      // The model is stored in config.yaml, so the config has to be reloaded
-      // alongside the registry.
-      const [updated] = await Promise.all([onRegistryChange(), refresh()]);
-      const added = updated.find((m) => m.id === result.id);
-      if (added) setModelModal({ kind: "asr", model: added });
-    } catch (error) {
-      showToast(errText(error), "error");
+    const trimmed = slug.trim();
+    if (!trimmed) return;
+    const id = customModelId(trimmed);
+    if (asrViews.some((view) => view.model.id === id || asrRequestModel(view.model) === trimmed)) {
+      showToast(t("ui.models.duplicate_model"), "error");
+      return;
     }
+    const entry: ModelEntry<Config> = {
+      id,
+      name: displayName?.trim() || trimmed,
+      request_model: trimmed,
+    };
+    const updated = await addAsrEntry(entry, false);
+    if (!updated) return;
+    const added = updated.find((m) => m.id === id && m.category === "asr");
+    setModelModal({ kind: "asr", model: added ?? openRouterAsrModel(entry) });
   };
 
   const modelEntry =
     modelModal?.kind === "llm"
       ? (() => {
           const view = llmModels.find((v) => v.id === modelModal.entryId);
-          return view ? { view, entry: toEntry(view) } : null;
+          return view ? { view, entry: toModelEntry(view) } : null;
         })()
       : null;
   // A save reloads the whole config before the edit comes back, which would
@@ -360,20 +390,17 @@ export function ProviderDetailPage({
   const duplicateNewModelId = llmModels.some(
     (model) => model.id === newModelId || viewRequestId(model) === newModelId,
   );
+  const asrView =
+    modelModal?.kind === "asr"
+      ? asrViews.find((view) => view.model.id === modelModal.model.id)
+      : undefined;
+  const asrModel = modelModal?.kind === "asr" ? (asrView?.model ?? modelModal.model) : null;
 
   /* ---------- credential cards ---------- */
 
-  const renderCredentialCard = (
-    scope: "shared" | "asr" | "llm",
-    fields: CredentialField[] | undefined,
-  ) => {
-    if (!fields || fields.length === 0) return null;
-    const values =
-      scope === "shared"
-        ? sharedCredentialValues(config, provider.id)
-        : scope === "llm"
-          ? llmCredentialValues(config, provider.id)
-          : asrCredentialValues(config, provider.id, models);
+  const renderCredentialCard = (scope: CredentialScope, fields: CredentialField[]) => {
+    if (fields.length === 0) return null;
+    const values = credentialValues(config, provider.id, scope);
 
     // Doubao auth-mode aware visibility (legacy App ID/Token vs v2 API Key).
     const doubaoMode = provider.id === "bytedance" ? effectiveDoubaoAuthMode(values) : null;
@@ -391,69 +418,36 @@ export function ProviderDetailPage({
         <SectionContent>
           <SectionItemList>
             {visibleFields.map((field, index) => {
-              const isDoubaoUrl =
-                scope === "asr" && provider.id === "bytedance" && field.key === "url";
-              const configuredUrl = String(values.url_base || values.url || "");
-              const raw = isDoubaoUrl
-                ? (configuredUrl || asrCredentialDefault(models, provider.id, "url")).replace(
-                    /\/bigmodel_(async|nostream)\/?$/,
-                    "",
-                  )
-                : String(
-                    (scope === "asr" && provider.id === "qwen" && field.key === "url"
-                      ? String(values.url ?? "").trim() ||
-                        asrCredentialDefault(models, provider.id, "url")
-                      : values[field.key]) ||
-                      (scope === "llm" && field.key === "url"
-                        ? provider.default_llm_url || ""
-                        : ""),
-                  );
-              const placeholder =
-                scope === "asr" && field.key === "url"
-                  ? asrCredentialDefault(models, provider.id, "url")
-                  : scope === "llm" && field.key === "url"
-                    ? (provider.default_llm_url ?? "")
-                    : undefined;
-              // Doubao URL renders as the mode select via FIELD_META.
-              const asrModel = models.find(
-                (m) => m.provider === provider.id && m.category === "asr",
-              );
-              const meta = resolveFieldMeta(
-                getFieldMeta(
-                  field.key,
-                  raw,
-                  scope === "asr" && !isDoubaoUrl ? asrModel?.id : undefined,
-                ),
-                t,
-              );
+              const stored =
+                typeof values[field.key] === "string" ? (values[field.key] as string) : "";
+              const fallback = credentialDefault(provider, scope, field.key);
+              const raw =
+                provider.id === "bytedance" && field.key === "auth_mode" && !stored
+                  ? (doubaoMode ?? "")
+                  : stored;
+              const meta = resolveFieldMeta(getFieldMeta(field.key, raw), t);
               if (field.type === "password") meta.type = "password";
-              if (scope === "llm" && provider.id === "qwen" && field.key === "url") {
-                meta.tooltip = t("field.qwen_llm_url.tooltip");
-                meta.placeholder = provider.default_llm_url;
+              if (provider.id === "qwen" && scope === "asr" && field.key === "url") {
+                meta.tooltip = t("field.qwen_url.tooltip");
               } else if (scope === "llm" && field.key === "url") {
-                meta.tooltip = t("field.llm_url.tooltip");
-                meta.placeholder = provider.default_llm_url || "https://api.example.com/v1";
+                meta.tooltip = t(
+                  provider.id === "qwen" ? "field.qwen_llm_url.tooltip" : "field.llm_url.tooltip",
+                );
               }
-              meta.placeholder = meta.placeholder ?? placeholder;
+              if (field.key === "url") {
+                const placeholder =
+                  fallback ||
+                  (scope === "llm" && provider.id !== "qwen"
+                    ? "https://api.example.com/v1"
+                    : meta.placeholder);
+                if (placeholder) meta.placeholder = placeholder;
+              } else if (fallback) {
+                meta.placeholder = fallback;
+              }
               const control = renderControl(meta, raw, (value) => {
-                void save((latest) => {
-                  if (scope === "shared")
-                    return withSharedCredential(
-                      latest,
-                      provider.id,
-                      field.key as "url" | "api_key",
-                      String(value),
-                    );
-                  if (scope === "llm")
-                    return withLlmCredential(
-                      latest,
-                      provider.id,
-                      field.key as "url",
-                      String(value),
-                    );
-                  if (isDoubaoUrl) return withDoubaoBaseUrl(latest, String(value));
-                  return withAsrCredential(latest, provider.id, field.key, String(value), models);
-                });
+                void save((latest) =>
+                  withCredential(latest, provider.id, scope, field.key, String(value)),
+                );
               });
               return (
                 <SectionItem
@@ -540,7 +534,7 @@ export function ProviderDetailPage({
             </span>
           )}
         </span>
-        {downloadedNow && activeAsrId === model.id && (
+        {downloadedNow && isAsrCurrent(model.id) && (
           <Badge variant="accent" size="xs" className="pointer-events-none relative shrink-0">
             {t("ui.models.current_badge")}
           </Badge>
@@ -612,8 +606,8 @@ export function ProviderDetailPage({
         <div className="space-y-2">
           <Section aria-label={t("ui.models.asr_models")}>
             <SectionRows>
-              {asrModels.map(renderAsrRow)}
-              {asrModels.length === 0 && (
+              {asrViews.map(({ model }) => renderAsrRow(model))}
+              {asrViews.length === 0 && (
                 <p className="px-4 py-3 text-center text-sm text-text-muted">
                   {t("ui.models.no_models")}
                 </p>
@@ -665,8 +659,8 @@ export function ProviderDetailPage({
     );
   };
 
-  const sharedFields = provider.credentials?.shared?.fields;
-  const activeCapFields = provider.credentials?.[tab]?.fields;
+  const sharedFields = credentialFields(provider, "shared");
+  const activeCapFields = credentialFields(provider, tab);
 
   return (
     <section aria-label={providerName} className="space-y-3">
@@ -715,7 +709,7 @@ export function ProviderDetailPage({
         </div>
       </div>
       {renderCredentialCard("shared", sharedFields)}
-      {activeCapFields && renderCredentialCard(tab, activeCapFields)}
+      {renderCredentialCard(tab, activeCapFields)}
 
       {hasAsr && (tab === "asr" || !showTabs) && renderModelSection("asr")}
       {baseModels.length > 0 && (tab === "asr" || !showTabs) && (
@@ -727,56 +721,51 @@ export function ProviderDetailPage({
       {hasLlm && (tab === "llm" || !showTabs) && renderModelSection("llm")}
 
       {/* Modal */}
-      {modelModal?.kind === "asr" && (
+      {modelModal?.kind === "asr" && asrModel && (
         <AsrModelConfigModal
-          key={modelModal.model.id}
-          model={modelModal.model}
-          isCurrent={activeAsrId === modelModal.model.id}
-          defaultDisabled={!isModelDownloaded(modelModal.model)}
+          key={asrModel.id}
+          model={asrModel}
+          isCurrent={isAsrCurrent(asrModel.id)}
+          defaultDisabled={!isModelDownloaded(asrModel)}
           onSetDefault={
-            modelModal.model.category === "asr"
+            asrModel.category === "asr"
               ? () => {
-                  void saveAudio((audio) => ({ ...audio, provider: modelModal.model.id }));
+                  void save((latest) =>
+                    withActiveSelection(latest, "asr", {
+                      provider: provider.id,
+                      model_id: asrModel.id,
+                    }),
+                  );
                 }
               : undefined
           }
           testTarget={
-            modelModal.model.category === "asr"
+            asrModel.category === "asr"
               ? {
                   providerId: provider.id,
-                  modelId: modelModal.model.id,
+                  modelId: asrModel.id,
                   capability: "asr",
                   getConfig: () => testConfig.current,
                   showToast,
-                  disabled: !isModelDownloaded(modelModal.model),
+                  disabled: !isModelDownloaded(asrModel),
                 }
               : undefined
           }
           onClose={() => setModelModal(null)}
-          userConfig={(() => {
-            const audio = asRecord(config.audio);
-            const modelConfig = asRecord(audio[modelModal.model.id]);
-            if (modelModal.model.id !== "doubao-streaming") return modelConfig;
-            const credentials = asRecord(asRecord(audio.credentials).bytedance);
-            const url = String(
-              credentials.url_base
-                ? modelConfig.url || credentials.url || ""
-                : credentials.url || modelConfig.url || "",
-            );
-            return {
-              ...modelConfig,
-              ...(url
-                ? {
-                    url: url.endsWith("/bigmodel_nostream")
-                      ? "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream"
-                      : "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
-                  }
-                : {}),
-            };
-          })()}
+          userConfig={asrView?.entry.params}
+          requestModel={asrModel.request_model ?? ""}
+          onRequestModelChange={
+            asrModel.engine === "openrouter"
+              ? (value) => {
+                  void save((latest) =>
+                    withModelRequestModel(latest, provider.id, "asr", asrModel.id, value),
+                  );
+                }
+              : undefined
+          }
           asrDefaults={asrDefaults}
           onConfigChange={(modelId, patch) => {
-            if (modelModal.model.category === "vad") {
+            if (asrModel.category === "vad") {
               void saveAudio((audio) => {
                 const defaults = asRecord(audio.asr_defaults);
                 const vad = { ...asRecord(defaults.vad), ...asRecord(patch.vad) };
@@ -784,19 +773,12 @@ export function ProviderDetailPage({
               });
               return;
             }
-            void saveAudio((audio) => {
-              if (modelId === "doubao-streaming" && typeof patch.url === "string") {
-                const credentials = asRecord(audio.credentials);
-                const bytedance = { ...asRecord(credentials.bytedance) };
-                const legacyUrl = bytedance.url || asRecord(audio[modelId]).url;
-                if (!bytedance.url_base && typeof legacyUrl === "string") {
-                  bytedance.url_base = legacyUrl.replace(/\/bigmodel_(async|nostream)\/?$/, "");
-                }
-                delete bytedance.url;
-                audio.credentials = { ...credentials, bytedance };
-              }
-              const current = asRecord(audio[modelId]);
-              const next = isQwenModel(modelId) ? normalizeQwenSettings(current) : { ...current };
+            void save((latest) => {
+              const view = asrModelViews(latest, provider.id, models).find(
+                (candidate) => candidate.model.id === modelId,
+              );
+              const current = asRecord(view?.entry.params);
+              const next: Config = { ...current };
               for (const [key, value] of Object.entries(patch)) {
                 if (isNested(value) && isRecordValue(next[key])) {
                   next[key] = { ...(next[key] as Config), ...(value as Config) };
@@ -804,25 +786,23 @@ export function ProviderDetailPage({
                   next[key] = value;
                 }
               }
-              return { ...audio, [modelId]: next };
+              return withModelParams(latest, provider.id, "asr", modelId, next);
             });
           }}
           onReset={(modelId) => {
-            void saveAudio((audio) => {
-              if (modelModal.model.category === "vad") {
+            void save((latest) => {
+              if (asrModel.category === "vad") {
+                const audio = asRecord(clonePlain(asRecord(latest.audio)));
                 const defaults = { ...asRecord(audio.asr_defaults) };
                 delete defaults.vad;
-                return { ...audio, asr_defaults: defaults };
+                return { ...clonePlain(latest), audio: { ...audio, asr_defaults: defaults } };
               }
-              delete audio[modelId];
-              return audio;
+              return withModelParams(latest, provider.id, "asr", modelId, undefined);
             });
           }}
           onRemove={(model) => void removeAsrModel(model)}
           removeLabel={
-            modelModal.model.type === "offline"
-              ? t("ui.models.delete_files")
-              : t("ui.models.remove_model")
+            asrModel.type === "offline" ? t("ui.models.delete_files") : t("ui.models.remove_model")
           }
         />
       )}
@@ -838,9 +818,13 @@ export function ProviderDetailPage({
           showToast={showToast}
           onModelIdHelp={() => showToast(t("ui.models.model_id_description"), "success")}
           isCurrent={currentLlm?.id === modelEntry.entry.id}
-          onSetDefault={() =>
-            void save((latest) => withDefaultLlmModel(latest, provider.id, modelEntry.entry.id))
-          }
+          onSetDefault={() => {
+            const selection: ModelSelection = {
+              provider: provider.id,
+              model_id: modelEntry.entry.id,
+            };
+            void save((latest) => withActiveSelection(latest, "llm", selection));
+          }}
           testTarget={{
             providerId: provider.id,
             modelId: modelEntry.entry.id,
@@ -862,18 +846,18 @@ export function ProviderDetailPage({
           onChange={(entry) => {
             const seq = ++edits.current;
             setPendingEdit({ entry, seq });
-            return changeLlmModels((views) =>
-              views.map((v) => (v.id === entry.id ? entry : toEntry(v))),
-            ).then((saved) => {
-              // A later edit may have replaced it; that one is still being saved.
-              setPendingEdit((current) => (current?.seq === seq ? null : current));
-              return saved;
-            });
+            return save((latest) => withModelEntry(latest, provider.id, "llm", entry)).then(
+              (saved) => {
+                // A later edit may have replaced it; that one is still being saved.
+                setPendingEdit((current) => (current?.seq === seq ? null : current));
+                return saved;
+              },
+            );
           }}
           onRemove={() => {
             setModelModal(null);
-            void changeLlmModels((views) =>
-              views.filter((v) => v.id !== modelEntry.entry.id).map(toEntry),
+            void save((latest) =>
+              withRemovedModel(latest, provider.id, "llm", modelEntry.entry.id),
             );
           }}
         />
@@ -896,12 +880,10 @@ export function ProviderDetailPage({
             capability: "llm",
             disabled: savingModel || !newModelId || duplicateNewModelId,
             getConfig: () =>
-              withLlmModels(
-                testConfig.current,
-                provider.id,
-                [...llmModels.map(toEntry), { ...newModel, id: newModelId }],
-                models,
-              ),
+              withAddedModel(testConfig.current, provider.id, "llm", {
+                ...newModel,
+                id: newModelId,
+              }),
             showToast,
           }}
           onClose={() => {
@@ -913,19 +895,16 @@ export function ProviderDetailPage({
             setSavingModel(true);
             try {
               const saved = await save((latest) => {
-                const next = withLlmModels(
-                  latest,
-                  provider.id,
-                  [
-                    ...visibleLlmModels(asRecord(latest.llm), provider.id, models).map(toEntry),
-                    added,
-                  ],
-                  models,
-                );
-                return useModel ? withDefaultLlmModel(next, provider.id, added.id) : next;
+                const next = withAddedModel(latest, provider.id, "llm", added);
+                return useModel
+                  ? withActiveSelection(next, "llm", {
+                      provider: provider.id,
+                      model_id: added.id,
+                    })
+                  : next;
               });
               // The model is saved now, so the step found for it can be recorded.
-              if (saved && step) await recordStep(added.id, added.model_id, step);
+              if (saved && step) await recordStep(added.id, added.request_model, step);
               if (saved) setNewModel(null);
             } finally {
               setSavingModel(false);
@@ -946,25 +925,36 @@ export function ProviderDetailPage({
               disabled={savingModel || !newAsrModel.slug.trim()}
               onAdd={(useModel) => {
                 const slug = newAsrModel.slug.trim();
-                if (asrModels.some((model) => asrModelSlug(model) === slug)) {
+                if (!slug) return;
+                const id = customModelId(slug);
+                if (
+                  asrViews.some(
+                    (view) => view.model.id === id || asrRequestModel(view.model) === slug,
+                  )
+                ) {
                   showToast(t("ui.models.duplicate_model"), "error");
                   return;
                 }
-                const language = newAsrModel.language.trim() || undefined;
+                const language = newAsrModel.language.trim();
                 const temperature = newAsrModel.temperature.trim()
                   ? Number(newAsrModel.temperature)
                   : undefined;
+                const params: Config = {};
+                if (language) params.language = language;
+                if (temperature !== undefined && Number.isFinite(temperature)) {
+                  params.temperature = temperature;
+                }
+                const entry: ModelEntry<Config> = {
+                  id,
+                  name: newAsrModel.name.trim() || slug,
+                  request_model: slug,
+                  ...(Object.keys(params).length > 0 ? { params } : {}),
+                };
                 setSavingModel(true);
-                void addAsrModel(provider.id, slug, newAsrModel.name.trim() || slug, {
-                  useModel,
-                  language,
-                  temperature,
-                })
-                  .then(async () => {
-                    await Promise.all([onRegistryChange(), refresh()]);
-                    setNewAsrModel(null);
+                void addAsrEntry(entry, useModel)
+                  .then((updated) => {
+                    if (updated) setNewAsrModel(null);
                   })
-                  .catch((error) => showToast(errText(error), "error"))
                   .finally(() => setSavingModel(false));
               }}
             />
@@ -1035,7 +1025,9 @@ export function ProviderDetailPage({
         remoteModels={
           tab === "llm"
             ? remoteModels.filter((m) => !llmModels.some((v) => viewRequestId(v) === m.id))
-            : remoteModels.filter((m) => !asrModels.some((v) => asrModelSlug(v) === m.id))
+            : remoteModels.filter(
+                (m) => !asrViews.some((v) => asrRequestModel(v.model) === m.id.trim()),
+              )
         }
         fetching={fetchingModels}
         onFetch={
@@ -1049,16 +1041,17 @@ export function ProviderDetailPage({
         }}
         onRestorePreset={(modelId) => {
           if (tab === "asr") {
-            void save((latest) => withAsrModelVisible(latest, modelId, true, models)).then(
-              (success) => {
-                const model = models.find((entry) => entry.id === modelId);
-                if (success && model) setModelModal({ kind: "asr", model });
+            const model = models.find((entry) => entry.id === modelId && entry.category === "asr");
+            if (!model) return;
+            void save((latest) => withAddedModel(latest, provider.id, "asr", { id: modelId })).then(
+              (saved) => {
+                if (saved) setModelModal({ kind: "asr", model });
               },
             );
           } else {
-            void changeLlmModels((views) => [...views.map(toEntry), { id: modelId }]).then(
-              (success) => {
-                if (success) setModelModal({ kind: "llm", entryId: modelId });
+            void save((latest) => withAddedModel(latest, provider.id, "llm", { id: modelId })).then(
+              (saved) => {
+                if (saved) setModelModal({ kind: "llm", entryId: modelId });
               },
             );
           }
@@ -1068,15 +1061,15 @@ export function ProviderDetailPage({
             void addAsrModelFlow(id, name);
             return;
           }
-          if (llmModels.some((model) => viewRequestId(model) === id)) return;
+          if (llmModels.some((model) => model.id === id || viewRequestId(model) === id)) return;
           // The catalog may already say where the automatic reasoning starts.
           const decided =
             provider.id === "openrouter"
               ? catalogAutoStep(remoteModels.find((model) => model.id === id)?.reasoning)
               : undefined;
-          void changeLlmModels((views) => [...views.map(toEntry), { id, name }]).then(
-            async (success) => {
-              if (!success) return;
+          void save((latest) => withAddedModel(latest, provider.id, "llm", { id, name })).then(
+            async (saved) => {
+              if (!saved) return;
               if (decided && decided !== "none") await recordStep(id, undefined, decided);
               setModelModal({ kind: "llm", entryId: id, detect: decided === undefined });
             },
@@ -1104,21 +1097,6 @@ export function ProviderDetailPage({
       <Toast toast={toast} />
     </section>
   );
-}
-
-function toEntry(v: {
-  id: string;
-  name?: string;
-  modelIdOverride?: string;
-  params?: LlmModelEntry["params"];
-}): LlmModelEntry {
-  return { id: v.id, name: v.name, model_id: v.modelIdOverride, params: v.params };
-}
-
-/** Upstream model slug of an ASR registry entry (`default_config.model`). */
-function asrModelSlug(model: RegistryModel): string {
-  const slug = model.default_config?.model;
-  return typeof slug === "string" ? slug : "";
 }
 
 function isNested(value: unknown): boolean {

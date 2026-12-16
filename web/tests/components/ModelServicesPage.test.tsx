@@ -37,14 +37,26 @@ vi.mock("@/settings/bridge", () => ({
 const localModel = (registry.models as RegistryModel[]).find(
   (m) => m.provider === "local_asr" && m.category === "asr",
 ) as RegistryModel;
+
+function localConfig() {
+  return {
+    providers: {
+      local_asr: { asr: { models: [{ id: localModel.id }] } },
+    },
+    active: {
+      asr: { provider: "local_asr", model_id: localModel.id },
+      llm: null,
+    },
+  };
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.config = { audio: { provider: localModel.id }, llm: { provider: "bytedance" } };
+  mocks.config = localConfig();
   mocks.downloaded = [localModel.id];
   mocks.getDownloaded.mockImplementation(async () => [...mocks.downloaded]);
   mocks.deleteModel.mockImplementation(async () => {
     mocks.downloaded = [];
-    mocks.config = { ...mocks.config, audio: { provider: "" } };
   });
   mocks.refresh.mockResolvedValue(undefined);
   // Whole-config saves as the settings provider runs them: one at a time, and
@@ -52,7 +64,9 @@ beforeEach(() => {
   let queue = Promise.resolve();
   mocks.replace.mockImplementation((build: (current: Record<string, unknown>) => unknown) => {
     const pending = queue.then(async () => {
-      await mocks.save(build(mocks.config));
+      const next = build(mocks.config);
+      await mocks.save(next);
+      mocks.config = next as Record<string, unknown>;
       await mocks.refresh();
     });
     queue = pending.catch(() => {});
@@ -73,19 +87,19 @@ test("deleting the active local model clears the default without selecting anoth
   fireEvent.click(screen.getByRole("button", { name: /本地语音识别模型/ }));
   fireEvent.click(screen.getByRole("button", { name: `配置 ${localModel.name}` }));
   fireEvent.click(screen.getByRole("button", { name: "删除模型文件" }));
-  const download = await waitFor(() => {
-    const updatedRow = screen
-      .getByText(localModel.name, { exact: true })
-      .closest(".group") as HTMLElement;
-    const row = within(updatedRow);
-    expect(row.queryByText("当前使用")).not.toBeInTheDocument();
-    return row.getByRole("button", { name: "下载" });
-  });
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: `配置 ${localModel.name}` }),
+    ).not.toBeInTheDocument(),
+  );
   expect(mocks.deleteModel).toHaveBeenCalledWith(localModel.id);
+  expect(mocks.save).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      providers: { local_asr: { asr: { models: [] } } },
+      active: { asr: null, llm: null },
+    }),
+  );
   expect(mocks.refresh).toHaveBeenCalled();
-  expect(mocks.save).not.toHaveBeenCalled();
-  fireEvent.click(download);
-  expect(mocks.downloadModel).toHaveBeenCalledWith(localModel.id);
   fireEvent.click(screen.getByRole("button", { name: /本地语音识别模型/ }));
   expect(asr).toHaveValue("");
   expect(
@@ -93,6 +107,27 @@ test("deleting the active local model clears the default without selecting anoth
       name: new RegExp(localModel.name),
     }),
   ).not.toBeInTheDocument();
+
+  // Adding the built-in model again starts from the catalog defaults.
+  fireEvent.click(screen.getByRole("button", { name: /本地语音识别模型/ }));
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  fireEvent.click(await screen.findByText(localModel.name));
+  await waitFor(() =>
+    expect(mocks.save.mock.calls.at(-1)?.[0].providers).toEqual({
+      local_asr: { asr: { models: [{ id: localModel.id }] } },
+    }),
+  );
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Close modal" }));
+  const download = await waitFor(() => {
+    const updatedRow = screen
+      .getByText(localModel.name, { exact: true })
+      .closest(".group") as HTMLElement;
+    return within(updatedRow).getByRole("button", { name: "下载" });
+  });
+  fireEvent.click(download);
+  expect(mocks.downloadModel).toHaveBeenCalledWith(localModel.id);
 });
 
 test("a failed local model deletion keeps the current selection", async () => {
@@ -103,42 +138,35 @@ test("a failed local model deletion keeps the current selection", async () => {
   fireEvent.click(screen.getByRole("button", { name: `配置 ${localModel.name}` }));
   fireEvent.click(screen.getByRole("button", { name: "删除模型文件" }));
   expect(await screen.findByText("Cannot delete the model")).toBeInTheDocument();
-  expect(asr).toHaveValue(localModel.id);
+  expect(asr).toHaveValue(`local_asr::${localModel.id}`);
   expect(mocks.save).not.toHaveBeenCalled();
 });
 
-test("shows a migrated custom OpenAI default and preserves an explicitly empty ASR default", async () => {
+test("shows the saved selections and leaves unselected capabilities empty", async () => {
   mocks.config = {
-    audio: { provider: "" },
-    llm: {
-      provider: "custom_openai",
-      default_model: "my-legacy-model",
-      custom_openai: { models: [{ id: "my-legacy-model" }] },
+    providers: {
+      custom_openai: { llm: { models: [{ id: "my-model" }] } },
+      bytedance: { llm: { models: [{ id: "doubao-seed-1-6-flash" }] } },
+    },
+    active: {
+      asr: null,
+      llm: { provider: "custom_openai", model_id: "my-model" },
     },
   };
   render(<ModelServicesPage />);
   const llm = await screen.findByRole("combobox", { name: "大语言（可选）" });
-  await waitFor(() => expect(llm).toHaveValue("custom_openai::my-legacy-model"));
-  expect(screen.getByRole("combobox", { name: "语音识别" })).not.toHaveValue("doubao-streaming");
+  await waitFor(() => expect(llm).toHaveValue("custom_openai::my-model"));
+  const asr = screen.getByRole("combobox", { name: "语音识别" });
+  await waitFor(() => expect(asr).toBeEnabled());
+  expect(asr).toHaveValue("");
+  expect(mocks.save).not.toHaveBeenCalled();
 });
 
-test("uses the backend default provider when the saved provider is omitted", async () => {
+test("keeps ASR unselected when no selection is saved and Doubao is available", async () => {
   mocks.config = {
-    llm: {
-      default_model: "doubao-seed-1-6-flash",
-      bytedance: { models: [{ id: "doubao-seed-1-6-flash" }] },
-    },
+    providers: { bytedance: { asr: { models: [{ id: "doubao-streaming" }] } } },
+    active: { asr: null, llm: null },
   };
-  render(<ModelServicesPage />);
-  await waitFor(() =>
-    expect(screen.getByRole("combobox", { name: "大语言（可选）" })).toHaveValue(
-      "bytedance::doubao-seed-1-6-flash",
-    ),
-  );
-});
-
-test("keeps ASR unselected when the saved model is omitted and Doubao is available", async () => {
-  mocks.config = { model_providers: { added: ["bytedance"] } };
   render(<ModelServicesPage />);
   const asr = await screen.findByRole("combobox", { name: "语音识别" });
   await waitFor(() => expect(asr).toBeEnabled());
@@ -150,14 +178,12 @@ test("keeps ASR unselected when the saved model is omitted and Doubao is availab
 test("keeps the first LLM candidate unselected until the user sets it as default", async () => {
   const model = "deepseek-v4-flash";
   const value = `deepseek::${model}`;
-  const initialLlm = {
-    provider: "bytedance",
-    bytedance: { models: [] },
-    deepseek: { models: [{ id: model }] },
-  };
   mocks.config = {
-    model_providers: { added: ["bytedance", "deepseek"] },
-    llm: initialLlm,
+    providers: {
+      bytedance: { llm: { models: [] } },
+      deepseek: { llm: { models: [{ id: model }] } },
+    },
+    active: { asr: null, llm: null },
   };
   const view = render(<ModelServicesPage />);
   const llm = screen.getByRole<HTMLSelectElement>("combobox", { name: "大语言（可选）" });
@@ -170,11 +196,10 @@ test("keeps the first LLM candidate unselected until the user sets it as default
   await waitFor(() =>
     expect(mocks.save).toHaveBeenCalledExactlyOnceWith({
       ...mocks.config,
-      llm: { ...initialLlm, provider: "deepseek", default_model: model },
+      active: { asr: null, llm: { provider: "deepseek", model_id: model } },
     }),
   );
   await waitFor(() => expect(mocks.refresh).toHaveBeenCalledOnce());
-  mocks.config = mocks.save.mock.calls[0][0];
   view.rerender(<ModelServicesPage />);
   expect(llm).toHaveValue(value);
 });
@@ -182,29 +207,29 @@ test("keeps the first LLM candidate unselected until the user sets it as default
 test("a default picked while another is still being saved keeps that one", async () => {
   const model = "deepseek-v4-flash";
   mocks.config = {
-    model_providers: { added: ["bytedance", "deepseek"] },
-    audio: { provider: "" },
-    llm: {
-      provider: "bytedance",
-      bytedance: { models: [] },
-      deepseek: { models: [{ id: model }] },
+    providers: {
+      bytedance: {
+        asr: { models: [{ id: "doubao-streaming" }] },
+        llm: { models: [] },
+      },
+      deepseek: { llm: { models: [{ id: model }] } },
     },
+    active: { asr: null, llm: null },
   };
   const view = render(<ModelServicesPage />);
   let written: () => void = () => {};
-  mocks.save.mockImplementationOnce(async (next) => {
-    // The speech default is slow to write: the LLM default is picked meanwhile.
+  mocks.save.mockImplementationOnce(async () => {
+    // The speech default is slow to save: the LLM default is picked meanwhile.
     await new Promise<void>((resolve) => {
       written = resolve;
     });
-    mocks.config = next;
   });
   mocks.refresh.mockImplementation(async () => view.rerender(<ModelServicesPage />));
   const asr = await screen.findByRole("combobox", { name: "语音识别" });
   const llm = screen.getByRole<HTMLSelectElement>("combobox", { name: "大语言（可选）" });
   await waitFor(() => expect(llm).toBeEnabled());
 
-  fireEvent.change(asr, { target: { value: "doubao-streaming" } });
+  fireEvent.change(asr, { target: { value: "bytedance::doubao-streaming" } });
   fireEvent.change(llm, { target: { value: `deepseek::${model}` } });
   await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
 
@@ -212,20 +237,23 @@ test("a default picked while another is still being saved keeps that one", async
   await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
   // The later save is built on the earlier one, so it carries both picks.
   expect(mocks.save.mock.calls[1][0]).toMatchObject({
-    audio: { provider: "doubao-streaming" },
-    llm: { provider: "deepseek", default_model: model },
+    active: {
+      asr: { provider: "bytedance", model_id: "doubao-streaming" },
+      llm: { provider: "deepseek", model_id: model },
+    },
   });
 });
 
 test("keeps the existing LLM default when another provider gets a model", async () => {
-  const activeLlm = {
-    provider: "bytedance",
-    default_model: "doubao-seed-1-6-flash",
-    bytedance: { models: [{ id: "doubao-seed-1-6-flash" }] },
-  };
   mocks.config = {
-    model_providers: { added: ["deepseek", "bytedance"] },
-    llm: { ...activeLlm, deepseek: { models: [] } },
+    providers: {
+      bytedance: { llm: { models: [{ id: "doubao-seed-1-6-flash" }] } },
+      deepseek: { llm: { models: [] } },
+    },
+    active: {
+      asr: null,
+      llm: { provider: "bytedance", model_id: "doubao-seed-1-6-flash" },
+    },
   };
   const view = render(<ModelServicesPage />);
   const llm = screen.getByRole<HTMLSelectElement>("combobox", { name: "大语言（可选）" });
@@ -233,7 +261,10 @@ test("keeps the existing LLM default when another provider gets a model", async 
 
   mocks.config = {
     ...mocks.config,
-    llm: { ...activeLlm, deepseek: { models: [{ id: "deepseek-v4-flash" }] } },
+    providers: {
+      bytedance: { llm: { models: [{ id: "doubao-seed-1-6-flash" }] } },
+      deepseek: { llm: { models: [{ id: "deepseek-v4-flash" }] } },
+    },
   };
   view.rerender(<ModelServicesPage />);
   expect(Array.from(llm.options, (option) => option.value)).toContain(
@@ -244,19 +275,29 @@ test("keeps the existing LLM default when another provider gets a model", async 
 });
 
 test("failed default save shows an error without reporting success", async () => {
+  mocks.config = {
+    providers: { qwen: { asr: { models: [{ id: "qwen-asr-streaming" }] } } },
+    active: { asr: null, llm: null },
+  };
   mocks.save.mockRejectedValueOnce({
     code: "asr.config_field_invalid",
-    params: { field: "audio.qwen-asr-streaming.language_hints" },
+    params: { field: "providers.qwen.asr.models.qwen-asr-streaming.params.language_hints" },
   });
   render(<ModelServicesPage />);
   const asr = await screen.findByRole("combobox", { name: "语音识别" });
-  fireEvent.change(asr, { target: { value: "" } });
-  expect(await screen.findByText(/audio.qwen-asr-streaming.language_hints/)).toBeInTheDocument();
+  await waitFor(() => expect(asr).toBeEnabled());
+  fireEvent.change(asr, { target: { value: "qwen::qwen-asr-streaming" } });
+  expect(
+    await screen.findByText(/providers.qwen.asr.models.qwen-asr-streaming.params.language_hints/),
+  ).toBeInTheDocument();
   expect(mocks.refresh).not.toHaveBeenCalled();
 });
 
 test("failed provider save keeps the catalog open and does not navigate", async () => {
-  mocks.config = { model_providers: { added: ["local_asr"] }, audio: { provider: localModel.id } };
+  mocks.config = {
+    providers: { local_asr: { asr: { models: [{ id: localModel.id }] } } },
+    active: { asr: { provider: "local_asr", model_id: localModel.id }, llm: null },
+  };
   mocks.save.mockRejectedValueOnce("Cannot save settings");
   render(<ModelServicesPage />);
   await screen.findByRole("combobox", { name: "语音识别" });
@@ -270,8 +311,11 @@ test("failed provider save keeps the catalog open and does not navigate", async 
 
 test("provider editing and the inline catalog are mutually exclusive", async () => {
   mocks.config = {
-    model_providers: { added: ["bytedance", "local_asr"] },
-    audio: { provider: localModel.id },
+    providers: {
+      bytedance: {},
+      local_asr: { asr: { models: [{ id: localModel.id }] } },
+    },
+    active: { asr: { provider: "local_asr", model_id: localModel.id }, llm: null },
   };
   render(<ModelServicesPage />);
   const doubao = await screen.findByRole("button", { name: /^火山引擎/ });
@@ -291,14 +335,12 @@ test("provider editing and the inline catalog are mutually exclusive", async () 
 });
 
 test("adding an inline provider saves it, closes the catalog and opens its editor", async () => {
-  mocks.config = { model_providers: { added: ["local_asr"] }, audio: { provider: localModel.id } };
+  mocks.config = {
+    providers: { local_asr: { asr: { models: [{ id: localModel.id }] } } },
+    active: { asr: { provider: "local_asr", model_id: localModel.id }, llm: null },
+  };
   const view = render(<ModelServicesPage />);
-  mocks.save.mockImplementationOnce(async (config) => {
-    mocks.config = config;
-  });
-  mocks.refresh.mockImplementationOnce(async () => {
-    view.rerender(<ModelServicesPage />);
-  });
+  mocks.refresh.mockImplementation(async () => view.rerender(<ModelServicesPage />));
   fireEvent.click(await screen.findByRole("button", { name: /显示其余/ }));
   fireEvent.click(await screen.findByRole("button", { name: /DeepSeek/ }));
   await waitFor(() =>
@@ -307,7 +349,10 @@ test("adding an inline provider saves it, closes the catalog and opens its edito
       "true",
     ),
   );
-  expect(mocks.save.mock.calls.at(-1)?.[0].model_providers.added).toContain("deepseek");
+  expect(mocks.save.mock.calls.at(-1)?.[0].providers).toEqual({
+    local_asr: { asr: { models: [{ id: localModel.id }] } },
+    deepseek: {},
+  });
   expect(document.getElementById("provider-catalog")).toHaveAttribute("inert");
   expect(await screen.findByRole("region", { name: "DeepSeek" })).toBeInTheDocument();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -315,19 +360,16 @@ test("adding an inline provider saves it, closes the catalog and opens its edito
 
 test("fresh installs show only Add Provider and adding one does not seed models", async () => {
   mocks.config = {
-    model_providers: { added: [] },
-    audio: { provider: "", models: [] },
-    llm: { provider: "" },
+    config_version: 2,
+    app: {},
+    audio: { asr_defaults: {} },
+    providers: {},
+    active: { asr: null, llm: null },
   };
   const providerName = registry.providers.find((provider) => provider.id === "bytedance")?.name;
   expect(providerName).toBeTruthy();
   const view = render(<ModelServicesPage />);
-  mocks.save.mockImplementationOnce(async (config) => {
-    mocks.config = config;
-  });
-  mocks.refresh.mockImplementationOnce(async () => {
-    view.rerender(<ModelServicesPage />);
-  });
+  mocks.refresh.mockImplementation(async () => view.rerender(<ModelServicesPage />));
   const add = await waitFor(() => {
     const button = screen.getByRole("button", { name: "添加供应商" });
     expect(button).toBeEnabled();
@@ -341,9 +383,9 @@ test("fresh installs show only Add Provider and adding one does not seed models"
   fireEvent.click(await screen.findByRole("button", { name: new RegExp(`^${providerName}`) }));
   await screen.findByRole("tab", { name: "语音识别" });
   expect(mocks.save.mock.calls.at(-1)?.[0]).toMatchObject({
-    model_providers: { added: ["bytedance"] },
-    audio: { models: [] },
-    llm: { bytedance: { models: [] } },
+    providers: { bytedance: {} },
+    audio: { asr_defaults: {} },
+    active: { asr: null, llm: null },
   });
   expect(screen.queryByRole("button", { name: /^配置 / })).toBeNull();
   fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
@@ -379,7 +421,9 @@ test("keeps real model selectors mounted until all dependencies are ready", asyn
   await act(async () => finishDefaults({ ...registry.defaults.asr, vad: registry.defaults.vad }));
   expect(screen.getByRole("combobox", { name: "语音识别" })).toBeVisible();
   await act(async () => finishDownloaded([localModel.id]));
-  expect(screen.getByRole("combobox", { name: "语音识别" })).toHaveValue(localModel.id);
+  expect(screen.getByRole("combobox", { name: "语音识别" })).toHaveValue(
+    `local_asr::${localModel.id}`,
+  );
   expect(view.container.querySelector('[aria-busy="true"]')).toBeNull();
 });
 

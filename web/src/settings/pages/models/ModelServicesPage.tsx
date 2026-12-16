@@ -32,16 +32,17 @@ import {
 import { clonePlain } from "@/settings/lib/clone";
 import { type AsrDefaults, localizedModelFields } from "@/settings/lib/model";
 import {
-  activeAsrModelId,
+  activeAsrSelection,
   activeLlmSelection,
   allVisibleLlmModels,
   asRecord,
   catalogProviders,
   localizedProviderFields,
+  type ModelSelection,
   selectableAsrModels,
   visibleProviders,
+  withActiveSelection,
   withAddedProvider,
-  withDefaultLlmModel,
 } from "@/settings/lib/providers";
 import { useSettings } from "@/settings/SettingsProvider";
 import type { RegistryModel, RegistryProvider } from "@/settings/types/models";
@@ -164,14 +165,8 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
 
   /* ---------- derived ---------- */
 
-  const visible = useMemo(
-    () => visibleProviders(config, providers, models),
-    [config, providers, models],
-  );
-  const catalog = useMemo(
-    () => catalogProviders(config, providers, models),
-    [config, providers, models],
-  );
+  const visible = useMemo(() => visibleProviders(config, providers), [config, providers]);
+  const catalog = useMemo(() => catalogProviders(config, providers), [config, providers]);
 
   const asrCandidates = useMemo(
     () => selectableAsrModels(config, providers, models, downloaded),
@@ -182,8 +177,10 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
     [config, providers, models],
   );
 
-  const activeAsrId = activeAsrModelId(config);
-  const defaultLlm = activeLlmSelection(asRecord(config.llm), llmCandidates, models);
+  const activeAsr = activeAsrSelection(config);
+  const activeLlm = activeLlmSelection(config);
+  const selectionValue = (selection: ModelSelection | null) =>
+    selection ? `${selection.provider}::${selection.model_id}` : "";
 
   const pageRef = useRef<HTMLDivElement>(null);
   const focusedSetupTarget = useRef<ModelSetupTarget | null>(null);
@@ -248,16 +245,13 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
               disabled={modelsLoading}
               setupTarget="models-default-asr"
               label={t("ui.models.tab_asr")}
-              value={activeAsrId}
+              value={selectionValue(activeAsr)}
               options={asrCandidates.map(({ provider, model }) => ({
-                value: model.id,
+                value: `${provider.id}::${model.id}`,
                 label: `${localizedProviderFields(provider, i18n.language).name} / ${localizedModelFields(model, i18n.language).name}`,
               }))}
-              onChange={(modelId) =>
-                void save((latest) => ({
-                  ...clonePlain(latest),
-                  audio: { ...asRecord(latest.audio), provider: modelId },
-                }))
+              onChange={(value) =>
+                void save((latest) => withActiveSelection(latest, "asr", parseSelection(value)))
               }
             />
             <DefaultsRow
@@ -265,15 +259,13 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
               disabled={modelsLoading}
               setupTarget="models-default-llm"
               label={t("ui.models.default_llm_optional")}
-              value={defaultLlm ? `${defaultLlm.provider.id}::${defaultLlm.model.id}` : ""}
+              value={selectionValue(activeLlm)}
               options={llmCandidates.map(({ provider, model }) => ({
                 value: `${provider.id}::${model.id}`,
                 label: `${localizedProviderFields(provider, i18n.language).name} / ${model.name ?? localizedModelFields(model.preset ?? { id: model.id, name: model.id, type: "online" }, i18n.language).name}`,
               }))}
               onChange={(value) => {
-                if (!value) return;
-                const [providerId, modelId] = value.split("::");
-                void save((latest) => withDefaultLlmModel(latest, providerId, modelId));
+                void save((latest) => withActiveSelection(latest, "llm", parseSelection(value)));
               }}
             />
           </SectionItemList>
@@ -381,11 +373,7 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
                           onClick={async () => {
                             setAddingProvider(provider.id);
                             try {
-                              if (
-                                await save((latest) =>
-                                  withAddedProvider(latest, provider.id, models),
-                                )
-                              ) {
+                              if (await save((latest) => withAddedProvider(latest, provider.id))) {
                                 setDetailProviderId(provider.id);
                                 setCatalogOpen(false);
                               }
@@ -454,6 +442,13 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
       <Toast toast={toast} />
     </PageLayout>
   );
+}
+
+function parseSelection(value: string): ModelSelection | null {
+  if (!value) return null;
+  const index = value.indexOf("::");
+  if (index <= 0) return null;
+  return { provider: value.slice(0, index), model_id: value.slice(index + 2) };
 }
 
 function DefaultsRow({

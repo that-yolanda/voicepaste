@@ -24,11 +24,17 @@ import { PermissionsProvider } from "@/settings/PermissionsProvider";
 import { HomePage } from "@/settings/pages/HomePage";
 
 const config = {
-  audio: { provider: "local-test" },
-  llm: { provider: "bytedance", bytedance: { models: [{ id: "llm-test" }] } },
+  providers: {
+    local_asr: { asr: { models: [{ id: "local-test" }] } },
+    bytedance: { llm: { models: [{ id: "llm-test" }] } },
+  },
+  active: {
+    asr: { provider: "local_asr", model_id: "local-test" },
+    llm: { provider: "bytedance", model_id: "llm-test" },
+  },
 };
 
-function mockSettings(parsedConfig = config, platform = "windows") {
+function mockSettings(parsedConfig: Record<string, unknown> = config, platform = "windows") {
   mocks.useSettings.mockReturnValue({ settings: { parsedConfig, runtime: { platform } } });
 }
 
@@ -114,7 +120,7 @@ describe("home loading and recovery", () => {
   });
 
   it("lists all pending checks and independently routes macOS permission and model rows", async () => {
-    mockSettings({ audio: { provider: "" }, llm: { ...config.llm, provider: "" } }, "macos");
+    mockSettings({ providers: {}, active: { asr: null, llm: null } }, "macos");
     mocks.getMicrophoneStatus.mockResolvedValue({ status: "prompt" });
     mocks.getAccessibilityStatus.mockResolvedValue({ status: "denied" });
     const { onOpenTarget } = renderHome();
@@ -147,7 +153,7 @@ describe("home loading and recovery", () => {
   });
 
   it("lists completed items alongside the optional language model", async () => {
-    mockSettings({ ...config, llm: { ...config.llm, provider: "" } }, "macos");
+    mockSettings({ ...config, active: { ...config.active, llm: null } }, "macos");
     const { onOpenTarget } = renderHome();
     const trigger = await screen.findByRole("button", { name: "配置检查，已完成 3 项，共 4 项" });
     fireEvent.click(trigger);

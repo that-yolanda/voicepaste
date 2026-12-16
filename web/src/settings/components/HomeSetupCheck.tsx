@@ -4,11 +4,10 @@ import { useTranslation } from "react-i18next";
 import { getDownloadedModels, getModelRegistry } from "@/settings/bridge";
 import { localizedModelFields } from "@/settings/lib/model";
 import {
-  activeAsrModelId,
+  activeAsrSelection,
   activeLlmSelection,
   allVisibleAsrModels,
   allVisibleLlmModels,
-  asRecord,
 } from "@/settings/lib/providers";
 import { usePermissions } from "@/settings/PermissionsProvider";
 import { useSettings } from "@/settings/SettingsProvider";
@@ -84,31 +83,40 @@ export function HomeSetupCheck({
     };
   }, []);
 
-  const asrId = config ? activeAsrModelId(config) : null;
+  const asrSelection = config ? activeAsrSelection(config) : null;
   const asr =
-    config && registry
+    config && registry && asrSelection
       ? allVisibleAsrModels(config, registry.providers, registry.models).find(
-          ({ model }) => model.id === asrId,
+          ({ provider, model }) =>
+            provider.id === asrSelection.provider && model.id === asrSelection.model_id,
         )
       : undefined;
   const missingDownload =
     asr && asr.model.type === "offline" && downloaded && !downloaded.includes(asr.model.id);
-  const asrMissing =
-    asrId === null || (asrId && !registry)
-      ? null
-      : asr && asr.model.type === "offline"
-        ? downloaded
-          ? missingDownload === true
-          : null
-        : !asr;
-  const llmMissing =
-    config && registry
-      ? !activeLlmSelection(
-          asRecord(config.llm),
-          allVisibleLlmModels(config, registry.providers, registry.models),
-          registry.models,
-        )
-      : null;
+  const asrMissing = !config
+    ? null
+    : asrSelection === null
+      ? true
+      : !registry
+        ? null
+        : !asr
+          ? true
+          : asr.model.type === "offline"
+            ? downloaded
+              ? missingDownload === true
+              : null
+            : false;
+  const llmSelection = config ? activeLlmSelection(config) : null;
+  const llmMissing = !config
+    ? null
+    : llmSelection === null
+      ? true
+      : !registry
+        ? null
+        : !allVisibleLlmModels(config, registry.providers, registry.models).some(
+            ({ provider, model }) =>
+              provider.id === llmSelection.provider && model.id === llmSelection.model_id,
+          );
 
   const items: SetupItem[] = [
     { key: "microphone", target: "microphone", missing: permissionMissing(statuses.microphone) },

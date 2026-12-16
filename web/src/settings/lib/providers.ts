@@ -1,24 +1,37 @@
 /**
- * Provider-layer normalization over the raw config.yaml object.
+ * Provider-layer reads and patches over the raw config.yaml object (format 2).
  *
  * Pure functions only — the settings pages call them to derive what the UI
- * shows (provider visibility, positive model lists, credential values) and to
- * build immutable config patches. They mirror the backend resolution rules in
- * llm.rs / config.rs `resolve_model_config`; changing one side means changing
- * the other.
+ * shows (providers, models, credentials, selections) and to build immutable
+ * config patches. They mirror the backend resolution rules in
+ * config/resolve.rs; changing one side means changing the other.
  */
 
 import {
   type AutoReasoningDecision,
   type AutoReasoningStep,
+  type CapabilityKind,
+  type CredentialField,
   isAutoReasoningStep,
   isReasoningEffort,
   type LlmModelEntry,
   type LlmModelParams,
+  type ModelEntry,
   type ReasoningEffort,
   type RegistryModel,
   type RegistryProvider,
 } from "@/settings/types/models";
+
+type Rec = Record<string, unknown>;
+
+/** Where a provider field is stored in config.yaml. */
+export type CredentialScope = "shared" | "asr" | "llm";
+
+/** A selected model, as written under `active.asr` or `active.llm`. */
+export interface ModelSelection {
+  provider: string;
+  model_id: string;
+}
 
 /** Localized provider display fields (mirrors localizedModelFields). */
 export function localizedProviderFields(provider: RegistryProvider, locale: string) {
@@ -28,143 +41,212 @@ export function localizedProviderFields(provider: RegistryProvider, locale: stri
   };
 }
 
-/** Default provider set for fresh installs (mirrors config.rs). */
-export const DEFAULT_ADDED_PROVIDERS = ["bytedance", "local_asr"] as const;
-
-const DOUBAO_MODEL_ID = "doubao-streaming";
-
-type Rec = Record<string, unknown>;
-
-function canonicalProviderId(id: string): string {
-  return id === "openai_compatible" ? "custom_openai" : id;
-}
-
-function llmProviderConfig(llm: Rec, providerId: string): Rec {
-  return providerId === "custom_openai"
-    ? asRecord(llm.custom_openai == null ? llm.openai_compatible : llm.custom_openai)
-    : asRecord(llm[providerId]);
-}
-
-function migrateCustomProvider(llm: Rec, providerId: string): void {
-  if (providerId !== "custom_openai") return;
-  const hasCanonical = llm.custom_openai != null;
-  const pc = { ...llmProviderConfig(llm, providerId) };
-  if (typeof llm.provider === "string" && canonicalProviderId(llm.provider) === providerId) {
-    for (const key of ["url", "api_key"]) {
-      if (!hasCanonical && !pc[key] && llm[key]) pc[key] = llm[key];
-      delete llm[key];
-    }
-  }
-  llm.custom_openai = pc;
-  delete llm.openai_compatible;
-  if (llm.provider === "openai_compatible") llm.provider = "custom_openai";
-}
-
 export function asRecord(value: unknown): Rec {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Rec) : {};
 }
 
-function stringList(value: unknown): string[] | null {
-  return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : null;
+function cloneConfig(config: Rec): Rec {
+  return JSON.parse(JSON.stringify(config)) as Rec;
+}
+
+function providerConfig(config: Rec, providerId: string): Rec {
+  return asRecord(asRecord(config.providers)[providerId]);
+}
+
+function rawModelList(config: Rec, providerId: string, capability: CapabilityKind): unknown[] {
+  const models = asRecord(providerConfig(config, providerId)[capability]).models;
+  return Array.isArray(models) ? models : [];
+}
+
+function normalizeEntry(value: unknown): ModelEntry<Rec> | null {
+  const rec = asRecord(value);
+  const id = typeof rec.id === "string" ? rec.id : "";
+  if (!id.trim()) return null;
+  const params =
+    rec.params && typeof rec.params === "object" && !Array.isArray(rec.params)
+      ? (rec.params as Rec)
+      : undefined;
+  return {
+    id,
+    name: typeof rec.name === "string" ? rec.name : undefined,
+    request_model: typeof rec.request_model === "string" ? rec.request_model : undefined,
+    params,
+  };
+}
+
+function cleanEntry(entry: ModelEntry): ModelEntry {
+  const out: ModelEntry = { id: entry.id };
+  if (typeof entry.name === "string") out.name = entry.name;
+  if (typeof entry.request_model === "string") out.request_model = entry.request_model;
+  if (entry.params && typeof entry.params === "object" && !Array.isArray(entry.params)) {
+    if (Object.keys(entry.params as object).length > 0) out.params = entry.params;
+  }
+  return out;
 }
 
 /* ======================================================================
-   Provider visibility (model_providers.added, positive list)
+   Provider visibility (the keys of `providers`)
    ====================================================================== */
 
-/**
- * Provider ids visible in the model services list. `model_providers.added`
- * is the truth when present; otherwise it is derived for legacy configs:
- * the default set plus every provider with live configuration (active LLM
- * provider, providers with credentials, the active ASR model's provider).
- */
-export function addedProviderIds(config: Rec, models: RegistryModel[] = []): string[] {
-  const added = stringList(asRecord(config.model_providers).added);
-  if (added) return [...new Set(added.map(canonicalProviderId))];
-  return deriveAddedProviders(config, models);
+/** Provider ids stored in config.yaml, in config order. */
+export function addedProviderIds(config: Rec): string[] {
+  return Object.keys(asRecord(config.providers));
 }
 
-export function deriveAddedProviders(config: Rec, models: RegistryModel[] = []): string[] {
-  const llm = asRecord(config.llm);
-  const audio = asRecord(config.audio);
-  const ids = new Set<string>(DEFAULT_ADDED_PROVIDERS);
-
-  const activeLlm = typeof llm.provider === "string" ? llm.provider : "";
-  if (activeLlm) ids.add(canonicalProviderId(activeLlm));
-  for (const [key, value] of Object.entries(llm)) {
-    const pc = asRecord(value);
-    if (typeof pc.url === "string" && pc.url) ids.add(canonicalProviderId(key));
-    if (typeof pc.api_key === "string" && pc.api_key) ids.add(canonicalProviderId(key));
-  }
-  // Capability credentials imply the provider is in use.
-  for (const key of Object.keys(asRecord(audio.credentials))) ids.add(key);
-  // The active ASR model's provider (legacy: model id under audio.provider).
-  const activeAsr = typeof audio.provider === "string" ? audio.provider : "";
-  if (activeAsr) {
-    const owner = models.find((m) => m.id === activeAsr)?.provider;
-    if (owner) ids.add(owner);
-  }
-  return [...ids];
-}
-
-/** The provider owning a model (registry models carry `provider` in v21). */
-export function providerOfModel(models: RegistryModel[], modelId: string): string | undefined {
-  return models.find((m) => m.id === modelId)?.provider;
-}
-
-/** Filtered view of the registry ordered as the provider list renders. */
-export function visibleProviders(
-  config: Rec,
-  providers: RegistryProvider[],
-  models: RegistryModel[] = [],
-): RegistryProvider[] {
-  const added = new Set(addedProviderIds(config, models));
-  return providers.filter((p) => added.has(p.id));
+/** Providers present in the config, ordered as the registry lists them. */
+export function visibleProviders(config: Rec, providers: RegistryProvider[]): RegistryProvider[] {
+  const added = new Set(addedProviderIds(config));
+  return providers.filter((provider) => added.has(provider.id));
 }
 
 /** Registry providers not yet added (AddProvider catalog entries). */
-export function catalogProviders(
-  config: Rec,
-  providers: RegistryProvider[],
-  models: RegistryModel[] = [],
-): RegistryProvider[] {
-  const added = new Set(addedProviderIds(config, models));
-  return providers.filter((p) => !added.has(p.id));
+export function catalogProviders(config: Rec, providers: RegistryProvider[]): RegistryProvider[] {
+  const added = new Set(addedProviderIds(config));
+  return providers.filter((provider) => !added.has(provider.id));
 }
 
 /* ======================================================================
-   Model visibility (positive lists)
+   Credential declarations and stored values
    ====================================================================== */
 
-/**
- * ASR models shown for a provider. User-created entries (`custom: true`)
- * are always visible — they exist only because the user added them. For
- * bundled presets, `audio.models` is the truth when present; otherwise all
- * preset ASR models of the provider are visible. Base models (vad /
- * punctuation) are always visible — their state is download-based.
- */
-export function visibleAsrModels(
-  audio: Rec,
-  providerId: string,
-  models: RegistryModel[],
-): RegistryModel[] {
-  const list = stringList(audio.models);
-  const preset = models.filter((m) => m.provider === providerId && m.category === "asr");
-  if (!list) return preset;
-  const visible = new Set(list);
-  return preset.filter((m) => m.custom === true || visible.has(m.id));
+/** Credential fields the registry declares for one scope. */
+export function credentialFields(
+  provider: RegistryProvider,
+  scope: CredentialScope,
+): CredentialField[] {
+  return provider.credentials?.[scope]?.fields ?? [];
 }
 
-/** All ASR models across visible providers (for the default-model picker). */
+/** Which scope declares `key` for a capability, if any. */
+export function credentialScopeOf(
+  provider: RegistryProvider,
+  capability: CapabilityKind,
+  key: string,
+): CredentialScope | undefined {
+  if (credentialFields(provider, "shared").some((field) => field.key === key)) return "shared";
+  if (credentialFields(provider, capability).some((field) => field.key === key)) return capability;
+  return undefined;
+}
+
+/** Credential values as stored, without applying catalog defaults. */
+export function credentialValues(config: Rec, providerId: string, scope: CredentialScope): Rec {
+  const provider = providerConfig(config, providerId);
+  if (scope === "shared") return asRecord(provider.credentials);
+  return asRecord(asRecord(provider[scope]).credentials);
+}
+
+/** The catalog default of a declared credential field. */
+export function credentialDefault(
+  provider: RegistryProvider,
+  scope: CredentialScope,
+  key: string,
+): string {
+  const field = credentialFields(provider, scope).find((candidate) => candidate.key === key);
+  return typeof field?.default === "string" ? field.default : "";
+}
+
+/* ======================================================================
+   ASR models
+   ====================================================================== */
+
+export interface AsrModelView {
+  /** The user's entry as stored (id, optional name/request_model/params). */
+  entry: ModelEntry<Rec>;
+  /** The catalog model the entry runs, with the entry's name and request model applied. */
+  model: RegistryModel;
+}
+
+/** OpenRouter slug → model id, mirroring asr/openrouter.rs custom_model_id. */
+export function customModelId(slug: string): string {
+  const sanitized = [...slug.trim().toLowerCase()]
+    .map((c) =>
+      (c >= "a" && c <= "z") || (c >= "0" && c <= "9") || c === "." || c === "-" ? c : "-",
+    )
+    .join("");
+  return `openrouter-${sanitized.replace(/^-+|-+$/g, "")}`;
+}
+
+/** Catalog entry of an OpenRouter model the user defined, mirroring asr/openrouter.rs. */
+export function openRouterAsrModel(entry: ModelEntry<Rec>): RegistryModel {
+  const slug = entry.request_model?.trim() ?? "";
+  const display = entry.name?.trim() || slug || entry.id;
+  return {
+    id: entry.id,
+    provider: "openrouter",
+    name: display,
+    name_en: display,
+    type: "online",
+    category: "asr",
+    engine: "openrouter",
+    description: "一次性整段转写",
+    description_en: "One-shot whole-clip transcription",
+    capabilities: { streaming: false, hotwords: false, punctuation: true, itn: true },
+    languages: [
+      "zh",
+      "yue",
+      "en",
+      "ja",
+      "ko",
+      "de",
+      "es",
+      "fr",
+      "pt",
+      "ru",
+      "ar",
+      "it",
+      "nl",
+      "pl",
+      "tr",
+      "vi",
+      "th",
+      "id",
+      "hi",
+    ],
+    request_model: slug || undefined,
+    default_config: { language: "", temperature: 0 },
+    custom: true,
+  };
+}
+
+/** The ASR entries of a provider, in config order, resolved against the catalog. */
+export function asrModelViews(
+  config: Rec,
+  providerId: string,
+  models: RegistryModel[],
+): AsrModelView[] {
+  const views: AsrModelView[] = [];
+  for (const raw of rawModelList(config, providerId, "asr")) {
+    const entry = normalizeEntry(raw);
+    if (!entry) continue;
+    const catalog =
+      models.find(
+        (model) =>
+          model.id === entry.id && model.provider === providerId && model.category === "asr",
+      ) ?? (providerId === "openrouter" ? openRouterAsrModel(entry) : undefined);
+    if (!catalog) continue;
+    const requestModel = entry.request_model?.trim() || catalog.request_model;
+    const name = entry.name?.trim();
+    const model: RegistryModel = {
+      ...catalog,
+      ...(requestModel !== undefined ? { request_model: requestModel } : {}),
+      ...(name ? { name, name_en: name } : {}),
+    };
+    views.push({ entry, model });
+  }
+  return views;
+}
+
+/** All ASR entries across visible providers (default-model picker). */
 export function allVisibleAsrModels(
   config: Rec,
   providers: RegistryProvider[],
   models: RegistryModel[],
-): { provider: RegistryProvider; model: RegistryModel }[] {
-  return visibleProviders(config, providers, models).flatMap((provider) =>
-    visibleAsrModels(asRecord(config.audio), provider.id, models).map((model) => ({
+): { provider: RegistryProvider; model: RegistryModel; entry: ModelEntry<Rec> }[] {
+  return visibleProviders(config, providers).flatMap((provider) =>
+    asrModelViews(config, provider.id, models).map(({ model, entry }) => ({
       provider,
       model,
+      entry,
     })),
   );
 }
@@ -180,17 +262,21 @@ export function selectableAsrModels(
   );
 }
 
-export function activeAsrModelId(config: Rec): string {
-  const { provider } = asRecord(config.audio);
-  return typeof provider === "string" ? provider : "";
+/** The upstream model slug an ASR view asks for. */
+export function asrRequestModel(model: RegistryModel): string {
+  return model.request_model?.trim() ?? "";
 }
 
-/** LLM model view: registry preset or user-defined custom entry. */
+/* ======================================================================
+   LLM models
+   ====================================================================== */
+
+/** LLM model view: registry preset or user-defined entry. */
 export interface LlmModelView {
-  /** Registry preset id, or the custom model's id (= request string). */
   id: string;
   name?: string;
-  modelIdOverride?: string;
+  /** The model asked for upstream, when it is not the preset's default. */
+  request_model?: string;
   params?: LlmModelParams;
   /**
    * Step the automatic mode starts from, recorded in
@@ -253,72 +339,50 @@ export function catalogAutoStep(reasoning: unknown): AutoReasoningDecision | und
 
 /** Request model string a view falls back to when it has no override of its own. */
 export function viewBaseRequestId(view: LlmModelView): string {
-  return view.preset ? presetRequestId(view.preset) : view.id;
-}
-
-/**
- * LLM models visible for a provider. `llm.<provider>.models` is the truth
- * when the field exists (even empty — removals included); otherwise the
- * registry presets are visible.
- */
-export function visibleLlmModels(
-  llm: Rec,
-  providerId: string,
-  models: RegistryModel[],
-): LlmModelView[] {
-  const presets = models.filter((m) => m.provider === providerId && m.category === "llm");
-  const providerCfg = llmProviderConfig(llm, providerId);
-  const list = Array.isArray(providerCfg.models) ? providerCfg.models : null;
-
-  if (!list) {
-    return presets.map((preset) => ({
-      id: preset.id,
-      preset,
-    }));
-  }
-
-  const views: LlmModelView[] = [];
-  for (const entry of list) {
-    const rec = asRecord(entry);
-    const id = typeof rec.id === "string" ? rec.id : "";
-    if (!id) continue;
-    const params = asRecord(rec.params);
-    const autoStep = params.auto_reasoning_effort;
-    views.push({
-      id,
-      name: typeof rec.name === "string" ? rec.name : undefined,
-      modelIdOverride: typeof rec.model_id === "string" ? rec.model_id : undefined,
-      params: normalizeParams(params),
-      autoReasoningStep: isAutoReasoningStep(autoStep) ? autoStep : undefined,
-      preset: presets.find((p) => p.id === id),
-    });
-  }
-  return views;
-}
-
-/** Request model string for a registry preset (default_config.model_id). */
-export function presetRequestId(preset: RegistryModel): string {
-  const id = preset.default_config?.model_id;
-  return typeof id === "string" && id ? id : preset.id;
+  return view.preset?.request_model?.trim() || view.id;
 }
 
 /** Request model string a view would send. */
 export function viewRequestId(view: LlmModelView): string {
-  return view.modelIdOverride ?? viewBaseRequestId(view);
+  return view.request_model?.trim() || viewBaseRequestId(view);
 }
 
-/**
- * The provider's active LLM model. Mirrors llm.rs priority:
- * `llm.default_model` → first visible → none.
- */
-export function resolveDefaultLlmModel(
-  llm: Rec,
+/** The stored entry that produces `view`. */
+export function toModelEntry(view: LlmModelView): LlmModelEntry {
+  const entry: LlmModelEntry = { id: view.id };
+  if (view.name !== undefined) entry.name = view.name;
+  if (view.request_model !== undefined) entry.request_model = view.request_model;
+  if (view.params && Object.keys(view.params).length > 0) entry.params = view.params;
+  return entry;
+}
+
+/** LLM models the user added to a provider, in config order. */
+export function llmModelViews(
+  config: Rec,
   providerId: string,
   models: RegistryModel[],
-): LlmModelView | null {
-  const visible = visibleLlmModels(llm, providerId, models);
-  const defaultId = typeof llm.default_model === "string" ? llm.default_model : "";
-  return visible.find((v) => v.id === defaultId) ?? visible[0] ?? null;
+): LlmModelView[] {
+  const presets = models.filter(
+    (model) => model.provider === providerId && model.category === "llm",
+  );
+  const views: LlmModelView[] = [];
+  for (const raw of rawModelList(config, providerId, "llm")) {
+    const rec = asRecord(raw);
+    const id = typeof rec.id === "string" ? rec.id : "";
+    if (!id) continue;
+    const params = asRecord(rec.params);
+    views.push({
+      id,
+      name: typeof rec.name === "string" ? rec.name : undefined,
+      request_model: typeof rec.request_model === "string" ? rec.request_model : undefined,
+      params: normalizeParams(params),
+      autoReasoningStep: isAutoReasoningStep(params.auto_reasoning_effort)
+        ? params.auto_reasoning_effort
+        : undefined,
+      preset: presets.find((preset) => preset.id === id),
+    });
+  }
+  return views;
 }
 
 /** All visible LLM models across visible providers (default-model picker). */
@@ -327,346 +391,231 @@ export function allVisibleLlmModels(
   providers: RegistryProvider[],
   models: RegistryModel[],
 ): { provider: RegistryProvider; model: LlmModelView }[] {
-  const llm = asRecord(config.llm);
-  return visibleProviders(config, providers, models).flatMap((provider) =>
-    visibleLlmModels(llm, provider.id, models).map((model) => ({ provider, model })),
-  );
-}
-
-export function activeLlmSelection(
-  llm: Rec,
-  candidates: ReturnType<typeof allVisibleLlmModels>,
-  models: RegistryModel[],
-) {
-  const providerId = canonicalProviderId(
-    typeof llm.provider === "string" ? llm.provider : "bytedance",
-  );
-  const resolved = resolveDefaultLlmModel(llm, providerId, models);
-  return candidates.find(
-    ({ provider, model }) => provider.id === providerId && model.id === resolved?.id,
+  return visibleProviders(config, providers).flatMap((provider) =>
+    llmModelViews(config, provider.id, models).map((model) => ({ provider, model })),
   );
 }
 
 /* ======================================================================
-   Credential values (two-scope reads)
+   Selections (`active.asr` / `active.llm`)
    ====================================================================== */
 
-/** Provider-wide shared credentials (model_providers.credentials.<id>). */
-export function sharedCredentialValues(config: Rec, providerId: string): Rec {
-  return asRecord(asRecord(asRecord(config.model_providers).credentials)[providerId]);
+function readSelection(value: unknown): ModelSelection | null {
+  const rec = asRecord(value);
+  return typeof rec.provider === "string" &&
+    rec.provider &&
+    typeof rec.model_id === "string" &&
+    rec.model_id
+    ? { provider: rec.provider, model_id: rec.model_id }
+    : null;
 }
 
-/** LLM capability credentials (llm.<provider>). */
-export function llmCredentialValues(config: Rec, providerId: string): Rec {
-  const legacy = asRecord(config.llm);
-  const pc = llmProviderConfig(legacy, providerId);
-  if (providerId === "custom_openai" && legacy.custom_openai != null) {
-    return { url: pc.url ?? "", api_key: pc.api_key ?? "" };
-  }
-  return {
-    url: pc.url || legacy.url || "",
-    api_key: pc.api_key || legacy.api_key || "",
-  };
+export function activeAsrSelection(config: Rec): ModelSelection | null {
+  return readSelection(asRecord(config.active).asr);
 }
 
-/**
- * ASR capability credentials: canonical `audio.credentials.<provider>` layered
- * over legacy per-model blocks (matching resolve_model_config layers 3–4).
- */
-export function asrCredentialValues(config: Rec, providerId: string, models: RegistryModel[]): Rec {
-  const audio = asRecord(config.audio);
-  const merged: Rec = {};
-  for (const m of models) {
-    if (m.provider !== providerId || m.category !== "asr") continue;
-    Object.assign(merged, asRecord(audio[m.id]));
-  }
-  Object.assign(merged, asRecord(asRecord(audio.credentials)[providerId]));
-  return merged;
+export function activeLlmSelection(config: Rec): ModelSelection | null {
+  return readSelection(asRecord(config.active).llm);
 }
 
-/** Registry default for an ASR credential key (url default from the model). */
-export function asrCredentialDefault(
-  models: RegistryModel[],
+export function isModelActive(
+  config: Rec,
+  capability: CapabilityKind,
   providerId: string,
-  key: string,
-): string {
-  const preset = models.find((m) => m.provider === providerId && m.category === "asr");
-  const value = preset?.default_config?.[key];
-  return typeof value === "string" ? value : "";
+  modelId: string,
+): boolean {
+  const selection = capability === "asr" ? activeAsrSelection(config) : activeLlmSelection(config);
+  return selection?.provider === providerId && selection.model_id === modelId;
 }
 
 /* ======================================================================
    Config patches (immutable updates over the raw config object)
    ====================================================================== */
 
-function cloneConfig(config: Rec): Rec {
-  return JSON.parse(JSON.stringify(config)) as Rec;
+function ensureProvider(next: Rec, providerId: string): Rec {
+  const providers = asRecord(next.providers);
+  if (providers[providerId] === undefined || providers[providerId] === null) {
+    providers[providerId] = {};
+  }
+  next.providers = providers;
+  return asRecord(providers[providerId]);
 }
 
-/** Add a provider to the visible list (initializes nothing else). */
-export function withAddedProvider(
-  config: Rec,
-  providerId: string,
-  models: RegistryModel[] = [],
-): Rec {
-  const next = cloneConfig(config);
-  const added = new Set(addedProviderIds(config, models));
-  if (added.has(providerId)) return next;
-  const audio = asRecord(next.audio);
-  const existingAsr =
-    stringList(audio.models) ?? models.filter((m) => m.category === "asr").map((m) => m.id);
-  const newProviderModels = new Set(
-    models.filter((m) => m.provider === providerId && m.category === "asr").map((m) => m.id),
-  );
-  audio.models = existingAsr.filter((id) => !newProviderModels.has(id));
-  next.audio = audio;
-  const llm = asRecord(next.llm);
-  if (
-    llm[providerId] == null &&
-    !(providerId === "custom_openai" && llm.openai_compatible != null)
-  ) {
-    llm[providerId] = { models: [] };
+function ensureCapability(provider: Rec, capability: CapabilityKind): Rec {
+  if (provider[capability] === undefined || provider[capability] === null) {
+    provider[capability] = {};
   }
-  next.llm = llm;
-  added.add(providerId);
-  next.model_providers = { ...asRecord(next.model_providers), added: [...added] };
+  return asRecord(provider[capability]);
+}
+
+/** Add a provider to the config. Nothing else is initialized: its models start empty. */
+export function withAddedProvider(config: Rec, providerId: string): Rec {
+  const next = cloneConfig(config);
+  ensureProvider(next, providerId);
   return next;
 }
 
 /**
- * Remove a provider: drop it from the visible list and clear everything it
- * owns (LLM section + both credential scopes). Clear its ASR selection.
- * LLM falls back to bytedance when visible, else the first remaining LLM
- * provider. Local providers keep downloaded model files on disk.
+ * Remove a provider: drop everything it owns and clear the selections that
+ * point at it. Nothing is selected in its place.
  */
-export function withoutProvider(
-  config: Rec,
-  providerId: string,
-  providers: RegistryProvider[],
-  models: RegistryModel[],
-): Rec {
+export function withoutProvider(config: Rec, providerId: string): Rec {
   const next = cloneConfig(config);
-  const added = new Set(addedProviderIds(config, models));
-  added.delete(providerId);
-  next.model_providers = { ...asRecord(next.model_providers), added: [...added] };
-  const activeLlm = asRecord(next.llm).provider;
-  const activeLlmId = typeof activeLlm === "string" ? canonicalProviderId(activeLlm) : "bytedance";
-
-  // Clear LLM section + shared credentials.
-  if (next.llm && typeof next.llm === "object") {
-    const llm = next.llm as Rec;
-    delete llm[providerId];
-    if (providerId === "custom_openai") delete llm.openai_compatible;
-    if (activeLlmId === providerId) {
-      delete llm.url;
-      delete llm.api_key;
+  const providers = asRecord(next.providers);
+  delete providers[providerId];
+  next.providers = providers;
+  const active = { ...asRecord(next.active) };
+  let activeChanged = false;
+  for (const capability of ["asr", "llm"] as const) {
+    const selection = readSelection(active[capability]);
+    if (selection?.provider === providerId) {
+      active[capability] = null;
+      activeChanged = true;
     }
   }
-  const shared = asRecord(asRecord(next.model_providers).credentials);
-  if (
-    shared[providerId] !== undefined ||
-    (providerId === "custom_openai" && shared.openai_compatible !== undefined)
-  ) {
-    next.model_providers = {
-      ...asRecord(next.model_providers),
-      credentials: Object.fromEntries(
-        Object.entries(shared).filter(
-          ([key]) =>
-            key !== providerId && !(providerId === "custom_openai" && key === "openai_compatible"),
-        ),
-      ),
-    };
-  }
-
-  // Clear ASR capability credentials.
-  const audio = asRecord(next.audio);
-  const creds = asRecord(audio.credentials);
-  if (creds[providerId] !== undefined) {
-    next.audio = {
-      ...audio,
-      credentials: Object.fromEntries(Object.entries(creds).filter(([key]) => key !== providerId)),
-    };
-  }
-  const fields = providers.find((p) => p.id === providerId)?.credentials;
-  const keys = [...(fields?.asr?.fields ?? []), ...(fields?.shared?.fields ?? [])].map(
-    (f) => f.key,
-  );
-  const audioAfterCredentials = asRecord(next.audio);
-  for (const model of models) {
-    if (model.provider !== providerId || model.category !== "asr") continue;
-    const block = audioAfterCredentials[model.id];
-    if (!block || typeof block !== "object" || Array.isArray(block)) continue;
-    const updated = { ...asRecord(block) };
-    for (const key of keys) delete updated[key];
-    audioAfterCredentials[model.id] = updated;
-  }
-
-  const remaining = providers.filter((p) => added.has(p.id));
-
-  // LLM default fallback.
-  const llm = asRecord(next.llm);
-  if (activeLlmId === providerId) {
-    const fallback =
-      remaining.find((p) => p.id === "bytedance" && p.capabilities.includes("llm")) ??
-      remaining.find((p) => p.capabilities.includes("llm"));
-    if (fallback) {
-      next.llm = { ...llm, provider: fallback.id, default_model: "" };
-    }
-  }
-
-  if (providerOfModel(models, activeAsrModelId(config)) === providerId) {
-    next.audio = { ...audioAfterCredentials, provider: "" };
-  }
+  if (activeChanged) next.active = active;
   return next;
 }
 
-/** Replace a provider's LLM model list and preserve its selected model if present. */
-export function withLlmModels(
+/** Write one credential field where the registry declares it. */
+export function withCredential(
   config: Rec,
   providerId: string,
-  entries: LlmModelEntry[],
-  models: RegistryModel[] = [],
-): Rec {
-  const next = cloneConfig(config);
-  const llm = asRecord(next.llm);
-  const active =
-    (typeof llm.provider === "string" ? canonicalProviderId(llm.provider) : "bytedance") ===
-    providerId;
-  const selected = active ? resolveDefaultLlmModel(llm, providerId, models) : null;
-  migrateCustomProvider(llm, providerId);
-  const providerCfg = llmProviderConfig(llm, providerId);
-  const updated: Rec = { ...llm, [providerId]: { ...providerCfg, models: entries } };
-  if (active && !selected && entries.length > 0) {
-    // The first addition must not become the active provider's fallback.
-    updated.provider = "";
-    updated.default_model = "";
-  } else if (selected && entries.some((entry) => entry.id === selected.id)) {
-    updated.default_model = selected.id;
-  }
-  next.llm = updated;
-  return next;
-}
-
-/** Set the default LLM model (provider + model id written together). */
-export function withDefaultLlmModel(config: Rec, providerId: string, modelId: string): Rec {
-  const next = cloneConfig(config);
-  const llm = asRecord(next.llm);
-  migrateCustomProvider(llm, providerId);
-  next.llm = { ...llm, provider: providerId, default_model: modelId };
-  return next;
-}
-
-/** Update one ASR model's visibility in the positive list. */
-export function withAsrModelVisible(
-  config: Rec,
-  modelId: string,
-  visible: boolean,
-  models: RegistryModel[],
-): Rec {
-  const next = cloneConfig(config);
-  const audio = asRecord(next.audio);
-  const list = stringList(audio.models);
-  const current = new Set(list ?? models.filter((m) => m.category === "asr").map((m) => m.id));
-  if (visible) current.add(modelId);
-  else current.delete(modelId);
-  const updatedAudio: Rec = { ...audio, models: [...current] };
-  if (!visible && activeAsrModelId(config) === modelId) {
-    updatedAudio.provider = "";
-  }
-  next.audio = updatedAudio;
-  return next;
-}
-
-/** Write one ASR capability credential field (canonical location only). */
-export function withAsrCredential(
-  config: Rec,
-  providerId: string,
+  scope: CredentialScope,
   key: string,
   value: string,
-  models: RegistryModel[],
 ): Rec {
   const next = cloneConfig(config);
-  const audio = asRecord(next.audio);
-  const creds = asRecord(audio.credentials);
-  const providerCreds = asRecord(creds[providerId]);
-  const updated: Rec = { ...providerCreds, [key]: value };
-  next.audio = {
-    ...audio,
-    credentials: { ...creds, [providerId]: updated },
-  };
-  // Strip the stale legacy copy of the key from per-model blocks so the old
-  // value cannot resurface (canonical wins in resolve_model_config anyway).
-  for (const m of models) {
-    if (m.provider !== providerId || m.category !== "asr") continue;
-    const audioNow = asRecord(next.audio);
-    const block = asRecord(audioNow[m.id]);
-    if (block[key] !== undefined) {
-      const rest = { ...block };
-      delete rest[key];
-      next.audio = { ...audioNow, [m.id]: rest };
+  const provider = ensureProvider(next, providerId);
+  if (scope === "shared") {
+    provider.credentials = { ...asRecord(provider.credentials), [key]: value };
+  } else {
+    const capability = ensureCapability(provider, scope);
+    capability.credentials = { ...asRecord(capability.credentials), [key]: value };
+  }
+  return next;
+}
+
+/** Select a model for a capability, or clear the selection with null. */
+export function withActiveSelection(
+  config: Rec,
+  capability: CapabilityKind,
+  selection: ModelSelection | null,
+): Rec {
+  const next = cloneConfig(config);
+  const active: Rec = { asr: null, llm: null, ...asRecord(next.active) };
+  active[capability] = selection
+    ? { provider: selection.provider, model_id: selection.model_id }
+    : null;
+  next.active = active;
+  return next;
+}
+
+/** Append a model entry to a provider's capability, preserving order. */
+export function withAddedModel(
+  config: Rec,
+  providerId: string,
+  capability: CapabilityKind,
+  entry: ModelEntry,
+): Rec {
+  const next = cloneConfig(config);
+  const provider = ensureProvider(next, providerId);
+  const block = ensureCapability(provider, capability);
+  const models = Array.isArray(block.models) ? [...block.models] : [];
+  models.push(cleanEntry(entry));
+  block.models = models;
+  return next;
+}
+
+/** Replace one model entry by id (appending when absent), preserving its position. */
+export function withModelEntry(
+  config: Rec,
+  providerId: string,
+  capability: CapabilityKind,
+  entry: ModelEntry,
+): Rec {
+  const next = cloneConfig(config);
+  const provider = ensureProvider(next, providerId);
+  const block = ensureCapability(provider, capability);
+  const models = Array.isArray(block.models) ? [...block.models] : [];
+  const cleaned = cleanEntry(entry);
+  const index = models.findIndex((raw) => asRecord(raw).id === entry.id);
+  if (index === -1) models.push(cleaned);
+  else models[index] = cleaned;
+  block.models = models;
+  return next;
+}
+
+/** Set or clear the params of one model entry. */
+export function withModelParams(
+  config: Rec,
+  providerId: string,
+  capability: CapabilityKind,
+  modelId: string,
+  params: Rec | undefined,
+): Rec {
+  const next = cloneConfig(config);
+  const provider = ensureProvider(next, providerId);
+  const block = ensureCapability(provider, capability);
+  if (!Array.isArray(block.models)) return next;
+  block.models = block.models.map((raw) => {
+    const rec = asRecord(raw);
+    if (rec.id !== modelId) return raw;
+    const updated = { ...rec };
+    if (params && typeof params === "object" && Object.keys(params).length > 0) {
+      updated.params = params;
+    } else {
+      delete updated.params;
     }
-  }
+    return updated;
+  });
   return next;
 }
 
-/** Update Doubao's base while preserving the effective legacy recognition mode. */
-export function withDoubaoBaseUrl(config: Rec, value: string): Rec {
-  const next = cloneConfig(config);
-  const audio = asRecord(next.audio);
-  const credentials = asRecord(audio.credentials);
-  const bytedance = { ...asRecord(credentials.bytedance) };
-  const model = { ...asRecord(audio[DOUBAO_MODEL_ID]) };
-  const previous = String(
-    bytedance.url_base ? model.url || bytedance.url || "" : bytedance.url || model.url || "",
-  );
-  if (previous) {
-    const mode = previous.replace(/\/$/, "").endsWith("/bigmodel_nostream")
-      ? "bigmodel_nostream"
-      : "bigmodel_async";
-    model.url = `wss://openspeech.bytedance.com/api/v3/sauc/${mode}`;
-  }
-  delete bytedance.url;
-  bytedance.url_base = value
-    .trim()
-    .replace(/\/bigmodel_(async|nostream)\/?$/, "")
-    .replace(/\/$/, "");
-  next.audio = {
-    ...audio,
-    [DOUBAO_MODEL_ID]: model,
-    credentials: { ...credentials, bytedance },
-  };
-  return next;
-}
-
-/** Write one LLM capability credential field. */
-export function withLlmCredential(
+/** Set or clear the upstream request model of one model entry. */
+export function withModelRequestModel(
   config: Rec,
   providerId: string,
-  key: "url" | "api_key",
-  value: string,
+  capability: CapabilityKind,
+  modelId: string,
+  requestModel: string | undefined,
 ): Rec {
   const next = cloneConfig(config);
-  const llm = asRecord(next.llm);
-  migrateCustomProvider(llm, providerId);
-  const providerCfg = llmProviderConfig(llm, providerId);
-  next.llm = { ...llm, [providerId]: { ...providerCfg, [key]: value } };
+  const provider = ensureProvider(next, providerId);
+  const block = ensureCapability(provider, capability);
+  if (!Array.isArray(block.models)) return next;
+  const trimmed = requestModel?.trim() ?? "";
+  block.models = block.models.map((raw) => {
+    const rec = asRecord(raw);
+    if (rec.id !== modelId) return raw;
+    const updated = { ...rec };
+    if (trimmed) updated.request_model = trimmed;
+    else delete updated.request_model;
+    return updated;
+  });
   return next;
 }
 
-/** Write one shared (provider-wide) credential field. */
-export function withSharedCredential(
+/**
+ * Remove a model from a provider's capability: drop the entry (its params and
+ * cache along with it) and clear the selection when it pointed at the model.
+ */
+export function withRemovedModel(
   config: Rec,
   providerId: string,
-  key: "url" | "api_key",
-  value: string,
+  capability: CapabilityKind,
+  modelId: string,
 ): Rec {
   const next = cloneConfig(config);
-  const mp = asRecord(next.model_providers);
-  const creds = asRecord(mp.credentials);
-  const providerCreds = asRecord(creds[providerId]);
-  next.model_providers = {
-    ...mp,
-    credentials: { ...creds, [providerId]: { ...providerCreds, [key]: value } },
-  };
+  const provider = ensureProvider(next, providerId);
+  const block = ensureCapability(provider, capability);
+  if (Array.isArray(block.models)) {
+    block.models = block.models.filter((raw) => asRecord(raw).id !== modelId);
+  }
+  if (isModelActive(next, capability, providerId, modelId)) {
+    const active = { ...asRecord(next.active) };
+    active[capability] = null;
+    next.active = active;
+  }
   return next;
 }

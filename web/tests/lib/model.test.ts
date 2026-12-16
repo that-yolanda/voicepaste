@@ -31,6 +31,12 @@ describe("getMergedAsrConfig", () => {
     expect(map.language).toBe("zh");
   });
 
+  it("keeps an explicit empty value instead of falling back to the catalog default", () => {
+    const fields = getMergedAsrConfig(model, { language: "" });
+    const map = Object.fromEntries(fields.map((f) => [f.key, f.value]));
+    expect(map.language).toBe("");
+  });
+
   it("flattens nested objects one level", () => {
     const fields = getMergedAsrConfig(model, {});
     expect(fields.some((f) => f.key === "corpus.boosting_table_id")).toBe(true);
@@ -171,41 +177,67 @@ describe("localizedModelFields", () => {
 });
 
 describe("Doubao mode-specific controls", () => {
+  const DOUBAO: RegistryModel = {
+    id: "doubao-streaming",
+    provider: "bytedance",
+    type: "online",
+    category: "asr",
+    engine: "volcengine",
+    name: "豆包流式",
+  };
+  const OTHER: RegistryModel = {
+    id: "another-model",
+    provider: "openrouter",
+    type: "online",
+    category: "asr",
+    engine: "openrouter",
+    name: "Other",
+  };
   const sentence = { url: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream" };
   const live = {
     url: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
     end_window_size: 800,
   };
   it("uses named choices only for Doubao", () => {
-    expect(getFieldMeta("url", "", "doubao-streaming").type).toBe("select");
-    expect(getFieldMeta("resource_id", "", "doubao-streaming").options).toHaveLength(2);
-    expect(getFieldMeta("url", "", "another-provider").type).toBe("text");
+    expect(getFieldMeta("url", "", DOUBAO).type).toBe("select");
+    expect(getFieldMeta("resource_id", "", DOUBAO).options).toHaveLength(2);
+    expect(getFieldMeta("url", "", OTHER).type).toBe("text");
   });
   it("shows language only for sentence recognition and refinement only for live recognition", () => {
-    expect(isModelFieldVisible("doubao-streaming", "language", sentence)).toBe(true);
-    expect(isModelFieldVisible("doubao-streaming", "language", live)).toBe(false);
-    expect(isModelFieldVisible("doubao-streaming", "enable_nonstream", sentence)).toBe(false);
-    expect(isModelFieldVisible("doubao-streaming", "enable_nonstream", live)).toBe(true);
-    expect(isModelFieldVisible("doubao-streaming", "vad_segment_duration", live)).toBe(false);
-    expect(isModelFieldVisible("doubao-streaming", "result_type", live)).toBe(false);
-    expect(isModelFieldVisible("doubao-streaming", "ssd_version", live)).toBe(false);
+    expect(isModelFieldVisible(DOUBAO, "language", sentence)).toBe(true);
+    expect(isModelFieldVisible(DOUBAO, "language", live)).toBe(false);
+    expect(isModelFieldVisible(DOUBAO, "enable_nonstream", sentence)).toBe(false);
+    expect(isModelFieldVisible(DOUBAO, "enable_nonstream", live)).toBe(true);
+    expect(isModelFieldVisible(DOUBAO, "vad_segment_duration", live)).toBe(false);
+    expect(isModelFieldVisible(DOUBAO, "result_type", live)).toBe(false);
+    expect(isModelFieldVisible(DOUBAO, "ssd_version", live)).toBe(false);
   });
 });
 
 describe("Qwen model settings", () => {
-  it("keeps editable recommendations and hides unsupported fields", () => {
-    const model: RegistryModel = {
-      id: "qwen-asr-message",
-      provider: "qwen",
-      type: "online",
-      category: "asr",
-      name: "Qwen Message",
-      default_config: {
-        intermediate_result_enabled: true,
-        enable_ddc: true,
-        speech_noise_threshold: null,
-      },
-    };
+  const model: RegistryModel = {
+    id: "qwen-asr-message",
+    provider: "qwen",
+    type: "online",
+    category: "asr",
+    engine: "qwen-asr",
+    name: "Qwen Message",
+    default_config: {
+      intermediate_result_enabled: true,
+      enable_ddc: true,
+      speech_noise_threshold: null,
+    },
+  };
+  const streaming: RegistryModel = {
+    id: "qwen-asr-streaming",
+    provider: "qwen",
+    type: "online",
+    category: "asr",
+    engine: "qwen-asr",
+    name: "Qwen Streaming",
+    default_config: { language_hints: [], multi_threshold_mode_enabled: false },
+  };
+  it("shows the settings the catalog declares and hides the rest", () => {
     const values = Object.fromEntries(
       getMergedAsrConfig(model, {
         intermediate_result_enabled: false,
@@ -215,63 +247,88 @@ describe("Qwen model settings", () => {
     expect(values.intermediate_result_enabled).toBe(false);
     expect(values.enable_ddc).toBe(true);
     expect(values.speech_noise_threshold).toBe(0.2);
-    expect(isModelFieldVisible(model.id, "intermediate_result_enabled", values)).toBe(true);
-    expect(isModelFieldVisible(model.id, "language_hints", values)).toBe(false);
-    expect(isModelFieldVisible("qwen-asr-streaming", "enable_ddc", {})).toBe(false);
-    expect(isModelFieldVisible("qwen-asr-streaming", "language_hints", {})).toBe(true);
-    expect(isModelFieldVisible(model.id, "format", values)).toBe(false);
-    expect(getFieldMeta("speech_noise_threshold", null, model.id)).toMatchObject({
+    expect(isModelFieldVisible(model, "intermediate_result_enabled", values)).toBe(true);
+    expect(isModelFieldVisible(model, "language_hints", values)).toBe(false);
+    expect(isModelFieldVisible(streaming, "enable_ddc", {})).toBe(false);
+    expect(isModelFieldVisible(streaming, "language_hints", {})).toBe(true);
+    expect(isModelFieldVisible(model, "format", values)).toBe(false);
+    expect(getFieldMeta("speech_noise_threshold", null, model)).toMatchObject({
       type: "number",
       nullable: true,
       min: -1,
       max: 1,
     });
-    expect(getFieldMeta("url", "", model.id).label).toBe("field.url");
-    expect(getFieldMeta("url", "", model.id).tooltip).toBe("field.qwen_url.tooltip");
+    expect(getFieldMeta("url", "", model).label).toBe("field.url");
+    expect(getFieldMeta("url", "", model).tooltip).toBe("field.qwen_url.tooltip");
   });
-  it("preserves legacy smoothing values while sharing the existing field metadata", () => {
-    const model: RegistryModel = {
-      id: "qwen-asr-message",
-      provider: "qwen",
+  it("shares field metadata with the other ASR engines", () => {
+    const eleven: RegistryModel = {
+      id: "elevenlabs-realtime",
+      provider: "elevenlabs",
       type: "online",
       category: "asr",
-      name: "Qwen Message",
-      default_config: { enable_ddc: true },
+      engine: "elevenlabs",
+      name: "Scribe",
+      request_model: "scribe_v2_realtime",
     };
-    const fields = Object.fromEntries(
-      getMergedAsrConfig(model, { disfluency_removal_enabled: false }).map((f) => [f.key, f.value]),
+    expect(getFieldMeta("enable_ddc", true, model).label).toBe(
+      getFieldMeta("enable_ddc", true, eleven).label,
     );
-    expect(fields.enable_ddc).toBe(false);
-    expect(fields).not.toHaveProperty("disfluency_removal_enabled");
-    expect(getFieldMeta("enable_ddc", true, model.id).label).toBe(
-      getFieldMeta("enable_ddc", true, "elevenlabs-realtime").label,
-    );
-    expect(getFieldMeta("enable_ddc", true, model.id).tooltip).toBe("field.enable_ddc.tooltip");
+    expect(getFieldMeta("enable_ddc", true, model).tooltip).toBe("field.enable_ddc.tooltip");
   });
 });
 
 test("OpenRouter hides the removed hotword setting from saved configs", () => {
-  expect(
-    isModelFieldVisible("openrouter-elevenlabs-scribe-v2", "enable_keyterms", {
-      enable_keyterms: true,
-    }),
-  ).toBe(false);
-  expect(isModelFieldVisible("elevenlabs-realtime", "enable_keyterms", {})).toBe(true);
+  const openRouter: RegistryModel = {
+    id: "openrouter-elevenlabs-scribe-v2",
+    provider: "openrouter",
+    type: "online",
+    category: "asr",
+    engine: "openrouter",
+    name: "OpenRouter",
+  };
+  const eleven: RegistryModel = {
+    id: "elevenlabs-realtime",
+    provider: "elevenlabs",
+    type: "online",
+    category: "asr",
+    engine: "elevenlabs",
+    name: "Scribe",
+    request_model: "scribe_v2_realtime",
+  };
+  expect(isModelFieldVisible(openRouter, "enable_keyterms", { enable_keyterms: true })).toBe(false);
+  expect(isModelFieldVisible(eleven, "enable_keyterms", {})).toBe(true);
 });
 
 test("ElevenLabs v3 Live shares the v2 field set, hides the model id and gates VAD tuning", () => {
-  const V2 = "elevenlabs-realtime";
-  const V3 = "elevenlabs-scribe-v3-live";
+  const V2: RegistryModel = {
+    id: "elevenlabs-realtime",
+    provider: "elevenlabs",
+    type: "online",
+    category: "asr",
+    engine: "elevenlabs",
+    name: "Scribe v2",
+    request_model: "scribe_v2_realtime",
+  };
+  const V3: RegistryModel = {
+    id: "elevenlabs-scribe-v3-live",
+    provider: "elevenlabs",
+    type: "online",
+    category: "asr",
+    engine: "elevenlabs",
+    name: "Scribe v3 Live",
+    request_model: "scribe_v3_live",
+  };
   // The registry entry fixes the endpoint model id — never user-editable.
   expect(isModelFieldVisible(V2, "model", {})).toBe(false);
   expect(isModelFieldVisible(V3, "model", {})).toBe(false);
   // Manual commits hide VAD tuning on both models.
-  for (const id of [V2, V3]) {
-    expect(isModelFieldVisible(id, "vad_threshold", { commit_strategy: "vad" })).toBe(true);
-    expect(isModelFieldVisible(id, "vad_threshold", { commit_strategy: "manual" })).toBe(false);
-    expect(isModelFieldVisible(id, "min_silence_duration_ms", { commit_strategy: "manual" })).toBe(
-      false,
-    );
+  for (const model of [V2, V3]) {
+    expect(isModelFieldVisible(model, "vad_threshold", { commit_strategy: "vad" })).toBe(true);
+    expect(isModelFieldVisible(model, "vad_threshold", { commit_strategy: "manual" })).toBe(false);
+    expect(
+      isModelFieldVisible(model, "min_silence_duration_ms", { commit_strategy: "manual" }),
+    ).toBe(false);
   }
   // Context-aware segmentation retains all VAD fallback controls.
   for (const key of [

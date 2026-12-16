@@ -13,17 +13,6 @@
 import type { TFunction } from "i18next";
 import type { RegistryModel } from "@/settings/types/models";
 
-export const DOUBAO_MODEL_ID = "doubao-streaming";
-export const ELEVENLABS_MODEL_ID = "elevenlabs-realtime";
-export const ELEVENLABS_V3_MODEL_ID = "elevenlabs-scribe-v3-live";
-export const QWEN_MESSAGE_ID = "qwen-asr-message";
-export const QWEN_STREAMING_ID = "qwen-asr-streaming";
-export const QWEN_DEFAULT_URL = "wss://maas.qianwenaiapi.com/api-ws/v1/inference";
-export const isQwenModel = (id: string | undefined): boolean =>
-  id === QWEN_MESSAGE_ID || id === QWEN_STREAMING_ID;
-export const isElevenLabsModel = (id: string | undefined): boolean =>
-  id === ELEVENLABS_MODEL_ID || id === ELEVENLABS_V3_MODEL_ID;
-
 /**
  * Localized display fields for a registry model: the optional `*_en` values
  * when the UI language is English and the registry carries them, the Chinese
@@ -549,30 +538,25 @@ export function parseLanguageList(value: string): string[] {
   ];
 }
 
-/** Preserve overrides saved before Qwen adopted the shared smoothing field. */
-export function normalizeQwenSettings(config: Record<string, unknown>): Record<string, unknown> {
-  const next = { ...config };
-  if (!("enable_ddc" in next) && "disfluency_removal_enabled" in next) {
-    next.enable_ddc = next.disfluency_removal_enabled;
-  }
-  delete next.disfluency_removal_enabled;
-  return next;
-}
-
+/**
+ * Whether a model's configuration shows `key`. Visibility follows the engine
+ * the catalog names and the entry's own settings, never a hard-coded model id.
+ */
 export function isModelFieldVisible(
-  modelId: string,
+  model: RegistryModel,
   key: string,
   config: Record<string, unknown>,
 ): boolean {
-  if (modelId.startsWith("openrouter-") && key === "enable_keyterms") return false;
-  if (isQwenModel(modelId)) {
-    if (!(key in QWEN_FIELDS)) return false;
-    if (["intermediate_result_enabled", "enable_ddc"].includes(key))
-      return modelId === QWEN_MESSAGE_ID;
-    if (["language_hints", "multi_threshold_mode_enabled"].includes(key))
-      return modelId === QWEN_STREAMING_ID;
+  const engine = model.engine;
+  if (engine === "openrouter") {
+    if (key === "enable_keyterms" || key === "model") return false;
+    return true;
   }
-  if (modelId === DOUBAO_MODEL_ID) {
+  if (engine === "qwen-asr") {
+    // The catalog entry lists exactly the settings this model accepts.
+    return key in asRecord(model.default_config);
+  }
+  if (engine === "volcengine") {
     if (
       [
         "result_type",
@@ -589,9 +573,10 @@ export function isModelFieldVisible(
     if (["enable_nonstream", "enable_accelerate_text"].includes(key)) return !sentence;
     if (key === "accelerate_score") return !sentence && config.enable_accelerate_text === true;
     if (key === "vad_segment_duration") return config.end_window_size == null;
+    return true;
   }
-  if (isElevenLabsModel(modelId)) {
-    // The registry entry itself fixes the endpoint model id.
+  if (engine === "elevenlabs") {
+    // The catalog entry itself fixes the endpoint model id.
     if (key === "model") return false;
     // Both automatic strategies use VAD; manual commits do not.
     if (
@@ -604,6 +589,7 @@ export function isModelFieldVisible(
     ) {
       return config.commit_strategy === "vad" || config.commit_strategy === "turn_prediction";
     }
+    return true;
   }
   return true;
 }
@@ -618,21 +604,27 @@ export function inferControlType(key: string, value: unknown): ControlType {
 }
 
 /** Resolve rendering metadata for a key, falling back for unknown keys. */
-export function getFieldMeta(key: string, value: unknown, modelId?: string): FieldMeta {
+export function getFieldMeta(key: string, value: unknown, model?: RegistryModel): FieldMeta {
   // Try the full key first, then the last segment after a dot
   // (e.g. "vad.threshold" → "threshold") so nested asr_defaults keys resolve.
   const meta = FIELD_META[key] ?? FIELD_META[key.split(".").pop() ?? ""];
-  const override = isQwenModel(modelId)
-    ? QWEN_FIELDS[key]
-    : modelId === DOUBAO_MODEL_ID
-      ? DOUBAO_FIELDS[key]
-      : isElevenLabsModel(modelId)
-        ? ELEVENLABS_FIELDS[key]
-        : undefined;
+  const engine = model?.engine;
+  const override =
+    engine === "qwen-asr"
+      ? QWEN_FIELDS[key]
+      : engine === "volcengine"
+        ? DOUBAO_FIELDS[key]
+        : engine === "elevenlabs"
+          ? ELEVENLABS_FIELDS[key]
+          : undefined;
   if (meta || override) {
     const merged = { ...(meta ?? { label: key }), ...override };
     // turn_prediction (context-aware segmentation) is scribe_v3_live only.
-    if (key === "commit_strategy" && modelId === ELEVENLABS_V3_MODEL_ID) {
+    if (
+      key === "commit_strategy" &&
+      engine === "elevenlabs" &&
+      model?.request_model === "scribe_v3_live"
+    ) {
       return {
         ...merged,
         options: [
@@ -747,9 +739,7 @@ export function getMergedAsrConfig(
   asrDefaults?: AsrDefaults | null,
 ): MergedField[] {
   const base = asRecord(model.default_config);
-  const user = isQwenModel(model.id)
-    ? normalizeQwenSettings(asRecord(userConfig))
-    : asRecord(userConfig);
+  const user = asRecord(userConfig);
 
   // Merge: base keeps its natural order; user overrides last.
   const merged: Record<string, unknown> = {};
@@ -781,9 +771,9 @@ export function getMergedAsrConfig(
   // order doesn't depend on backend serialization of config.yaml / registry.
   // Keys absent from FIELD_META sort last, preserving their relative order.
   const fieldOrder = Object.keys(
-    isQwenModel(model.id)
+    model.engine === "qwen-asr"
       ? QWEN_FIELDS
-      : isElevenLabsModel(model.id)
+      : model.engine === "elevenlabs"
         ? ELEVENLABS_FIELDS
         : FIELD_META,
   );
@@ -822,6 +812,12 @@ export function effectiveDoubaoAuthMode(
   userConfig: Record<string, unknown> | undefined,
 ): "legacy" | "v2" {
   const explicit = String(userConfig?.auth_mode ?? "").trim();
-  if (explicit === "v2" || explicit === "legacy") return explicit;
+  const appId = String(userConfig?.app_id ?? "").trim();
+  const apiKey = String(userConfig?.api_key ?? "").trim();
+  // The backend falls back to v2 when only an API key is present, even when
+  // legacy was the stored default.
+  if (explicit === "v2") return "v2";
+  if (!appId && apiKey) return "v2";
+  if (explicit === "legacy") return "legacy";
   return hasLegacyDoubaoCreds(userConfig) ? "legacy" : "v2";
 }

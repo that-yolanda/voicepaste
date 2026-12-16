@@ -30,7 +30,6 @@ import { SectionItem, SectionItemList } from "@/settings/layout/PageLayout";
 import { DOUBAO_LANGUAGE_CODES, languageName } from "@/settings/lib/languages";
 import {
   type AsrDefaults,
-  DOUBAO_MODEL_ID,
   getFieldMeta,
   getMergedAsrConfig,
   isModelFieldVisible,
@@ -94,6 +93,9 @@ interface AsrModelConfigModalProps {
   asrDefaults: AsrDefaults | null;
   onConfigChange: (modelId: string, patch: Record<string, unknown>) => void;
   onReset: (modelId: string) => void;
+  /** Upstream model slug of a user-defined model (OpenRouter). */
+  requestModel?: string;
+  onRequestModelChange?: (value: string) => void;
   /** Preset removal (positive list) or file deletion for local models. */
   onRemove: (model: RegistryModel) => void;
   removeLabel: string;
@@ -110,6 +112,8 @@ export function AsrModelConfigModal({
   asrDefaults,
   onConfigChange,
   onReset,
+  requestModel,
+  onRequestModelChange,
   onRemove,
   removeLabel,
   isCurrent,
@@ -120,6 +124,9 @@ export function AsrModelConfigModal({
   const { t, i18n } = useTranslation();
   const test = useModelTest(testTarget);
   const [advancedExpanded, setAdvancedExpanded] = useState(false);
+  // Bumped to drop a cleared request model: a model that defines itself must
+  // name the slug it asks for.
+  const [requestField, setRequestField] = useState(0);
   const isVad = model.category === "vad";
 
   const fields = useMemo(() => {
@@ -131,17 +138,16 @@ export function AsrModelConfigModal({
     }
     return getMergedAsrConfig(model, userConfig, asrDefaults);
   }, [model, userConfig, asrDefaults, isVad]);
-  const fieldMeta = (f: MergedField) => getFieldMeta(f.key, f.value, model.id);
+  const fieldMeta = (f: MergedField) => getFieldMeta(f.key, f.value, model);
   const effectiveConfig = Object.fromEntries(fields.map((f) => [f.key, f.value]));
 
   const visible = fields.filter((f) => {
     const meta = fieldMeta(f);
     if (meta.group === "credentials" || meta.group === "advanced") return false;
-    return isModelFieldVisible(model.id, f.key, effectiveConfig);
+    return isModelFieldVisible(model, f.key, effectiveConfig);
   });
   const advanced = fields.filter(
-    (f) =>
-      fieldMeta(f).group === "advanced" && isModelFieldVisible(model.id, f.key, effectiveConfig),
+    (f) => fieldMeta(f).group === "advanced" && isModelFieldVisible(model, f.key, effectiveConfig),
   );
   // VAD model rows surface the shared VAD params (they write asr_defaults.vad).
   const vadFields = isVad
@@ -149,9 +155,30 @@ export function AsrModelConfigModal({
     : [];
   const shown = isVad ? vadFields : visible;
 
+  const requestModelField =
+    model.engine === "openrouter" && onRequestModelChange ? (
+      <SectionItem
+        title={t("ui.models.model_id")}
+        action={
+          <Input
+            key={`request-model-${requestField}`}
+            aria-label={t("ui.models.model_id")}
+            className="w-full"
+            value={requestModel ?? ""}
+            placeholder={t("ui.models.model_id_placeholder")}
+            onChange={(value) => {
+              if (value.trim()) onRequestModelChange(value.trim());
+              else setRequestField((count) => count + 1);
+            }}
+            commitOnBlur
+          />
+        }
+      />
+    ) : null;
+
   const renderField = (field: MergedField) => {
     const meta = resolveFieldMeta(fieldMeta(field), t);
-    if (model.id === DOUBAO_MODEL_ID && field.key === "language") {
+    if (model.engine === "volcengine" && field.key === "language") {
       meta.options = [
         { value: "", label: t("field.doubao.language.default") },
         ...Object.entries(DOUBAO_LANGUAGE_CODES).map(([code, value]) => ({
@@ -160,7 +187,7 @@ export function AsrModelConfigModal({
         })),
       ];
     }
-    if (model.id === DOUBAO_MODEL_ID && field.key === "resource_id") {
+    if (model.engine === "volcengine" && field.key === "resource_id") {
       meta.options = meta.options?.map((option) => ({
         ...option,
         label: `${option.label} (${option.value})`,
@@ -226,8 +253,11 @@ export function AsrModelConfigModal({
         </>
       }
     >
-      {shown.length > 0 ? (
-        <SectionItemList>{shown.map(renderField)}</SectionItemList>
+      {requestModelField || shown.length > 0 ? (
+        <SectionItemList>
+          {requestModelField}
+          {shown.map(renderField)}
+        </SectionItemList>
       ) : (
         <p className="text-sm text-text-muted">{t("ui.models.no_config_fields")}</p>
       )}
@@ -318,7 +348,7 @@ async function byDeadline<T>(work: Promise<T>, deadline: number): Promise<T | un
 interface LlmModelConfigModalProps {
   /** The provider the model is configured under: its interface decides what a tier can mean. */
   providerId: string;
-  /** Current entry values (id / name / model_id override / params). */
+  /** Current entry values (id / name / request_model override / params). */
   entry: LlmModelEntry;
   /** Registry preset display name, when this entry references one. */
   presetName?: string;
@@ -419,7 +449,7 @@ export function LlmModelConfigModal({
 
   /** The model the entry asks the provider for. */
   const requestsModel = (value: LlmModelEntry) =>
-    isNew ? value.id.trim() : (value.model_id ?? requestDefault);
+    isNew ? value.id.trim() : value.request_model?.trim() || requestDefault;
 
   /** Whether a detection started for `model` still speaks for the entry as it stands. */
   const detectionIsCurrent = (model: string) =>
@@ -435,7 +465,7 @@ export function LlmModelConfigModal({
     // In manual mode the tier is the user's, and a gateway of unknown dialect
     // has no reasoning setting at all.
     if (!mounted.current || isNew || !showReasoning || current.params?.reasoning_effort) return;
-    await onRecordStep?.(current.model_id, isAutoReasoningStep(step) ? step : undefined);
+    await onRecordStep?.(current.request_model, isAutoReasoningStep(step) ? step : undefined);
   };
   const test = useModelTest(testTarget, recordAutoStep);
 
@@ -516,7 +546,7 @@ export function LlmModelConfigModal({
   detectRef.current = detectAutoStep;
 
   // The model the entry requests: its own override, else the preset's default.
-  const requestId = entry.model_id ?? requestDefault;
+  const requestId = entry.request_model?.trim() || requestDefault;
   const detectedOnOpen = useRef(false);
   useEffect(() => {
     // A model added straight from the provider's list has no step yet. Once per
@@ -533,7 +563,7 @@ export function LlmModelConfigModal({
       onChange({ ...entry, id: value });
       return;
     }
-    const next = { ...entry, model_id: value.trim() || undefined };
+    const next = { ...entry, request_model: value.trim() || undefined };
     // The entry that was just submitted, before the save brings it back.
     latest.current.entry = next;
     // The recorded step was found for the model requested before. Once the
@@ -541,7 +571,7 @@ export function LlmModelConfigModal({
     void (async () => {
       if ((await onChange(next)) === false) return;
       if (showReasoning && !latest.current.entry.params?.reasoning_effort) {
-        await detectAutoStep(next.model_id ?? requestDefault);
+        await detectAutoStep(next.request_model?.trim() || requestDefault);
       }
     })();
   };
@@ -596,7 +626,7 @@ export function LlmModelConfigModal({
             <Button
               variant="ghost"
               disabled={test.testing}
-              onClick={() => onChange({ ...entry, model_id: undefined, params: undefined })}
+              onClick={() => onChange({ ...entry, request_model: undefined, params: undefined })}
             >
               <RotateCcw size={15} />
               {t("ui.model.reset")}
@@ -660,7 +690,7 @@ export function LlmModelConfigModal({
             <Input
               aria-label={t("ui.models.model_id")}
               className="w-full"
-              value={isNew ? entry.id : (entry.model_id ?? "")}
+              value={isNew ? entry.id : (entry.request_model ?? "")}
               placeholder={isNew ? t("ui.models.model_id_placeholder") : requestDefault}
               disabled={adding}
               onChange={changeModelId}

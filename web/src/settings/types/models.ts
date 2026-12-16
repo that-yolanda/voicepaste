@@ -1,4 +1,4 @@
-/** ASR/LLM model registry types (registry.json v21). */
+/** ASR/LLM model registry types (registry.json). */
 
 export type ModelCategory = "asr" | "vad" | "punctuation" | "llm";
 
@@ -18,6 +18,8 @@ export interface RegistryModel {
   mem_size?: number;
   file_size?: number;
   capabilities?: Record<string, boolean>;
+  /** The model asked for upstream, when it differs from the entry id. */
+  request_model?: string;
   default_config?: Record<string, unknown>;
   architecture?: string;
   streaming?: boolean;
@@ -32,6 +34,8 @@ export type CapabilityKind = "asr" | "llm";
 export interface CredentialField {
   key: string;
   type?: "text" | "password";
+  /** Value the provider falls back to when the field is unset or blank. */
+  default?: string;
 }
 
 /** Credential fields for one scope. */
@@ -46,8 +50,6 @@ export interface RegistryProvider {
   name_en?: string;
   kind: "online" | "local";
   capabilities: CapabilityKind[];
-  /** Default chat-completions endpoint (LLM capability). */
-  default_llm_url?: string;
   docs_url?: string;
   /** Scope-keyed declarations: shared (provider-wide) | asr | llm. */
   credentials?: Partial<Record<"shared" | "asr" | "llm", CredentialSpec>>;
@@ -113,11 +115,15 @@ export interface LlmModelParams {
   auto_reasoning_effort?: AutoReasoningStep;
 }
 
-/** One entry of a provider's positive LLM model list in config.yaml. */
-export interface LlmModelEntry {
+/** One model the user added to a provider in config.yaml. */
+export interface ModelEntry<P = unknown> {
   id: string;
   name?: string;
-  /** Overrides the request model string for preset entries. */
-  model_id?: string;
-  params?: LlmModelParams;
+  /** The model asked for upstream, when it is not the catalog's own choice. */
+  request_model?: string;
+  /** Only the settings that differ from the catalog defaults. */
+  params?: P;
 }
+
+/** One entry of a provider's LLM model list in config.yaml. */
+export type LlmModelEntry = ModelEntry<LlmModelParams>;

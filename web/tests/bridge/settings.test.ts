@@ -26,7 +26,6 @@ import { listen } from "@tauri-apps/api/event";
 import i18next from "i18next";
 import en from "@/locales/en.json";
 import {
-  addAsrModel,
   checkForUpdates,
   deleteHistory,
   deleteModel,
@@ -53,7 +52,6 @@ import {
   recordAutoReasoningStep,
   recordHotkey,
   reinitHotkey,
-  removeAsrModel,
   requestMicrophoneAccess,
   saveConfigObject,
   saveHotwords,
@@ -167,26 +165,6 @@ describe("settings bridge — data methods", () => {
   it("listAsrModels invokes list_asr_models with providerId", async () => {
     await listAsrModels("openrouter");
     expect(invoke).toHaveBeenCalledWith("list_asr_models", { providerId: "openrouter" });
-  });
-
-  it("addAsrModel invokes add_asr_model with the model, its name and options", async () => {
-    await addAsrModel("openrouter", "vendor/model", "Model", {
-      useModel: true,
-      language: "en",
-    });
-    expect(invoke).toHaveBeenCalledWith("add_asr_model", {
-      providerId: "openrouter",
-      slug: "vendor/model",
-      name: "Model",
-      options: { useModel: true, language: "en" },
-    });
-  });
-
-  it("removeAsrModel invokes remove_asr_model with modelId", async () => {
-    await removeAsrModel("openrouter-vendor-model");
-    expect(invoke).toHaveBeenCalledWith("remove_asr_model", {
-      modelId: "openrouter-vendor-model",
-    });
   });
 
   it("recordAutoReasoningStep invokes record_auto_reasoning_step, null meaning clear", async () => {

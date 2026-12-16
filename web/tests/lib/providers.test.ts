@@ -1,29 +1,37 @@
 import { describe, expect, test } from "vitest";
 import {
+  activeAsrSelection,
+  activeLlmSelection,
   addedProviderIds,
+  allVisibleAsrModels,
   allVisibleLlmModels,
-  asRecord,
-  asrCredentialValues,
+  asrModelViews,
+  asrRequestModel,
   catalogAutoStep,
   catalogProviders,
-  DEFAULT_ADDED_PROVIDERS,
-  deriveAddedProviders,
-  llmCredentialValues,
-  presetRequestId,
-  resolveDefaultLlmModel,
+  credentialDefault,
+  credentialFields,
+  credentialScopeOf,
+  credentialValues,
+  customModelId,
+  isModelActive,
+  llmModelViews,
+  openRouterAsrModel,
+  selectableAsrModels,
+  toModelEntry,
   viewBaseRequestId,
   viewRequestId,
-  visibleAsrModels,
-  visibleLlmModels,
   visibleProviders,
+  withActiveSelection,
+  withAddedModel,
   withAddedProvider,
-  withAsrCredential,
-  withAsrModelVisible,
-  withDefaultLlmModel,
-  withLlmCredential,
-  withLlmModels,
+  withCredential,
+  withModelEntry,
+  withModelParams,
+  withModelRequestModel,
   withoutProvider,
   withReasoningEffort,
+  withRemovedModel,
 } from "@/settings/lib/providers";
 import {
   parseReasoningEffort,
@@ -31,8 +39,8 @@ import {
   type RegistryProvider,
 } from "@/settings/types/models";
 
-const rec = (value: unknown): Record<string, Record<string, unknown>> =>
-  (value && typeof value === "object" ? (value as never) : {}) as never;
+type Rec = Record<string, unknown>;
+const rec = (value: unknown): Rec => (value && typeof value === "object" ? (value as Rec) : {});
 
 const PROVIDERS: RegistryProvider[] = [
   {
@@ -41,14 +49,58 @@ const PROVIDERS: RegistryProvider[] = [
     kind: "online",
     capabilities: ["asr", "llm"],
     credentials: {
-      asr: { fields: [{ key: "url" }, { key: "api_key", type: "password" }] },
-      llm: { fields: [{ key: "url" }, { key: "api_key", type: "password" }] },
+      asr: {
+        fields: [
+          { key: "url", default: "wss://openspeech.bytedance.com/api/v3/sauc" },
+          { key: "api_key", type: "password" },
+        ],
+      },
+      llm: {
+        fields: [
+          { key: "url", default: "https://ark.cn-beijing.volces.com/api/v3" },
+          { key: "api_key", type: "password" },
+        ],
+      },
     },
   },
-  { id: "elevenlabs", name: "ElevenLabs", kind: "online", capabilities: ["asr"] },
+  {
+    id: "qwen",
+    name: "千问",
+    kind: "online",
+    capabilities: ["asr", "llm"],
+    credentials: {
+      shared: { fields: [{ key: "api_key", type: "password" }] },
+      asr: {
+        fields: [{ key: "url", default: "wss://maas.qianwenaiapi.com/api-ws/v1/inference" }],
+      },
+      llm: {
+        fields: [{ key: "url", default: "https://maas.qianwenaiapi.com/compatible-mode/v1" }],
+      },
+    },
+  },
+  {
+    id: "elevenlabs",
+    name: "ElevenLabs",
+    kind: "online",
+    capabilities: ["asr"],
+    credentials: { asr: { fields: [{ key: "api_key", type: "password" }] } },
+  },
   { id: "local_asr", name: "本地语音识别模型", kind: "local", capabilities: ["asr"] },
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    kind: "online",
+    capabilities: ["asr", "llm"],
+    credentials: {
+      shared: {
+        fields: [
+          { key: "url", default: "https://openrouter.ai/api/v1" },
+          { key: "api_key", type: "password" },
+        ],
+      },
+    },
+  },
   { id: "deepseek", name: "DeepSeek", kind: "online", capabilities: ["llm"] },
-  { id: "ollama", name: "Ollama", kind: "local", capabilities: ["llm"] },
 ];
 
 const MODELS: RegistryModel[] = [
@@ -57,20 +109,24 @@ const MODELS: RegistryModel[] = [
     provider: "bytedance",
     type: "online",
     category: "asr",
+    engine: "volcengine",
     name: "豆包流式",
   },
   {
-    id: "elevenlabs-realtime",
-    provider: "elevenlabs",
+    id: "qwen-asr-message",
+    provider: "qwen",
     type: "online",
     category: "asr",
-    name: "Scribe v2",
+    engine: "qwen-asr",
+    name: "Qwen Message",
+    request_model: "qwen-audio-3.1-asr-flash-message",
   },
   {
     id: "sherpa-sense-voice",
     provider: "local_asr",
     type: "offline",
     category: "asr",
+    engine: "sherpa-onnx",
     name: "SenseVoice",
   },
   {
@@ -79,7 +135,7 @@ const MODELS: RegistryModel[] = [
     type: "online",
     category: "llm",
     name: "Doubao-Seed-1.6",
-    default_config: { model_id: "doubao-seed-1-6-250615" },
+    request_model: "doubao-seed-1-6-250615",
   },
   {
     id: "doubao-seed-1-6-flash",
@@ -87,7 +143,7 @@ const MODELS: RegistryModel[] = [
     type: "online",
     category: "llm",
     name: "Doubao-Seed-1.6-flash",
-    default_config: { model_id: "doubao-seed-1-6-flash-250715" },
+    request_model: "doubao-seed-1-6-flash-250715",
   },
   {
     id: "deepseek-flash",
@@ -95,117 +151,192 @@ const MODELS: RegistryModel[] = [
     type: "online",
     category: "llm",
     name: "DeepSeek Flash",
-    default_config: { model_id: "deepseek-flash" },
-  },
-  {
-    id: "ollama-qwen",
-    provider: "ollama",
-    type: "online",
-    category: "llm",
-    name: "Qwen",
-    default_config: { model_id: "qwen3.5:4b" },
   },
 ];
 
-const FRESH_CONFIG = {};
+const config = (providers: Rec, active: Rec = {}): Rec => ({ providers, active });
 
 describe("provider visibility", () => {
-  test("fresh config shows the default set only", () => {
-    expect(addedProviderIds(FRESH_CONFIG)).toEqual([...DEFAULT_ADDED_PROVIDERS]);
-    expect(visibleProviders(FRESH_CONFIG, PROVIDERS).map((p) => p.id)).toEqual([
-      "bytedance",
-      "local_asr",
-    ]);
-    expect(catalogProviders(FRESH_CONFIG, PROVIDERS).map((p) => p.id)).toEqual([
+  test("added providers are the keys of providers", () => {
+    expect(addedProviderIds({})).toEqual([]);
+    expect(addedProviderIds(config({ qwen: {}, bytedance: {} }))).toEqual(["qwen", "bytedance"]);
+  });
+
+  test("visible providers follow the registry order; the rest are the catalog", () => {
+    const cfg = config({ deepseek: {}, bytedance: {} });
+    expect(visibleProviders(cfg, PROVIDERS).map((p) => p.id)).toEqual(["bytedance", "deepseek"]);
+    expect(catalogProviders(cfg, PROVIDERS).map((p) => p.id)).toEqual([
+      "qwen",
       "elevenlabs",
-      "deepseek",
-      "ollama",
+      "local_asr",
+      "openrouter",
     ]);
   });
 
-  test("explicit added list is the truth", () => {
-    const config = { model_providers: { added: ["bytedance", "deepseek"] } };
-    expect(addedProviderIds(config)).toEqual(["bytedance", "deepseek"]);
-  });
-
-  test("legacy config derivation keeps configured providers visible", () => {
-    // Old user: llm.provider = deepseek with key, ASR on elevenlabs.
-    const config = {
-      llm: {
-        provider: "deepseek",
-        deepseek: { url: "", api_key: "sk-x", models: [{ id: "deepseek-flash" }] },
-      },
-      audio: { provider: "elevenlabs-realtime", "elevenlabs-realtime": { api_key: "k" } },
-    };
-    const derived = new Set(deriveAddedProviders(config, MODELS));
-    expect(derived.has("deepseek")).toBe(true);
-    expect(derived.has("elevenlabs")).toBe(true);
-    expect(derived.has("local_asr")).toBe(true);
-  });
-
-  test("canonical asr credentials imply the provider is in use", () => {
-    const config = { audio: { credentials: { elevenlabs: { api_key: "k" } } } };
-    expect(deriveAddedProviders(config)).toContain("elevenlabs");
+  test("a fresh config shows no providers in either list", () => {
+    expect(visibleProviders({}, PROVIDERS)).toEqual([]);
+    expect(catalogProviders({}, PROVIDERS).map((p) => p.id)).toEqual(PROVIDERS.map((p) => p.id));
   });
 });
 
-describe("llm model lists", () => {
-  test("absent list shows all presets", () => {
-    const views = visibleLlmModels({}, "bytedance", MODELS);
-    expect(views.map((v) => v.id)).toEqual(["doubao-seed-1-6", "doubao-seed-1-6-flash"]);
-    expect(presetRequestId(views[0].preset as RegistryModel)).toBe("doubao-seed-1-6-250615");
+describe("credential declarations and values", () => {
+  test("fields and defaults come from the registry", () => {
+    const qwen = PROVIDERS.find((p) => p.id === "qwen") as RegistryProvider;
+    expect(credentialFields(qwen, "shared").map((f) => f.key)).toEqual(["api_key"]);
+    expect(credentialFields(qwen, "asr").map((f) => f.key)).toEqual(["url"]);
+    expect(credentialDefault(qwen, "asr", "url")).toBe(
+      "wss://maas.qianwenaiapi.com/api-ws/v1/inference",
+    );
+    expect(credentialDefault(qwen, "shared", "api_key")).toBe("");
+    expect(credentialScopeOf(qwen, "asr", "api_key")).toBe("shared");
+    expect(credentialScopeOf(qwen, "asr", "url")).toBe("asr");
+    expect(credentialScopeOf(qwen, "asr", "missing")).toBeUndefined();
   });
 
-  test("present list is the truth, custom entries included", () => {
-    const llm = {
-      bytedance: {
-        models: [
-          { id: "doubao-seed-1-6", params: { temperature: 0.4 } },
-          { id: "my-model", name: "我的模型" },
-        ],
+  test("values are read from each scope's own block, keeping explicit empty strings", () => {
+    const cfg = config({
+      qwen: {
+        credentials: { api_key: "shared-key" },
+        asr: { credentials: { url: "" } },
+        llm: { credentials: { url: "https://relay.example/v1" } },
       },
+    });
+    expect(credentialValues(cfg, "qwen", "shared")).toEqual({ api_key: "shared-key" });
+    expect(credentialValues(cfg, "qwen", "asr")).toEqual({ url: "" });
+    expect(credentialValues(cfg, "qwen", "llm")).toEqual({ url: "https://relay.example/v1" });
+    expect(credentialValues(cfg, "bytedance", "asr")).toEqual({});
+  });
+});
+
+describe("ASR model list", () => {
+  test("entries resolve against the catalog in config order", () => {
+    const cfg = config({
+      qwen: {
+        asr: { models: [{ id: "qwen-asr-message", params: { enable_ddc: false } }] },
+      },
+    });
+    const views = asrModelViews(cfg, "qwen", MODELS);
+    expect(views.map((v) => v.model.id)).toEqual(["qwen-asr-message"]);
+    expect(views[0].model.engine).toBe("qwen-asr");
+    expect(views[0].model.request_model).toBe("qwen-audio-3.1-asr-flash-message");
+    expect(views[0].entry.params).toEqual({ enable_ddc: false });
+  });
+
+  test("an entry's name and request_model override the catalog's", () => {
+    const cfg = config({
+      qwen: {
+        asr: {
+          models: [{ id: "qwen-asr-message", name: "我的千问", request_model: "custom-qwen" }],
+        },
+      },
+    });
+    const [view] = asrModelViews(cfg, "qwen", MODELS);
+    expect(view.model.name).toBe("我的千问");
+    expect(view.model.name_en).toBe("我的千问");
+    expect(view.model.request_model).toBe("custom-qwen");
+    expect(asrRequestModel(view.model)).toBe("custom-qwen");
+  });
+
+  test("an OpenRouter entry is described by its request_model", () => {
+    const entry = {
+      id: customModelId("OpenAI/Whisper-Large-V3"),
+      name: "Whisper",
+      request_model: "OpenAI/Whisper-Large-V3",
     };
-    const views = visibleLlmModels(llm, "bytedance", MODELS);
-    expect(views).toHaveLength(2);
+    const cfg = config({ openrouter: { asr: { models: [entry] } } });
+    const [view] = asrModelViews(cfg, "openrouter", MODELS);
+    expect(view.model.id).toBe("openrouter-openai-whisper-large-v3");
+    expect(view.model.engine).toBe("openrouter");
+    expect(view.model.custom).toBe(true);
+    expect(view.model.request_model).toBe("OpenAI/Whisper-Large-V3");
+    expect(view.model.default_config).toEqual({ language: "", temperature: 0 });
+    expect(openRouterAsrModel(entry).id).toBe(view.model.id);
+  });
+
+  test("entries unknown to the catalog are skipped", () => {
+    const cfg = config({ bytedance: { asr: { models: [{ id: "ghost" }] } } });
+    expect(asrModelViews(cfg, "bytedance", MODELS)).toEqual([]);
+  });
+
+  test("only visible providers contribute; local models need their files", () => {
+    const cfg = config({
+      local_asr: { asr: { models: [{ id: "sherpa-sense-voice" }] } },
+      qwen: { asr: { models: [{ id: "qwen-asr-message" }] } },
+    });
+    expect(allVisibleAsrModels(cfg, PROVIDERS, MODELS).map(({ model }) => model.id)).toEqual([
+      "qwen-asr-message",
+      "sherpa-sense-voice",
+    ]);
+    expect(selectableAsrModels(cfg, PROVIDERS, MODELS, []).map(({ model }) => model.id)).toEqual([
+      "qwen-asr-message",
+    ]);
+    expect(
+      selectableAsrModels(cfg, PROVIDERS, MODELS, ["sherpa-sense-voice"]).map(
+        ({ model }) => model.id,
+      ),
+    ).toEqual(["qwen-asr-message", "sherpa-sense-voice"]);
+  });
+});
+
+describe("LLM model list", () => {
+  test("entries keep config order and read name, request_model and params", () => {
+    const cfg = config({
+      bytedance: {
+        llm: {
+          models: [
+            { id: "doubao-seed-1-6", params: { temperature: 0.4 } },
+            { id: "my-model", name: "我的模型", request_model: "vendor/my-model" },
+          ],
+        },
+      },
+    });
+    const views = llmModelViews(cfg, "bytedance", MODELS);
+    expect(views.map((v) => v.id)).toEqual(["doubao-seed-1-6", "my-model"]);
+    expect(views[0].preset?.id).toBe("doubao-seed-1-6");
     expect(views[0].params?.temperature).toBe(0.4);
     expect(views[1].preset).toBeUndefined();
     expect(views[1].name).toBe("我的模型");
+    expect(views[1].request_model).toBe("vendor/my-model");
   });
 
-  test("empty list hides presets", () => {
-    const views = visibleLlmModels({ bytedance: { models: [] } }, "bytedance", MODELS);
-    expect(views).toEqual([]);
+  test("a provider without llm models has none", () => {
+    expect(llmModelViews(config({ bytedance: {} }), "bytedance", MODELS)).toEqual([]);
+    expect(allVisibleLlmModels(config({ bytedance: {} }), PROVIDERS, MODELS)).toEqual([]);
   });
 
   test("a manual reasoning tier is kept and an unknown one is dropped", () => {
-    const llm = {
+    const cfg = config({
       bytedance: {
-        models: [
-          { id: "a", params: { reasoning_effort: "low", temperature: 0.4 } },
-          { id: "b", params: { reasoning_effort: "ultra" } },
-          { id: "c", params: { reasoning_effort: true } },
-        ],
+        llm: {
+          models: [
+            { id: "a", params: { reasoning_effort: "low", temperature: 0.4 } },
+            { id: "b", params: { reasoning_effort: "ultra" } },
+            { id: "c", params: { reasoning_effort: true } },
+          ],
+        },
       },
-    };
-    const views = visibleLlmModels(llm, "bytedance", MODELS);
+    });
+    const views = llmModelViews(cfg, "bytedance", MODELS);
     expect(views[0].params).toEqual({ reasoning_effort: "low", temperature: 0.4 });
-    // Nothing valid is left to send, so no parameters are carried at all.
     expect(views[1].params).toBeUndefined();
     expect(views[2].params).toBeUndefined();
   });
 
   test("the recorded automatic step is exposed for display but never sent back", () => {
-    const llm = {
+    const cfg = config({
       bytedance: {
-        models: [
-          { id: "a", params: { auto_reasoning_effort: "low", temperature: 0.2 } },
-          { id: "b", params: { auto_reasoning_effort: "max" } },
-        ],
+        llm: {
+          models: [
+            { id: "a", params: { auto_reasoning_effort: "low", temperature: 0.2 } },
+            { id: "b", params: { auto_reasoning_effort: "max" } },
+          ],
+        },
       },
-    };
-    const views = visibleLlmModels(llm, "bytedance", MODELS);
+    });
+    const views = llmModelViews(cfg, "bytedance", MODELS);
     expect(views[0].autoReasoningStep).toBe("low");
     expect(views[0].params).toEqual({ temperature: 0.2 });
+    expect(toModelEntry(views[0])).toEqual({ id: "a", params: { temperature: 0.2 } });
     expect(views[1].autoReasoningStep).toBeUndefined();
     expect(views[1].params).toBeUndefined();
   });
@@ -218,26 +349,44 @@ describe("llm model lists", () => {
     expect(withReasoningEffort({ reasoning_effort: "high" }, "low")).toEqual({
       reasoning_effort: "low",
     });
-    // Back to automatic removes the tier and nothing else.
     expect(withReasoningEffort({ reasoning_effort: "high", temperature: 0.2 }, undefined)).toEqual({
       temperature: 0.2,
     });
-    // Nothing valid is left to send, so no parameters are carried at all.
     expect(withReasoningEffort({ reasoning_effort: "high" }, undefined)).toBeUndefined();
     expect(withReasoningEffort(undefined, undefined)).toBeUndefined();
   });
 
-  test("the request string falls back to the preset's default, not to the override", () => {
-    const [preset] = visibleLlmModels({}, "bytedance", MODELS);
-    // A preset asks for its default model, which need not be its own id.
+  test("the request string falls back to the preset's catalog choice, not to the override", () => {
+    const [preset] = llmModelViews(
+      config({ bytedance: { llm: { models: [{ id: "doubao-seed-1-6" }] } } }),
+      "bytedance",
+      MODELS,
+    );
     expect(viewBaseRequestId(preset)).toBe("doubao-seed-1-6-250615");
-    expect(viewBaseRequestId({ ...preset, modelIdOverride: "other-model" })).toBe(
+    expect(viewBaseRequestId({ ...preset, request_model: "other-model" })).toBe(
       "doubao-seed-1-6-250615",
     );
+    expect(viewRequestId({ ...preset, request_model: "other-model" })).toBe("other-model");
     // Without a preset the entry's id is what the provider is asked for.
-    const own = { id: "vendor/own", modelIdOverride: "other-model" };
+    const own = { id: "vendor/own", request_model: "other-model" };
     expect(viewBaseRequestId(own)).toBe("vendor/own");
     expect(viewRequestId(own)).toBe("other-model");
+  });
+
+  test("a preset without a catalog request_model falls back to its id", () => {
+    const own = { id: "deepseek-flash", preset: MODELS[5] };
+    expect(viewBaseRequestId(own)).toBe("deepseek-flash");
+  });
+
+  test("all visible LLM models cross visible providers in registry order", () => {
+    const cfg = config({
+      deepseek: { llm: { models: [{ id: "deepseek-flash" }] } },
+      bytedance: { llm: { models: [{ id: "doubao-seed-1-6" }] } },
+    });
+    expect(allVisibleLlmModels(cfg, PROVIDERS, MODELS).map(({ model }) => model.id)).toEqual([
+      "doubao-seed-1-6",
+      "deepseek-flash",
+    ]);
   });
 
   test.each([
@@ -251,7 +400,6 @@ describe("llm model lists", () => {
       { mandatory: true, supported_efforts: ["max", "high", "low"] },
       "low",
     ],
-    // No list means the model has no tiers to choose from, so none is asked for.
     ["mandatory, no tiers to choose", { mandatory: true }, "default"],
     ["mandatory, any tier accepted", { mandatory: true, supported_efforts: null }, "low"],
     [
@@ -267,375 +415,228 @@ describe("llm model lists", () => {
   test("a typed tier ignores case and surrounding space", () => {
     expect(parseReasoningEffort(" Low ")).toBe("low");
     expect(parseReasoningEffort("XHIGH")).toBe("xhigh");
-    // Anything else is not a tier, including what only the automatic mode uses.
     expect(parseReasoningEffort("on")).toBeUndefined();
     expect(parseReasoningEffort("default")).toBeUndefined();
     expect(parseReasoningEffort("ultra")).toBeUndefined();
     expect(parseReasoningEffort("")).toBeUndefined();
   });
-
-  test("default resolution mirrors backend priority", () => {
-    // default_model wins
-    const withDefault = {
-      default_model: "doubao-seed-1-6-flash",
-      bytedance: { models: [{ id: "doubao-seed-1-6" }, { id: "doubao-seed-1-6-flash" }] },
-    };
-    expect(resolveDefaultLlmModel(withDefault, "bytedance", MODELS)?.id).toBe(
-      "doubao-seed-1-6-flash",
-    );
-    const stale = {
-      default_model: "removed-model",
-      model: "stale-root-model",
-      bytedance: { model: "stale-provider-model" },
-    };
-    expect(resolveDefaultLlmModel(stale, "bytedance", MODELS)?.id).toBe("doubao-seed-1-6");
-    expect(visibleLlmModels(stale, "bytedance", MODELS).map((model) => model.id)).toEqual([
-      "doubao-seed-1-6",
-      "doubao-seed-1-6-flash",
-    ]);
-  });
 });
 
-describe("asr model visibility", () => {
-  test("absent list shows all provider presets", () => {
-    expect(visibleAsrModels({}, "bytedance", MODELS).map((m) => m.id)).toEqual([
-      "doubao-streaming",
-    ]);
-  });
-
-  test("present list filters", () => {
-    const audio = { models: ["elevenlabs-realtime"] };
-    expect(visibleAsrModels(audio, "bytedance", MODELS)).toEqual([]);
-    expect(visibleAsrModels(audio, "elevenlabs", MODELS).map((m) => m.id)).toEqual([
-      "elevenlabs-realtime",
-    ]);
-  });
-
-  test("custom entries stay visible even when the whitelist excludes them", () => {
-    // A user-added catalog model must appear right after `add_asr_model`,
-    // without a second click through the whitelist restore path.
-    const audio = { models: ["elevenlabs-realtime"] };
-    const custom: RegistryModel = {
-      ...MODELS.find((m) => m.provider === "bytedance"),
-      custom: true,
-    } as RegistryModel;
-    const all = [...MODELS, custom];
-    expect(visibleAsrModels(audio, "bytedance", all).map((m) => m.id)).toEqual([custom.id]);
-  });
-});
-
-describe("credentials", () => {
-  test("asr values layer canonical over legacy", () => {
-    const config = {
-      audio: {
-        provider: "doubao-streaming",
-        "doubao-streaming": { api_key: "legacy", language: "ja" },
-        credentials: { bytedance: { api_key: "canon" } },
+describe("active selections", () => {
+  test("read only a complete {provider, model_id} pair", () => {
+    const cfg = config(
+      { qwen: {}, bytedance: {} },
+      {
+        asr: { provider: "qwen", model_id: "qwen-asr-message" },
+        llm: null,
       },
-    };
-    const values = asrCredentialValues(config, "bytedance", MODELS);
-    expect(values.api_key).toBe("canon");
-    expect(values.language).toBe("ja");
-  });
-
-  test("llm values fall back to top-level legacy fields", () => {
-    const config = { llm: { deepseek: {}, url: "https://top", api_key: "top-key" } };
-    expect(llmCredentialValues(config, "deepseek")).toEqual({
-      url: "https://top",
-      api_key: "top-key",
-    });
+    );
+    expect(activeAsrSelection(cfg)).toEqual({ provider: "qwen", model_id: "qwen-asr-message" });
+    expect(activeLlmSelection(cfg)).toBeNull();
+    expect(isModelActive(cfg, "asr", "qwen", "qwen-asr-message")).toBe(true);
+    expect(isModelActive(cfg, "asr", "bytedance", "qwen-asr-message")).toBe(false);
+    expect(isModelActive(cfg, "llm", "qwen", "qwen-asr-message")).toBe(false);
+    expect(activeAsrSelection({ active: { asr: { provider: "qwen", model_id: "" } } })).toBeNull();
+    expect(activeAsrSelection({ active: { asr: { provider: "" } } })).toBeNull();
+    expect(activeAsrSelection({})).toBeNull();
   });
 });
 
 describe("config patches", () => {
-  test("adding preserves an active legacy ASR provider", () => {
-    const next = withAddedProvider(
-      { audio: { provider: "elevenlabs-realtime" } },
-      "deepseek",
-      MODELS,
+  test("adding a provider creates an empty entry and leaves the original untouched", () => {
+    const original = config({ bytedance: { llm: { models: [{ id: "doubao-seed-1-6" }] } } });
+    const next = withAddedProvider(original, "qwen");
+    expect(rec(next.providers).qwen).toEqual({});
+    expect(rec(rec(next.providers).bytedance)).toEqual({
+      llm: { models: [{ id: "doubao-seed-1-6" }] },
+    });
+    expect(rec(next).active).toEqual({});
+    expect(rec(original.providers)).not.toHaveProperty("qwen");
+  });
+
+  test("adding an existing provider changes nothing", () => {
+    const original = config({ qwen: { credentials: { api_key: "k" } } });
+    expect(withAddedProvider(original, "qwen")).toEqual(original);
+  });
+
+  test("credentials are written in their declared scope only", () => {
+    const base = config({
+      qwen: { credentials: { api_key: "k" }, asr: { credentials: { url: "u" } } },
+    });
+    const shared = withCredential(base, "qwen", "shared", "api_key", "");
+    expect(credentialValues(shared, "qwen", "shared")).toEqual({ api_key: "" });
+    expect(credentialValues(shared, "qwen", "asr")).toEqual({ url: "u" });
+    const asr = withCredential(base, "qwen", "asr", "url", "");
+    expect(credentialValues(asr, "qwen", "asr")).toEqual({ url: "" });
+    expect(credentialValues(asr, "qwen", "shared")).toEqual({ api_key: "k" });
+    const llm = withCredential(asr, "qwen", "llm", "url", "https://relay.example/v1");
+    expect(credentialValues(llm, "qwen", "llm")).toEqual({ url: "https://relay.example/v1" });
+    expect(credentialValues(llm, "qwen", "shared")).toEqual({ api_key: "k" });
+    expect(rec(rec(asr.providers).qwen)).not.toHaveProperty("llm");
+    expect(rec(rec(shared.providers).qwen)).not.toHaveProperty("llm");
+  });
+
+  test("writing a credential to a provider that is not added creates its entry", () => {
+    const next = withCredential({}, "elevenlabs", "asr", "api_key", "k");
+    expect(credentialValues(next, "elevenlabs", "asr")).toEqual({ api_key: "k" });
+    expect(addedProviderIds(next)).toEqual(["elevenlabs"]);
+  });
+
+  test("selecting writes the pair; clearing writes null and keeps the other capability", () => {
+    const base = config({}, { asr: { provider: "qwen", model_id: "qwen-asr-message" }, llm: null });
+    const llm = withActiveSelection(base, "llm", {
+      provider: "bytedance",
+      model_id: "doubao-seed-1-6",
+    });
+    expect(rec(llm.active)).toEqual({
+      asr: { provider: "qwen", model_id: "qwen-asr-message" },
+      llm: { provider: "bytedance", model_id: "doubao-seed-1-6" },
+    });
+    const cleared = withActiveSelection(llm, "asr", null);
+    expect(rec(cleared.active)).toEqual({
+      asr: null,
+      llm: { provider: "bytedance", model_id: "doubao-seed-1-6" },
+    });
+    const fresh = withActiveSelection({}, "asr", { provider: "qwen", model_id: "m" });
+    expect(rec(fresh.active)).toEqual({ asr: { provider: "qwen", model_id: "m" }, llm: null });
+  });
+
+  test("adding or editing a model keeps order, other entries and explicit empty params", () => {
+    const base = config({
+      qwen: {
+        asr: {
+          models: [{ id: "first", params: { language: "" } }, { id: "second" }],
+        },
+      },
+    });
+    const added = withAddedModel(base, "qwen", "asr", { id: "third" });
+    expect(rec(rec(rec(added.providers).qwen).asr).models).toEqual([
+      { id: "first", params: { language: "" } },
+      { id: "second" },
+      { id: "third" },
+    ]);
+    const edited = withModelEntry(added, "qwen", "asr", {
+      id: "first",
+      name: "First",
+      request_model: "vendor/first",
+      params: { language: "" },
+    });
+    expect(rec(rec(rec(edited.providers).qwen).asr).models).toEqual([
+      { id: "first", name: "First", request_model: "vendor/first", params: { language: "" } },
+      { id: "second" },
+      { id: "third" },
+    ]);
+  });
+
+  test("model params and request_model can be set and cleared independently", () => {
+    const base = config({
+      openrouter: {
+        asr: { models: [{ id: "openrouter-a", request_model: "a", params: { temperature: 0.2 } }] },
+      },
+    });
+    const patched = withModelParams(base, "openrouter", "asr", "openrouter-a", {
+      language: "",
+      temperature: 0.5,
+    });
+    expect(rec(rec(rec(patched.providers).openrouter).asr).models).toEqual([
+      { id: "openrouter-a", request_model: "a", params: { language: "", temperature: 0.5 } },
+    ]);
+    const clearedParams = withModelParams(patched, "openrouter", "asr", "openrouter-a", undefined);
+    expect(rec(rec(rec(clearedParams.providers).openrouter).asr).models).toEqual([
+      { id: "openrouter-a", request_model: "a" },
+    ]);
+    const emptyParams = withModelParams(clearedParams, "openrouter", "asr", "openrouter-a", {});
+    expect(rec(rec(rec(emptyParams.providers).openrouter).asr).models).toEqual([
+      { id: "openrouter-a", request_model: "a" },
+    ]);
+    const renamed = withModelRequestModel(
+      base,
+      "openrouter",
+      "asr",
+      "openrouter-a",
+      "  vendor/b  ",
     );
-    expect(asRecord(next.model_providers).added).toContain("elevenlabs");
+    expect(rec(rec(rec(renamed.providers).openrouter).asr).models).toEqual([
+      { id: "openrouter-a", request_model: "vendor/b", params: { temperature: 0.2 } },
+    ]);
+    const clearedModel = withModelRequestModel(renamed, "openrouter", "asr", "openrouter-a", " ");
+    expect(rec(rec(rec(clearedModel.providers).openrouter).asr).models).toEqual([
+      { id: "openrouter-a", params: { temperature: 0.2 } },
+    ]);
   });
 
-  test("editing models preserves the saved selection including a custom model", () => {
-    const entries = [{ id: "doubao-seed-1-6-flash" }, { id: "custom-model" }];
-    for (const { id } of entries) {
-      const config = {
-        llm: { provider: "bytedance", default_model: id, bytedance: { models: entries } },
-      };
-      const next = withLlmModels(config, "bytedance", [...entries].reverse(), MODELS);
-      expect(asRecord(next.llm).default_model).toBe(id);
-    }
-  });
-
-  test("editing another provider preserves the implicit bytedance default", () => {
-    const config = {
-      llm: {
-        default_model: "doubao-seed-1-6-flash",
-        deepseek: { models: [{ id: "deepseek-flash" }] },
-      },
-    };
-    const next = withLlmModels(config, "deepseek", [{ id: "deepseek-flash" }], MODELS);
-    expect(asRecord(next.llm).default_model).toBe("doubao-seed-1-6-flash");
-  });
-
-  test("custom provider reads canonical section first and migrates legacy on writes", () => {
-    const legacy = {
-      llm: {
-        provider: "openai_compatible",
-        openai_compatible: { url: "old", api_key: "secret", models: [{ id: "custom-model" }] },
-      },
-    };
-    expect(addedProviderIds(legacy, MODELS)).toContain("custom_openai");
-    expect(resolveDefaultLlmModel(legacy.llm, "custom_openai", MODELS)?.id).toBe("custom-model");
-    const migrated = withLlmCredential(legacy, "custom_openai", "url", "new");
-    expect(asRecord(migrated.llm).provider).toBe("custom_openai");
-    expect(asRecord(migrated.llm).openai_compatible).toBeUndefined();
-    expect(llmCredentialValues(migrated, "custom_openai")).toEqual({
-      url: "new",
-      api_key: "secret",
-    });
-    const both = {
-      llm: {
-        openai_compatible: { url: "old", api_key: "old" },
-        custom_openai: { url: "", api_key: "" },
-      },
-    };
-    expect(llmCredentialValues(both, "custom_openai")).toEqual({ url: "", api_key: "" });
-    expect(visibleLlmModels(both.llm, "custom_openai", MODELS)).toEqual([]);
-    const top = {
-      llm: {
-        provider: "openai_compatible",
-        url: "top-url",
-        api_key: "top-key",
-        openai_compatible: {},
-      },
-    };
-    const cleared = withLlmCredential(top, "custom_openai", "url", "");
-    expect(llmCredentialValues(cleared, "custom_openai")).toEqual({ url: "", api_key: "top-key" });
-    expect(asRecord(cleared.llm)).not.toHaveProperty("url");
-    expect(asRecord(cleared.llm)).not.toHaveProperty("api_key");
-    const partial = {
-      llm: {
-        provider: "openai_compatible",
-        url: "top-url",
-        api_key: "top-key",
-        custom_openai: null,
-        openai_compatible: { url: "legacy-url", api_key: "", models: [{ id: "custom-model" }] },
-      },
-    };
-    expect(llmCredentialValues(partial, "custom_openai")).toEqual({
-      url: "legacy-url",
-      api_key: "top-key",
-    });
-    const migratedPartial = withLlmCredential(partial, "custom_openai", "url", "edited");
-    expect(asRecord(asRecord(migratedPartial.llm).custom_openai)).toEqual({
-      url: "edited",
-      api_key: "top-key",
-      models: [{ id: "custom-model" }],
-    });
-    const canonical = {
-      llm: {
-        provider: "custom_openai",
-        url: "top-url",
-        api_key: "top-key",
-        openai_compatible: { url: "legacy-url", api_key: "legacy-key" },
-        custom_openai: { url: "", api_key: "" },
-      },
-    };
-    expect(llmCredentialValues(canonical, "custom_openai")).toEqual({ url: "", api_key: "" });
-    const editedCanonical = withLlmCredential(canonical, "custom_openai", "url", "edited");
-    expect(llmCredentialValues(editedCanonical, "custom_openai")).toEqual({
-      url: "edited",
-      api_key: "",
-    });
-  });
-
-  test("removing a provider clears only its declared legacy secrets and active top-level fields", () => {
-    const config = {
-      llm: {
-        provider: "openai_compatible",
-        url: "top",
-        api_key: "top-secret",
-        openai_compatible: { api_key: "old" },
-        custom_openai: { api_key: "new" },
-        deepseek: { api_key: "keep" },
-      },
-      audio: {
-        "doubao-streaming": { api_key: "remove", url: "remove", language: "keep" },
-        "elevenlabs-realtime": { api_key: "keep" },
-      },
-      model_providers: {
-        added: ["custom_openai", "bytedance", "deepseek"],
-        credentials: { custom_openai: { api_key: "new" }, openai_compatible: { api_key: "old" } },
-      },
-    };
-    const custom = withoutProvider(config, "custom_openai", PROVIDERS, MODELS);
-    expect(asRecord(custom.llm)).not.toHaveProperty("api_key");
-    expect(asRecord(custom.llm)).not.toHaveProperty("openai_compatible");
-    expect(asRecord(custom.llm)).not.toHaveProperty("custom_openai");
-    expect(asRecord(asRecord(custom.llm).deepseek).api_key).toBe("keep");
-    expect(asRecord(asRecord(custom.model_providers).credentials)).toEqual({});
-    const asr = withoutProvider(config, "bytedance", PROVIDERS, MODELS);
-    expect(asRecord(asRecord(asr.audio)["doubao-streaming"])).toEqual({ language: "keep" });
-    expect(asRecord(asRecord(asr.audio)["elevenlabs-realtime"]).api_key).toBe("keep");
-    expect(asRecord(asr.llm).api_key).toBe("top-secret");
-  });
-
-  test("removing the selected ASR model or its provider clears the selection", () => {
-    const config = {
-      audio: { provider: "doubao-streaming" },
-      model_providers: { added: ["bytedance", "local_asr"] },
-    };
-    expect(
-      asRecord(withAsrModelVisible(config, "doubao-streaming", false, MODELS).audio).provider,
-    ).toBe("");
-    expect(
-      asRecord(withAsrModelVisible(config, "sherpa-sense-voice", false, MODELS).audio).provider,
-    ).toBe("doubao-streaming");
-    expect(asRecord(withoutProvider(config, "bytedance", PROVIDERS, MODELS).audio).provider).toBe(
-      "",
-    );
-  });
-
-  test("missing ASR selection stays unset when removing Doubao", () => {
-    const config = { audio: {}, model_providers: { added: ["bytedance", "elevenlabs"] } };
-    expect(asRecord(withoutProvider(config, "bytedance", PROVIDERS, MODELS).audio).provider).toBe(
-      undefined,
-    );
-    expect(
-      asRecord(withAsrModelVisible(config, "doubao-streaming", false, MODELS).audio).provider,
-    ).toBeUndefined();
-    const explicitEmpty = { ...config, audio: { provider: "" } };
-    expect(
-      asRecord(withAsrModelVisible(explicitEmpty, "doubao-streaming", false, MODELS).audio)
-        .provider,
-    ).toBe("");
-  });
-
-  test("removing the implicit LLM provider clears its credentials and selects a remaining provider", () => {
-    const next = withoutProvider(
+  test("removing a model drops its entry and params and clears only its own selection", () => {
+    const base = config(
       {
-        llm: { default_model: "doubao-seed-1-6-flash", api_key: "bytedance-key" },
-        model_providers: { added: ["bytedance", "deepseek"] },
+        bytedance: {
+          asr: { models: [{ id: "doubao-streaming", params: { language: "" } }] },
+          llm: { models: [{ id: "doubao-seed-1-6" }, { id: "doubao-seed-1-6-flash" }] },
+        },
+        deepseek: { llm: { models: [{ id: "deepseek-flash" }] } },
       },
-      "bytedance",
-      PROVIDERS,
-      MODELS,
+      {
+        asr: { provider: "bytedance", model_id: "doubao-streaming" },
+        llm: { provider: "bytedance", model_id: "doubao-seed-1-6" },
+      },
     );
-    expect(asRecord(next.llm)).toEqual({ provider: "deepseek", default_model: "" });
+    const removedAsr = withRemovedModel(base, "bytedance", "asr", "doubao-streaming");
+    expect(rec(rec(rec(removedAsr.providers).bytedance).asr).models).toEqual([]);
+    expect(rec(removedAsr.active)).toEqual({
+      asr: null,
+      llm: { provider: "bytedance", model_id: "doubao-seed-1-6" },
+    });
+    const removedOther = withRemovedModel(base, "bytedance", "llm", "doubao-seed-1-6-flash");
+    expect(rec(removedOther.active)).toEqual(rec(base.active));
+    expect(rec(rec(rec(removedOther.providers).bytedance).llm).models).toEqual([
+      { id: "doubao-seed-1-6" },
+    ]);
+    const removedLast = withRemovedModel(base, "deepseek", "llm", "deepseek-flash");
+    expect(rec(rec(rec(removedLast.providers).deepseek).llm).models).toEqual([]);
+    expect(rec(rec(removedLast.providers).deepseek)).toHaveProperty("llm");
   });
 
-  test("withAddedProvider appends and keeps the original untouched", () => {
-    const config = { model_providers: { added: ["bytedance"] } };
-    const next = withAddedProvider(config, "deepseek");
-    expect(rec(next.model_providers).added).toEqual(["bytedance", "deepseek"]);
-    expect(config.model_providers.added).toEqual(["bytedance"]);
-  });
-
-  test("adding a provider leaves its models empty and keeps existing models", () => {
-    const config = {
-      model_providers: { added: ["bytedance"] },
-      audio: {},
-      llm: { provider: "bytedance" },
-    };
-    const next = withAddedProvider(config, "elevenlabs", MODELS);
-    expect(visibleAsrModels(rec(next.audio), "elevenlabs", MODELS)).toEqual([]);
-    expect(visibleAsrModels(rec(next.audio), "bytedance", MODELS).length).toBeGreaterThan(0);
-    const llmNext = withAddedProvider(config, "deepseek", MODELS);
-    expect(visibleLlmModels(rec(llmNext.llm), "deepseek", MODELS)).toEqual([]);
-    expect(visibleLlmModels(rec(llmNext.llm), "bytedance", MODELS).length).toBeGreaterThan(0);
-  });
-
-  test("withLlmModels writes the model list and retains credentials", () => {
-    const config = { llm: { bytedance: { url: "u", models: [{ id: "old" }] } } };
-    const next = withLlmModels(config, "bytedance", [{ id: "my-model" }]);
-    expect(rec(next.llm).bytedance).not.toHaveProperty("model");
-    expect(rec(next.llm).bytedance.models).toEqual([{ id: "my-model" }]);
-    expect(rec(next.llm).bytedance.url).toBe("u");
-  });
-
-  test("withDefaultLlmModel writes provider and model together", () => {
-    const next = withDefaultLlmModel(
-      { llm: { provider: "bytedance" } },
-      "deepseek",
-      "deepseek-flash",
+  test("removing a provider clears all of its config and its selections, selecting nothing else", () => {
+    const base = config(
+      {
+        bytedance: { credentials: {}, asr: { models: [{ id: "doubao-streaming" }] } },
+        deepseek: { llm: { models: [{ id: "deepseek-flash" }] } },
+      },
+      {
+        asr: { provider: "bytedance", model_id: "doubao-streaming" },
+        llm: { provider: "deepseek", model_id: "deepseek-flash" },
+      },
     );
-    expect(rec(next.llm).provider).toBe("deepseek");
-    expect(rec(next.llm).default_model).toBe("deepseek-flash");
+    const next = withoutProvider(base, "bytedance");
+    expect(rec(next.providers)).not.toHaveProperty("bytedance");
+    expect(rec(next.providers)).toHaveProperty("deepseek");
+    expect(rec(next.active)).toEqual({
+      asr: null,
+      llm: { provider: "deepseek", model_id: "deepseek-flash" },
+    });
+    const other = withoutProvider(base, "deepseek");
+    expect(rec(other.active)).toEqual({
+      asr: { provider: "bytedance", model_id: "doubao-streaming" },
+      llm: null,
+    });
   });
 
-  test("hiding the selected preset clears the default", () => {
-    const config = { audio: { provider: "doubao-streaming" } };
-    const next = withAsrModelVisible(config, "doubao-streaming", false, MODELS);
-    expect(rec(next.audio).models).not.toContain("doubao-streaming");
-    expect(rec(next.audio).provider).toBe("");
+  test("removing a provider leaves selections of other providers and a missing active object alone", () => {
+    const base = { providers: { qwen: {}, bytedance: {} } };
+    const next = withoutProvider(base, "qwen");
+    expect(next).toEqual({ providers: { bytedance: {} } });
+    const activeElsewhere = config(
+      { qwen: {}, bytedance: {} },
+      { asr: { provider: "bytedance", model_id: "doubao-streaming" }, llm: null },
+    );
+    expect(rec(withoutProvider(activeElsewhere, "qwen").active)).toEqual({
+      asr: { provider: "bytedance", model_id: "doubao-streaming" },
+      llm: null,
+    });
   });
+});
 
-  test("removing a custom default leaves other available models unselected", () => {
-    const customModels: RegistryModel[] = ["first", "second"].map((id) => ({
-      id: `openrouter-${id}`,
-      provider: "openrouter",
-      type: "online",
-      category: "asr",
-      name: id,
-      custom: true,
-    }));
-    const config = {
-      model_providers: { added: ["openrouter"] },
-      audio: { provider: customModels[0].id, models: [] },
-    };
-    const next = withAsrModelVisible(config, customModels[0].id, false, customModels);
-    expect(asRecord(next.audio).provider).toBe("");
-    const last = withAsrModelVisible(config, customModels[0].id, false, [customModels[0]]);
-    expect(asRecord(last.audio).provider).toBe("");
-  });
-
-  test("withAsrCredential writes canonical and strips the legacy copy", () => {
-    const config = {
-      audio: { "doubao-streaming": { api_key: "legacy", language: "ja" } },
-    };
-    const next = withAsrCredential(config, "bytedance", "api_key", "new", MODELS);
-    expect(asRecord(asRecord(asRecord(next.audio).credentials).bytedance).api_key).toBe("new");
-    expect(asRecord(asRecord(next.audio)["doubao-streaming"]).api_key).toBeUndefined();
-    expect(asRecord(asRecord(next.audio)["doubao-streaming"]).language).toBe("ja");
-  });
-
-  test("withoutProvider clears ASR and applies the LLM fallback", () => {
-    const config = {
-      llm: {
-        provider: "deepseek",
-        default_model: "deepseek-flash",
-        deepseek: { url: "u", api_key: "k", models: [{ id: "deepseek-flash" }] },
-      },
-      audio: {
-        provider: "doubao-streaming",
-        credentials: { bytedance: { api_key: "k" } },
-      },
-      model_providers: { added: ["bytedance", "local_asr", "deepseek"] },
-    };
-    const next = withoutProvider(config, "bytedance", PROVIDERS, MODELS);
-    // Provider gone from list
-    expect(rec(next.model_providers).added).not.toContain("bytedance");
-    // ASR credentials cleared
-    expect(asRecord(asRecord(next.audio).credentials).bytedance).toBeUndefined();
-    expect(rec(next.audio).provider).toBe("");
-
-    const nextLlm = withoutProvider(config, "deepseek", PROVIDERS, MODELS);
-    expect(rec(nextLlm.llm).deepseek).toBeUndefined();
-    // LLM default falls back to bytedance (still visible)
-    expect(rec(nextLlm.llm).provider).toBe("bytedance");
-    expect(allVisibleLlmModels(nextLlm, PROVIDERS, MODELS).length).toBeGreaterThan(0);
-  });
-
-  test("removing the selected ASR provider does not select Doubao", () => {
-    const config = {
-      audio: { provider: "elevenlabs-realtime" },
-      model_providers: { added: ["bytedance", "local_asr", "elevenlabs"] },
-    };
-    const next = withoutProvider(config, "elevenlabs", PROVIDERS, MODELS);
-    expect(rec(next.audio).provider).toBe("");
-    const other = withoutProvider(config, "bytedance", PROVIDERS, MODELS);
-    expect(rec(other.audio).provider).toBe("elevenlabs-realtime");
-  });
+test("customModelId mirrors the backend's slug sanitizing", () => {
+  expect(customModelId("openai/whisper-large-v3")).toBe("openrouter-openai-whisper-large-v3");
+  expect(customModelId(" Qwen/Qwen3-ASR:free ")).toBe("openrouter-qwen-qwen3-asr-free");
+  expect(customModelId("--A_B--")).toBe("openrouter-a-b");
 });
