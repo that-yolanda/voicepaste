@@ -12,7 +12,7 @@ use crate::errors::{AppError, AppErrorCode};
 use crate::model::{ModelCategory, ModelRegistry};
 
 const TIMEOUT: Duration = Duration::from_secs(45);
-const SPEECH: &[u8] = include_bytes!("asr/test-speech.pcm");
+const SPEECH: &[u8] = include_bytes!("../../assets/model-test/test-speech.pcm");
 
 enum TestState {
     Active(Option<oneshot::Sender<()>>),

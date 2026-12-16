@@ -1365,7 +1365,7 @@ mod tests {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         session.append_audio(&vec![0.0; buffered_ms * 16]);
-        let fixture = include_bytes!("test-speech.pcm").repeat(repeats);
+        let fixture = include_bytes!("../../../assets/model-test/test-speech.pcm").repeat(repeats);
         for chunk in fixture.chunks(3200) {
             let samples: Vec<f32> = chunk
                 .as_chunks::<2>()
