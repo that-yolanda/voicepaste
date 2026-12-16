@@ -1,8 +1,9 @@
 use crate::app_state::AppHandle as AppState;
 use crate::app_state::HotkeyMode;
-use crate::config::{AsrDefaults, AutoReasoningStep, PromptItem};
+use crate::config::{AsrDefaults, PromptItem};
 use crate::errors::{AppError, AppErrorCode};
 use crate::hotword::HotwordData;
+use crate::llm::AutoReasoningStep;
 use crate::model;
 use crate::stats::HistoryPage;
 use tauri::{utils::Theme, AppHandle, Emitter, Manager, State};

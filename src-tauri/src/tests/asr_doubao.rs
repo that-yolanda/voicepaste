@@ -9,7 +9,7 @@
 use serde_json::{json, Value};
 use std::cell::RefCell;
 
-use crate::config::{AudioConfig, RequestConfig};
+use crate::asr::doubao::{AudioConfig, RequestConfig};
 
 // ---------------------------------------------------------------------------
 // Binary frame builders (mirrors the Doubao protocol wire format)

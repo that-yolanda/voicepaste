@@ -2,7 +2,7 @@
 
 ## ConfigManager Design
 
-[ConfigManager](../src-tauri/src/config.rs) manages the runtime `config.yaml`
+[ConfigManager](../src-tauri/src/config/manager.rs) manages the runtime `config.yaml`
 in the app data directory. New installs start from [config.yaml.example](../config.yaml.example).
 `load_config` reads the in-memory cache. `get_editable_config` reads the file
 directly so settings can preserve fields outside the typed runtime configuration.
@@ -195,7 +195,7 @@ An earlier version reads neither `audio.custom_models` nor the retired copy, so 
 | Built-in model or provider data (defaults, presets, credential fields, download URLs) | Repository-root `registry.json`; nothing else, every install picks it up |
 | Template of a user-added catalog model | `asr::openrouter::custom_entry` in `asr/openrouter.rs` |
 | How built-in and user-added models are combined | `model::load_registry` in `model.rs` |
-| Storing, adding and removing user-added models | `config.rs`: `custom_asr_models_of`, `write_custom_asr_models`, `save_new_asr_model`, `remove_custom_asr_model` |
+| Storing, adding and removing user-added models | `config/resolve.rs`: `custom_asr_models_of`, `write_custom_asr_models`; `config/manager.rs`: `save_new_asr_model`, `remove_custom_asr_model` |
 | The one-time migration | `migration::migrate_custom_asr_models` in `migration.rs` |
 
 ### Model Download

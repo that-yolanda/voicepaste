@@ -219,8 +219,8 @@ field.
 | A provider starts or stops taking a sampling parameter | The end of `build_request_body`, and `REFUSED_PARAMS` in `web/src/settings/components/models/ModelConfigModal.tsx` |
 | How the settings page reads the catalog | `catalogAutoStep` in `web/src/settings/lib/providers.ts` |
 | When the settings page detects a step | `LlmModelConfigModal` in `web/src/settings/components/models/ModelConfigModal.tsx`; the ten-second cap is `DETECTION_TIMEOUT_MS` in `ModelTest.tsx` |
-| What makes a recorded step stale, and what a save may carry | `preserve_auto_reasoning` in `config.rs` |
-| When a step is recorded, by a polish or by a detection | `remember_auto_reasoning` and `record_detected_step` in `config.rs` |
+| What makes a recorded step stale, and what a save may carry | `preserve_auto_reasoning` in `config/providers.rs` |
+| When a step is recorded, by a polish or by a detection | `remember_auto_reasoning` and `record_detected_step` in `config/manager.rs` |
 
 ## Verifying the Reasoning Fallback
 
@@ -336,7 +336,7 @@ Controls whether hotwords are appended to the LLM system prompt (useful when the
 
 ## Adding a New Provider
 
-1. **Add a provider config struct field** in `config.rs` → `LlmConfig`:
+1. **Add a provider config struct field** in `config/providers.rs` → `LlmConfig`:
    ```rust
    pub new_provider: Option<ProviderConfig>,
    ```

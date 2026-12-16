@@ -1,10 +1,8 @@
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
-use crate::config::{
-    AppConfig, AutoReasoningStep, ConfigManager, LlmConfig, LlmModelParams, PromptItem,
-    ProviderConfig, ReasoningEffort,
-};
+use crate::config::{AppConfig, ConfigManager, LlmConfig, PromptItem, ProviderConfig};
 use crate::errors::{AppError, AppErrorCode};
 use crate::model::{ModelCategory, ModelRegistry};
 
@@ -13,6 +11,124 @@ const VOICE_TRANSCRIPT_GUARD_PROMPT: &str = "You are processing raw speech-to-te
 /// Default system prompt for LLM text structuring (used when the active prompt
 /// template has no custom prompt or it is blank).
 const DEFAULT_STRUCTURE_PROMPT: &str = "整理语音转写内容，仅输出最终文本，不附加其他内容。\n- 删除语气词、重复内容及多余口语词汇\n- 理顺语序，保证逻辑流畅\n- 修正识别错误，还原正确词汇与专有名词\n- 忠于原意，不新增、改动信息\n- 篇幅较长则使用列表结构化呈现，短句不作格式调整";
+
+// ---------------------------------------------------------------------------
+// Model parameters (llm.<provider>.models[].params)
+// ---------------------------------------------------------------------------
+
+/// Manual reasoning tier a user can pick for a polishing model. The `none`
+/// tier turns reasoning off; the other values are ordered from weakest to
+/// strongest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+/// Tier name as written in config.yaml and sent to providers.
+impl ReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+impl std::str::FromStr for ReasoningEffort {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s.trim() {
+            "none" => Self::None,
+            "minimal" => Self::Minimal,
+            "low" => Self::Low,
+            "medium" => Self::Medium,
+            "high" => Self::High,
+            "xhigh" => Self::XHigh,
+            "max" => Self::Max,
+            _ => return Err(()),
+        })
+    }
+}
+
+/// Step of the automatic reasoning chain that a request fell back to. These
+/// are internal to `auto_reasoning_effort`: `On` asks the provider to enable
+/// reasoning without a tier, `Default` omits the reasoning parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoReasoningStep {
+    Low,
+    On,
+    Default,
+}
+
+impl std::str::FromStr for AutoReasoningStep {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s.trim() {
+            "low" => Self::Low,
+            "on" => Self::On,
+            "default" => Self::Default,
+            _ => return Err(()),
+        })
+    }
+}
+
+/// Read a reasoning value without failing the whole config: an unknown or
+/// mistyped value behaves like "not set". A strict parse would make
+/// `read_config_from_disk` fall back to `AppConfig::default()` for every field.
+fn lenient_reasoning<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: std::str::FromStr,
+{
+    let raw = serde_json::Value::deserialize(deserializer).ok();
+    Ok(raw
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| s.parse::<T>().ok()))
+}
+
+/// Per-model inference parameter overrides. Only fields the user explicitly
+/// set are carried into the request body; absent fields fall back to the
+/// request-building defaults in llm.rs.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct LlmModelParams {
+    /// Manual reasoning tier. Absent means automatic.
+    #[serde(
+        default,
+        deserialize_with = "lenient_reasoning",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Step the automatic chain last succeeded on. Only the backend records
+    /// it: after a polish, and when a detection of the settings page settles.
+    #[serde(
+        default,
+        deserialize_with = "lenient_reasoning",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auto_reasoning_effort: Option<AutoReasoningStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+}
 
 #[derive(Debug, Clone)]
 struct ProviderDefaults {
@@ -1180,7 +1296,7 @@ fn test_failed_error(provider_id: &str, detail: String) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{LlmConfig, LlmModelEntry, LlmModelParams, ProviderConfig};
+    use crate::config::{LlmModelEntry, ProviderConfig};
 
     /// Registry without LLM presets, for configs with explicit model lists.
     fn empty_registry() -> ModelRegistry {
@@ -2185,7 +2301,7 @@ mod tests {
     /// The reasoning fallback and request budget of `call_llm`.
     mod fallback_tests {
         use super::*;
-        use crate::config::{AutoReasoningStep, ConfigManager, ReasoningEffort};
+        use crate::config::ConfigManager;
         use wiremock::{
             matchers::body_partial_json, matchers::method, Mock, MockServer, ResponseTemplate,
         };

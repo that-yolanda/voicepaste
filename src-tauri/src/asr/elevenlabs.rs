@@ -2,6 +2,7 @@
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{
@@ -18,10 +19,110 @@ use tokio_tungstenite::{
 };
 
 use super::{AsrEngine, AsrEvent, AsrSession};
-use crate::config::{
-    ElevenLabsRealtimeConfig, ELEVENLABS_REALTIME_ID, ELEVENLABS_SCRIBE_V3_LIVE_ID,
-};
+use crate::config::{ELEVENLABS_REALTIME_ID, ELEVENLABS_SCRIBE_V3_LIVE_ID};
 use crate::errors::{AppError, AppErrorCode};
+
+/// ElevenLabs model ids accepted by the realtime endpoint.
+pub const ELEVENLABS_MODEL_V2: &str = "scribe_v2_realtime";
+pub const ELEVENLABS_MODEL_V3_LIVE: &str = "scribe_v3_live";
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ElevenLabsRealtimeConfig {
+    pub model: String,
+    pub api_key: String,
+    pub language: String,
+    pub filter_background_audio: bool,
+    pub enable_ddc: bool,
+    pub commit_strategy: String,
+    pub vad_silence_threshold_secs: f64,
+    pub vad_threshold: f64,
+    pub min_speech_duration_ms: u32,
+    pub min_silence_duration_ms: u32,
+    pub secondary_languages: Vec<String>,
+    pub enable_keyterms: bool,
+    pub transcript_edit: String,
+}
+
+impl Default for ElevenLabsRealtimeConfig {
+    fn default() -> Self {
+        Self {
+            model: ELEVENLABS_MODEL_V2.into(),
+            api_key: String::new(),
+            language: String::new(),
+            filter_background_audio: false,
+            enable_ddc: true,
+            commit_strategy: "vad".into(),
+            vad_silence_threshold_secs: 1.5,
+            vad_threshold: 0.4,
+            min_speech_duration_ms: 100,
+            min_silence_duration_ms: 100,
+            secondary_languages: vec![],
+            enable_keyterms: false,
+            transcript_edit: String::new(),
+        }
+    }
+}
+
+impl ElevenLabsRealtimeConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !matches!(
+            self.model.as_str(),
+            ELEVENLABS_MODEL_V2 | ELEVENLABS_MODEL_V3_LIVE
+        ) {
+            return Err(format!(
+                "ElevenLabs 模型必须为 {ELEVENLABS_MODEL_V2} 或 {ELEVENLABS_MODEL_V3_LIVE}"
+            ));
+        }
+        if !matches!(
+            self.commit_strategy.as_str(),
+            "manual" | "vad" | "turn_prediction"
+        ) {
+            return Err("ElevenLabs 文本确认方式必须为 manual、vad 或 turn_prediction".into());
+        }
+        if self.commit_strategy == "turn_prediction" && self.model != ELEVENLABS_MODEL_V3_LIVE {
+            return Err("ElevenLabs turn_prediction 仅 scribe_v3_live 支持".into());
+        }
+        if self.transcript_edit.chars().count() > 2000 {
+            return Err("ElevenLabs 转写编辑指令最多 2000 个字符".into());
+        }
+        for (name, value, min, max) in [
+            (
+                "分段静音时长（秒）",
+                self.vad_silence_threshold_secs,
+                0.3,
+                3.0,
+            ),
+            ("VAD 阈值", self.vad_threshold, 0.1, 0.9),
+            (
+                "最小说话时长（ms）",
+                self.min_speech_duration_ms as f64,
+                50.0,
+                2000.0,
+            ),
+            (
+                "最小静音时长（ms）",
+                self.min_silence_duration_ms as f64,
+                50.0,
+                2000.0,
+            ),
+        ] {
+            if !value.is_finite() || !(min..=max).contains(&value) {
+                return Err(format!("ElevenLabs {name}必须在 {min}–{max} 之间"));
+            }
+        }
+        for code in std::iter::once(&self.language).chain(&self.secondary_languages) {
+            let code = code.trim();
+            if !code.is_empty()
+                && (!(2..=3).contains(&code.len())
+                    || !code.bytes().all(|c| c.is_ascii_alphabetic()))
+            {
+                return Err("ElevenLabs 语言须为 2 或 3 位语言代码，例如 zh、en、pol".into());
+            }
+        }
+        Ok(())
+    }
+}
 
 const ENDPOINT: &str = "wss://api.elevenlabs.io/v1/speech-to-text/realtime";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);

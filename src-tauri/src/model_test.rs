@@ -257,7 +257,8 @@ pub fn cancel_model_test(test_id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{LlmModelEntry, LlmModelParams, ProviderConfig};
+    use crate::config::{LlmModelEntry, ProviderConfig};
+    use crate::llm::LlmModelParams;
 
     fn registry() -> ModelRegistry {
         serde_json::from_str(include_str!("../../registry.json")).unwrap()

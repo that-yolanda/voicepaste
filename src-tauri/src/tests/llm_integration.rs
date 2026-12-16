@@ -20,12 +20,11 @@
 use std::env;
 use std::str::FromStr;
 
-use crate::config::{
-    AppConfig, AutoReasoningStep, ConfigManager, LlmConfig, LlmModelEntry, LlmModelParams,
-    ProviderConfig, ReasoningEffort,
-};
+use crate::config::{AppConfig, ConfigManager, LlmConfig, LlmModelEntry, ProviderConfig};
 use crate::errors::AppErrorCode;
-use crate::llm::{self, LlmPurpose, PolishOutcome};
+use crate::llm::{
+    self, AutoReasoningStep, LlmModelParams, LlmPurpose, PolishOutcome, ReasoningEffort,
+};
 use crate::model::ModelRegistry;
 
 /// A non-empty environment variable.

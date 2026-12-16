@@ -3,6 +3,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,8 +17,285 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 
 use super::{AsrEngine, AsrEvent, AsrSession};
-use crate::config::{AudioConfig, ConnectionConfig, RequestConfig};
+use crate::config::{default_bits, default_channel, default_format, default_rate};
 use crate::errors::{AppError, AppErrorCode};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoubaoStreamingConfig {
+    #[serde(default = "default_doubao_url")]
+    pub url: String,
+    /// Doubao console auth mode: "legacy" = App ID + Access Token,
+    /// "v2" = single API Key (new Volcengine console). Defaults to legacy.
+    #[serde(default = "default_auth_mode")]
+    pub auth_mode: String,
+    #[serde(default)]
+    pub app_id: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default = "default_doubao_resource_id")]
+    pub resource_id: String,
+    /// New-console API Key (sent as X-Api-Key). Used only when auth_mode == "v2".
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_format")]
+    pub format: String,
+    #[serde(default = "default_rate")]
+    pub rate: u32,
+    #[serde(default = "default_bits")]
+    pub bits: u32,
+    #[serde(default = "default_channel")]
+    pub channel: u32,
+    #[serde(default = "default_model_name")]
+    pub model_name: String,
+    #[serde(default = "default_doubao_model_version")]
+    pub model_version: String,
+    #[serde(default = "default_operation")]
+    pub operation: String,
+    #[serde(default)]
+    pub sequence: u32,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default = "default_true")]
+    pub enable_ddc: bool,
+    #[serde(default = "default_true")]
+    pub enable_itn: bool,
+    #[serde(default)]
+    pub enable_nonstream: bool,
+    #[serde(default = "default_true")]
+    pub enable_punc: bool,
+    #[serde(default = "default_true")]
+    pub show_utterances: bool,
+    #[serde(default = "default_result_type")]
+    pub result_type: String,
+    #[serde(default)]
+    pub end_window_size: Option<u32>,
+    #[serde(default)]
+    pub force_to_speech_time: Option<u32>,
+    #[serde(default = "default_accelerate_score")]
+    pub accelerate_score: Option<u32>,
+    #[serde(default)]
+    pub vad_segment_duration: Option<u32>,
+    #[serde(default = "default_true_opt")]
+    pub enable_accelerate_text: Option<bool>,
+    #[serde(default = "default_ssd_version")]
+    pub ssd_version: String,
+    #[serde(default = "default_zh_variant")]
+    pub output_zh_variant: String,
+    #[serde(default = "default_empty_corpus")]
+    pub corpus: Option<serde_norway::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionConfig {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub auth_mode: String,
+    #[serde(default)]
+    pub app_id: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub resource_id: String,
+    #[serde(default)]
+    pub api_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioConfig {
+    #[serde(default = "default_format")]
+    pub format: String,
+    #[serde(default = "default_rate")]
+    pub rate: u32,
+    #[serde(default = "default_bits")]
+    pub bits: u32,
+    #[serde(default = "default_channel")]
+    pub channel: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestConfig {
+    #[serde(default = "default_model_name")]
+    pub model_name: String,
+    #[serde(default)]
+    pub model_version: String,
+    #[serde(default = "default_operation")]
+    pub operation: String,
+    #[serde(default)]
+    pub sequence: u32,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default = "default_true")]
+    pub enable_itn: bool,
+    #[serde(default = "default_true")]
+    pub enable_punc: bool,
+    #[serde(default = "default_true")]
+    pub enable_ddc: bool,
+    #[serde(default = "default_true")]
+    pub show_utterances: bool,
+    #[serde(default = "default_result_type")]
+    pub result_type: String,
+    #[serde(default)]
+    pub end_window_size: Option<u32>,
+    #[serde(default)]
+    pub force_to_speech_time: Option<u32>,
+    #[serde(default)]
+    pub accelerate_score: Option<u32>,
+    #[serde(default)]
+    pub vad_segment_duration: Option<u32>,
+    #[serde(default)]
+    pub enable_nonstream: Option<bool>,
+    #[serde(default)]
+    pub enable_accelerate_text: Option<bool>,
+    #[serde(default)]
+    pub ssd_version: Option<String>,
+    #[serde(default)]
+    pub output_zh_variant: Option<String>,
+    #[serde(default)]
+    pub corpus: Option<serde_norway::Value>,
+}
+
+fn default_model_name() -> String {
+    "bigmodel".to_string()
+}
+fn default_operation() -> String {
+    "submit".to_string()
+}
+fn default_result_type() -> String {
+    "full".to_string()
+}
+
+fn default_doubao_url() -> String {
+    "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async".to_string()
+}
+fn default_doubao_resource_id() -> String {
+    "volc.seedasr.sauc.duration".to_string()
+}
+fn default_auth_mode() -> String {
+    "legacy".to_string()
+}
+fn default_doubao_model_version() -> String {
+    "400".to_string()
+}
+fn default_accelerate_score() -> Option<u32> {
+    Some(10)
+}
+fn default_true() -> bool {
+    true
+}
+
+fn default_true_opt() -> Option<bool> {
+    Some(true)
+}
+fn default_ssd_version() -> String {
+    "200".to_string()
+}
+fn default_zh_variant() -> String {
+    "off".to_string()
+}
+fn default_empty_corpus() -> Option<serde_norway::Value> {
+    Some(serde_norway::Value::Mapping(serde_norway::Mapping::new()))
+}
+
+impl DoubaoStreamingConfig {
+    pub fn to_connection_config(&self) -> ConnectionConfig {
+        ConnectionConfig {
+            url: self.url.clone(),
+            auth_mode: self.auth_mode.clone(),
+            app_id: self.app_id.clone(),
+            access_token: self.access_token.clone(),
+            resource_id: self.resource_id.clone(),
+            api_key: self.api_key.clone(),
+        }
+    }
+
+    pub fn to_audio_config(&self) -> AudioConfig {
+        AudioConfig {
+            format: self.format.clone(),
+            rate: self.rate,
+            bits: self.bits,
+            channel: self.channel,
+        }
+    }
+
+    pub fn to_request_config(&self) -> RequestConfig {
+        RequestConfig {
+            model_name: self.model_name.clone(),
+            model_version: self.model_version.clone(),
+            operation: self.operation.clone(),
+            sequence: self.sequence,
+            language: if self.language.trim().is_empty() {
+                None
+            } else {
+                Some(self.language.clone())
+            },
+            enable_itn: self.enable_itn,
+            enable_punc: self.enable_punc,
+            enable_ddc: self.enable_ddc,
+            show_utterances: self.show_utterances,
+            result_type: self.result_type.clone(),
+            end_window_size: self.end_window_size,
+            force_to_speech_time: self.force_to_speech_time,
+            accelerate_score: self.accelerate_score,
+            vad_segment_duration: self.vad_segment_duration,
+            enable_nonstream: Some(self.enable_nonstream),
+            enable_accelerate_text: self.enable_accelerate_text,
+            ssd_version: {
+                let v = self.ssd_version.trim();
+                if v.is_empty() {
+                    None
+                } else {
+                    Some(self.ssd_version.clone())
+                }
+            },
+            output_zh_variant: {
+                let v = self.output_zh_variant.trim();
+                if v.is_empty() {
+                    None
+                } else {
+                    Some(self.output_zh_variant.clone())
+                }
+            },
+            corpus: self.corpus.clone(),
+        }
+    }
+}
+
+impl Default for DoubaoStreamingConfig {
+    fn default() -> Self {
+        Self {
+            url: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async".to_string(),
+            auth_mode: "legacy".to_string(),
+            app_id: String::new(),
+            access_token: String::new(),
+            resource_id: "volc.seedasr.sauc.duration".to_string(),
+            api_key: String::new(),
+            format: default_format(),
+            rate: default_rate(),
+            bits: default_bits(),
+            channel: default_channel(),
+            model_name: default_model_name(),
+            model_version: "400".to_string(),
+            operation: default_operation(),
+            sequence: 0,
+            language: String::new(),
+            enable_ddc: true,
+            enable_itn: true,
+            enable_nonstream: false,
+            enable_punc: true,
+            show_utterances: true,
+            result_type: default_result_type(),
+            end_window_size: None,
+            force_to_speech_time: None,
+            accelerate_score: Some(10),
+            vad_segment_duration: None,
+            enable_accelerate_text: Some(true),
+            ssd_version: "200".to_string(),
+            output_zh_variant: "off".to_string(),
+            corpus: Some(serde_norway::Value::Mapping(serde_norway::Mapping::new())),
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Binary protocol helpers
@@ -1590,5 +1868,81 @@ mod tests {
     fn context_hotwords_null_returns_empty() {
         let words = parse_context_hotwords(&serde_norway::Value::Null);
         assert!(words.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    // ── DoubaoStreamingConfig defaults ───────────────────────────────────
+
+    #[test]
+    fn doubao_streaming_default_values() {
+        let cfg = DoubaoStreamingConfig::default();
+        assert!(cfg.url.contains("openspeech.bytedance.com"));
+        assert_eq!(cfg.auth_mode, "legacy");
+        assert_eq!(cfg.format, "pcm");
+        assert_eq!(cfg.rate, 16000);
+        assert_eq!(cfg.bits, 16);
+        assert_eq!(cfg.channel, 1);
+        assert_eq!(cfg.model_name, "bigmodel");
+        assert_eq!(cfg.operation, "submit");
+        assert!(cfg.enable_itn);
+        assert!(cfg.enable_punc);
+    }
+
+    // ── DoubaoStreamingConfig conversions ────────────────────────────────
+
+    #[test]
+    fn to_connection_config_maps_fields() {
+        let cfg = DoubaoStreamingConfig::default();
+        let conn = cfg.to_connection_config();
+        assert_eq!(conn.url, cfg.url);
+        assert_eq!(conn.auth_mode, cfg.auth_mode);
+        assert_eq!(conn.app_id, cfg.app_id);
+        assert_eq!(conn.access_token, cfg.access_token);
+        assert_eq!(conn.resource_id, cfg.resource_id);
+        assert_eq!(conn.api_key, cfg.api_key);
+    }
+
+    #[test]
+    fn to_audio_config_maps_fields() {
+        let cfg = DoubaoStreamingConfig::default();
+        let audio = cfg.to_audio_config();
+        assert_eq!(audio.format, cfg.format);
+        assert_eq!(audio.rate, cfg.rate);
+        assert_eq!(audio.bits, cfg.bits);
+        assert_eq!(audio.channel, cfg.channel);
+    }
+
+    #[test]
+    fn to_request_config_empty_language_becomes_none() {
+        let cfg = DoubaoStreamingConfig {
+            language: String::new(),
+            ..Default::default()
+        };
+        let req = cfg.to_request_config();
+        assert_eq!(req.language, None);
+    }
+
+    #[test]
+    fn to_request_config_language_preserved() {
+        let cfg = DoubaoStreamingConfig {
+            language: "zh".to_string(),
+            ..Default::default()
+        };
+        let req = cfg.to_request_config();
+        assert_eq!(req.language, Some("zh".to_string()));
+    }
+
+    #[test]
+    fn to_request_config_language_whitespace_becomes_none() {
+        let cfg = DoubaoStreamingConfig {
+            language: "   ".to_string(),
+            ..Default::default()
+        };
+        let req = cfg.to_request_config();
+        assert_eq!(req.language, None);
     }
 }
