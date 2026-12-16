@@ -735,6 +735,79 @@ describe("editing saved LLM entries without dropping private parameters", () => 
     expect(rec(entry.params)).toEqual({ temperature: 0.6, unknown_option: true });
   });
 
+  test("editing a missing LLM entry does not add it back", () => {
+    const next = withLlmEntryEdit(base, "qwen", { id: "gone", name: "Old name" });
+    expect(rec(rec(rec(rec(next.providers).qwen).llm).models as Rec[])).toEqual([
+      {
+        id: "m1",
+        name: "Old name",
+        request_model: "vendor/old",
+        extra_entry_field: "kept",
+        params: {
+          temperature: 0.2,
+          unknown_option: true,
+          auto_reasoning_effort: "low",
+        },
+      },
+    ]);
+  });
+
+  test("a rename keeps parameters the dialog cannot display", () => {
+    const config = {
+      providers: {
+        qwen: {
+          llm: {
+            models: [
+              {
+                id: "m1",
+                params: {
+                  reasoning_effort: "ultra",
+                  temperature: 0.2,
+                  max_tokens: "800",
+                  unknown_option: true,
+                  auto_reasoning_effort: "low",
+                },
+              },
+            ],
+          },
+        },
+      },
+    };
+    const view = llmModelViews(config, "qwen", [])[0];
+    expect(view.params).toEqual({ temperature: 0.2 });
+    const next = withLlmEntryEdit(config, "qwen", { ...toModelEntry(view), name: "Renamed" });
+    const entry = rec(rec(rec(rec(next.providers).qwen).llm).models as Rec[])[0];
+    expect(entry).toEqual({
+      id: "m1",
+      name: "Renamed",
+      params: {
+        reasoning_effort: "ultra",
+        temperature: 0.2,
+        max_tokens: "800",
+        unknown_option: true,
+      },
+    });
+  });
+
+  test("changing a known parameter keeps unshown values of other fields", () => {
+    const config = {
+      providers: {
+        qwen: {
+          llm: {
+            models: [{ id: "m1", params: { reasoning_effort: "ultra", temperature: 0.2 } }],
+          },
+        },
+      },
+    };
+    const view = llmModelViews(config, "qwen", [])[0];
+    const next = withLlmEntryEdit(config, "qwen", {
+      ...toModelEntry(view),
+      params: { temperature: 0.6 },
+    });
+    const entry = rec(rec(rec(rec(next.providers).qwen).llm).models as Rec[])[0];
+    expect(rec(entry.params)).toEqual({ reasoning_effort: "ultra", temperature: 0.6 });
+  });
+
   test("reset clears request_model and params but keeps the name", () => {
     const next = withLlmEntryReset(base, "qwen", "m1");
     const entry = rec(rec(rec(rec(next.providers).qwen).llm).models as Rec[])[0];

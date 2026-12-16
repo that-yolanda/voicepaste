@@ -587,11 +587,12 @@ const LLM_PARAM_KEYS = ["reasoning_effort", "temperature", "max_tokens", "top_p"
  */
 export function withLlmEntryEdit(config: Rec, providerId: string, entry: LlmModelEntry): Rec {
   const next = cloneConfig(config);
-  const provider = ensureProvider(next, providerId);
-  const block = ensureCapability(provider, "llm");
+  const provider = asRecord(asRecord(next.providers)[providerId]);
+  const block = asRecord(provider.llm);
   const models = Array.isArray(block.models) ? [...block.models] : [];
   const index = models.findIndex((raw) => asRecord(raw).id === entry.id);
-  if (index === -1) return withModelEntry(next, providerId, "llm", entry);
+  // A removed entry is not brought back by an edit that outlived it.
+  if (index === -1) return next;
   const raw = asRecord(models[index]);
   const updated: Rec = { ...raw };
   const beforeName = typeof raw.name === "string" ? raw.name : undefined;
@@ -612,9 +613,10 @@ export function withLlmEntryEdit(config: Rec, providerId: string, entry: LlmMode
   const hadAutoStep = "auto_reasoning_effort" in rawParams;
   if (hadAutoStep) delete rawParams.auto_reasoning_effort;
   const editedParams = asRecord(entry.params);
+  const baseline = normalizeParams(rawParams) ?? {};
   let paramsEdited = false;
   for (const key of LLM_PARAM_KEYS) {
-    const before = rawParams[key];
+    const before = baseline[key];
     const after = editedParams[key];
     if (after !== before) {
       paramsEdited = true;

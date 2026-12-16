@@ -1820,6 +1820,25 @@ test("renaming an LLM model keeps parameters the dialog does not edit", async ()
   ]);
 });
 
+test("renaming an LLM model keeps a reasoning tier the dialog cannot display", async () => {
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view, {
+    reasoning_effort: "ultra",
+    temperature: 0.2,
+  });
+  const name = dialog().getByRole("textbox", { name: "显示名称" });
+  fireEvent.change(name, { target: { value: "Renamed" } });
+  fireEvent.blur(name);
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+  expect(rec(rec(rec(mocks.save.mock.calls[0][0].providers).bytedance).llm).models).toEqual([
+    {
+      id: "chosen",
+      name: "Renamed",
+      params: { reasoning_effort: "ultra", temperature: 0.2 },
+    },
+  ]);
+});
+
 test("resetting a saved LLM model clears request model and parameters", async () => {
   const view = detail(bytedance);
   const dialog = openSavedLlmModel(view, undefined, bytedance, [
