@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   save: vi.fn(),
   refresh: vi.fn(),
   replace: vi.fn(),
+  runCommand: vi.fn(),
   listModels: vi.fn(),
   listAsrModels: vi.fn(),
   deleteModel: vi.fn(),
@@ -35,6 +36,7 @@ vi.mock("@/settings/SettingsProvider", () => ({
     settings: { parsedConfig: mocks.config, runtime: mocks.runtime },
     refresh: mocks.refresh,
     replaceConfig: mocks.replace,
+    runConfigCommand: mocks.runCommand,
   }),
 }));
 vi.mock("@/settings/bridge", () => ({
@@ -89,6 +91,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.save.mockReset().mockResolvedValue(undefined);
   mocks.refresh.mockReset().mockResolvedValue(undefined);
+  mocks.runCommand.mockReset().mockImplementation(async (command: () => Promise<unknown>) => {
+    await command();
+    await mocks.refresh();
+  });
   mocks.downloadedChange.mockReset().mockResolvedValue(undefined);
   mocks.registryChange.mockReset().mockImplementation(async () => models);
   mocks.deleteModel.mockReset().mockResolvedValue(undefined);

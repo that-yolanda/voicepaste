@@ -9,9 +9,11 @@ import registry from "../../../registry.json";
 const mocks = vi.hoisted(() => ({
   config: {} as Record<string, unknown>,
   downloaded: [] as string[],
+  recoveryErrors: [] as Array<{ modelId: string; error: { code: string } }>,
   save: vi.fn(),
   refresh: vi.fn(),
   replace: vi.fn(),
+  runCommand: vi.fn(),
   deleteModel: vi.fn(),
   deleteLocalAsrModel: vi.fn(),
   downloadModel: vi.fn(),
@@ -22,6 +24,7 @@ vi.mock("@/settings/SettingsProvider", () => ({
     settings: { parsedConfig: mocks.config },
     refresh: mocks.refresh,
     replaceConfig: mocks.replace,
+    runConfigCommand: mocks.runCommand,
   }),
 }));
 vi.mock("@/settings/bridge", () => ({
@@ -31,6 +34,10 @@ vi.mock("@/settings/bridge", () => ({
   downloadModel: mocks.downloadModel,
   getAudioConfigDefaults: vi.fn().mockResolvedValue(null),
   getDownloadedModels: mocks.getDownloaded,
+  scanDownloadedModels: vi.fn(async () => ({
+    models: [...mocks.downloaded],
+    recoveryErrors: mocks.recoveryErrors,
+  })),
   getModelRegistry: vi
     .fn()
     .mockImplementation(async () => (await import("../../../registry.json")).default),
@@ -56,6 +63,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.config = localConfig();
   mocks.downloaded = [localModel.id];
+  mocks.recoveryErrors = [];
   mocks.getDownloaded.mockImplementation(async () => [...mocks.downloaded]);
   mocks.deleteModel.mockImplementation(async () => {
     mocks.downloaded = [];
@@ -80,6 +88,10 @@ beforeEach(() => {
     mocks.downloaded = mocks.downloaded.filter((id) => id !== modelId);
   });
   mocks.refresh.mockResolvedValue(undefined);
+  mocks.runCommand.mockReset().mockImplementation(async (command: () => Promise<unknown>) => {
+    await command();
+    await mocks.refresh();
+  });
   // Whole-config saves as the settings provider runs them: one at a time, and
   // each built from the config the one before it loaded.
   let queue = Promise.resolve();
@@ -145,6 +157,12 @@ test("deleting the active local model clears the default without selecting anoth
   });
   fireEvent.click(download);
   expect(mocks.downloadModel).toHaveBeenCalledWith(localModel.id);
+});
+
+test("shows a staged deletion recovery failure from the model scan", async () => {
+  mocks.recoveryErrors = [{ modelId: localModel.id, error: { code: "model.delete_failed" } }];
+  render(<ModelServicesPage />);
+  expect(await screen.findByText(`${localModel.id}: 删除模型失败`)).toBeInTheDocument();
 });
 
 test("a failed local model deletion keeps the current selection", async () => {

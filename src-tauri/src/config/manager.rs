@@ -30,6 +30,8 @@ use super::{AppConfig, ModelEntry, ModelRef, CONFIG_VERSION};
 struct ModelRevisions {
     next: u64,
     tokens: BTreeMap<(String, String, String), u64>,
+    selected_asr: Option<ModelRef>,
+    selection_token: u64,
 }
 
 impl ModelRevisions {
@@ -60,6 +62,15 @@ impl ModelRevisions {
                 self.tokens.insert(key, token);
             }
         }
+        let selected = config.selection(CapabilityKind::Asr).cloned();
+        if selected != self.selected_asr {
+            self.selected_asr = selected;
+            self.selection_token = self.allocate();
+        }
+    }
+
+    fn selection_token(&self) -> u64 {
+        self.selection_token
     }
 
     fn allocate(&mut self) -> u64 {
@@ -84,18 +95,29 @@ impl ModelRevisions {
     }
 }
 
-/// The selected ASR model as it stood when an online catalog was requested.
-/// A listing comes back later and only speaks for this state.
-pub(crate) struct AsrSelectionSnapshot {
-    selection: ModelRef,
+/// The OpenRouter address, key and optional selected model captured together
+/// under the config lock when an online catalog was requested. The listing
+/// comes back later and only speaks for this exact snapshot.
+pub(crate) struct OpenRouterListingSnapshot {
     url: String,
-    request_model: String,
-    revision: u64,
+    api_key: String,
+    selection: Option<ModelRef>,
+    request_model: Option<String>,
+    model_revision: Option<u64>,
+    selection_revision: Option<u64>,
 }
 
-impl AsrSelectionSnapshot {
-    pub(crate) fn request_model(&self) -> &str {
-        &self.request_model
+impl OpenRouterListingSnapshot {
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub(crate) fn api_key(&self) -> &str {
+        &self.api_key
+    }
+
+    pub(crate) fn request_model(&self) -> Option<&str> {
+        self.request_model.as_deref()
     }
 }
 
@@ -188,6 +210,17 @@ impl ConfigManager {
         let config = Self::read_config_from_disk(&config_path);
         let mut revisions = ModelRevisions::default();
         revisions.sync(&config);
+        if config.config_version == CONFIG_VERSION {
+            let registry = bundled_registry(resource_dir);
+            for issue in crate::model::reconcile_staged_deletions(data_dir, &config, &registry) {
+                crate::log_rec!(
+                    warn,
+                    "Staged deletion for model {} needs attention: {}",
+                    issue.model_id,
+                    issue.error.code
+                );
+            }
+        }
 
         // Load prompts into memory cache (read-only, no default merge).
         let (prompts, prompts_dirty) = Self::read_prompts_from_disk(&prompts_path);
@@ -325,84 +358,113 @@ impl ConfigManager {
     }
 
     /// The selected ASR model of `provider` and the values an online catalog
-    /// listing must still match when it returns to clear that selection.
-    pub(crate) fn asr_selection_snapshot(
+    /// listing must still match when it returns to clear that selection. The
+    /// request address, key and selection all come from the same config read.
+    pub(crate) fn openrouter_listing_snapshot(
         &self,
         provider: &str,
-    ) -> Result<Option<AsrSelectionSnapshot>, AppError> {
+    ) -> Result<OpenRouterListingSnapshot, AppError> {
         let _guard = self.hotkey_updates.lock().unwrap();
         let raw = self.get_editable_config()?;
         let config: AppConfig =
             serde_norway::from_value(raw).map_err(|error| invalid(&error.to_string()))?;
-        let Some(selection) = config
+        let catalog = crate::model::load_registry(&config, &self.resource_dir);
+        let credentials =
+            super::resolve::credentials(&config, &catalog, provider, CapabilityKind::Asr)?;
+        let url = credentials.url();
+        let api_key = credentials.api_key().to_string();
+        let selection = config
             .selection(CapabilityKind::Asr)
             .filter(|selected| selected.provider == provider)
-            .cloned()
-        else {
-            return Ok(None);
+            .cloned();
+        let (selection, request_model, model_revision, selection_revision) = match selection {
+            Some(selected) => match resolve(&config, &catalog, CapabilityKind::Asr, &selected) {
+                Ok(model) => {
+                    let request_model = model.request_model().to_string();
+                    let mut revisions = self.model_revisions.lock().unwrap();
+                    let model_revision =
+                        revisions.ensure(CapabilityKind::Asr, provider, &selected.model_id);
+                    let selection_revision = revisions.selection_token();
+                    (
+                        Some(selected),
+                        Some(request_model),
+                        Some(model_revision),
+                        Some(selection_revision),
+                    )
+                }
+                Err(_) => (None, None, None, None),
+            },
+            None => (None, None, None, None),
         };
-        let catalog = crate::model::load_registry(&config, &self.resource_dir);
-        let Ok(model) = resolve(&config, &catalog, CapabilityKind::Asr, &selection) else {
-            return Ok(None);
-        };
-        let url =
-            super::resolve::credentials(&config, &catalog, provider, CapabilityKind::Asr)?.url();
-        let revision = self.model_revisions.lock().unwrap().ensure(
-            CapabilityKind::Asr,
-            provider,
-            &selection.model_id,
-        );
-        Ok(Some(AsrSelectionSnapshot {
-            selection,
+        Ok(OpenRouterListingSnapshot {
             url,
-            request_model: model.request_model().to_string(),
-            revision,
-        }))
+            api_key,
+            selection,
+            request_model,
+            model_revision,
+            selection_revision,
+        })
     }
 
     /// Clear the selection a catalog listing was requested for when it is
     /// still the same selection, asking for the same model at the same
-    /// normalized address, on the same lifecycle token, and the listing says
-    /// that model is gone. Returns whether the selection was cleared.
+    /// normalized address and key, on the same lifecycle token, and the
+    /// listing says that model is gone. Returns whether it was cleared.
     pub(crate) fn clear_openrouter_selection_if_unchanged(
         &self,
-        snapshot: &AsrSelectionSnapshot,
+        snapshot: &OpenRouterListingSnapshot,
         excluded: bool,
     ) -> Result<bool, AppError> {
         if !excluded {
             return Ok(false);
         }
+        let (
+            Some(expected_selection),
+            Some(expected_request),
+            Some(expected_model_rev),
+            Some(expected_selection_rev),
+        ) = (
+            snapshot.selection.as_ref(),
+            snapshot.request_model.as_deref(),
+            snapshot.model_revision,
+            snapshot.selection_revision,
+        )
+        else {
+            return Ok(false);
+        };
         let _guard = self.hotkey_updates.lock().unwrap();
         let mut raw = self.get_editable_config()?;
         let current: AppConfig =
             serde_norway::from_value(raw.clone()).map_err(|error| invalid(&error.to_string()))?;
-        if current.selection(CapabilityKind::Asr) != Some(&snapshot.selection) {
+        if current.selection(CapabilityKind::Asr) != Some(expected_selection) {
             return Ok(false);
         }
         let catalog = crate::model::load_registry(&current, &self.resource_dir);
-        let Ok(model) = resolve(&current, &catalog, CapabilityKind::Asr, &snapshot.selection)
-        else {
+        let Ok(model) = resolve(&current, &catalog, CapabilityKind::Asr, expected_selection) else {
             return Ok(false);
         };
-        if model.request_model() != snapshot.request_model {
+        if model.request_model() != expected_request {
             return Ok(false);
         }
-        let url = super::resolve::credentials(
+        let credentials = super::resolve::credentials(
             &current,
             &catalog,
-            &snapshot.selection.provider,
+            &expected_selection.provider,
             CapabilityKind::Asr,
-        )?
-        .url();
-        if url != snapshot.url {
+        )?;
+        if credentials.url() != snapshot.url || credentials.api_key() != snapshot.api_key {
             return Ok(false);
         }
         let revision = self.model_revisions.lock().unwrap().get(
             CapabilityKind::Asr,
-            &snapshot.selection.provider,
-            &snapshot.selection.model_id,
+            &expected_selection.provider,
+            &expected_selection.model_id,
         );
-        if revision != Some(snapshot.revision) {
+        if revision != Some(expected_model_rev) {
+            return Ok(false);
+        }
+        let selection_revision = self.model_revisions.lock().unwrap().selection_token();
+        if selection_revision != expected_selection_rev {
             return Ok(false);
         }
         raw["active"]["asr"] = Value::Null;
@@ -428,6 +490,22 @@ impl ConfigManager {
         raw["active"][capability_name(capability)] = Value::Null;
         self.write_config(&raw)?;
         Ok(true)
+    }
+
+    /// Retry reconciliation of hidden staged deletions on the first model scan.
+    pub(crate) fn reconcile_staged_deletions(&self) -> Vec<crate::model::ModelRecoveryIssue> {
+        let _guard = self.hotkey_updates.lock().unwrap();
+        let Ok(config) = self.load_config() else {
+            return Vec::new();
+        };
+        if config.config_version != CONFIG_VERSION {
+            return Vec::new();
+        }
+        let Some(data_dir) = self.config_path.parent() else {
+            return Vec::new();
+        };
+        let registry = bundled_registry(&self.resource_dir);
+        crate::model::reconcile_staged_deletions(data_dir, &config, &registry)
     }
 
     /// Delete a downloaded offline ASR model together with its config entry
@@ -3202,12 +3280,10 @@ mod provider_tests {
         // the request URL is, so a missing model still clears the selection.
         let first = openrouter_selected("https://openrouter.ai/api/v1/", "vendor/old");
         let (_data, _resources, manager) = manager_with(&first);
-        let snapshot = manager
-            .asr_selection_snapshot(OPENROUTER)
-            .unwrap()
-            .expect("selected");
-        assert_eq!(snapshot.url, "https://openrouter.ai/api/v1");
-        assert_eq!(snapshot.request_model(), "vendor/old");
+        let snapshot = manager.openrouter_listing_snapshot(OPENROUTER).unwrap();
+        assert_eq!(snapshot.url(), "https://openrouter.ai/api/v1");
+        assert_eq!(snapshot.api_key(), "a-key");
+        assert_eq!(snapshot.request_model(), Some("vendor/old"));
         assert!(manager
             .clear_openrouter_selection_if_unchanged(&snapshot, true)
             .unwrap());
@@ -3216,7 +3292,7 @@ mod provider_tests {
         // Changing the address: the listing for A must not clear the selection at B.
         let first = openrouter_selected("https://openrouter.ai/api/v1", "vendor/old");
         let (_data, _resources, manager) = manager_with(&first);
-        let snapshot = manager.asr_selection_snapshot(OPENROUTER).unwrap().unwrap();
+        let snapshot = manager.openrouter_listing_snapshot(OPENROUTER).unwrap();
         let mut moved = manager.load_config().unwrap();
         moved
             .providers
@@ -3239,7 +3315,7 @@ mod provider_tests {
         // Changing only the request model: the old listing does not clear it either.
         let first = openrouter_selected("https://openrouter.ai/api/v1", "vendor/old");
         let (_data, _resources, manager) = manager_with(&first);
-        let snapshot = manager.asr_selection_snapshot(OPENROUTER).unwrap().unwrap();
+        let snapshot = manager.openrouter_listing_snapshot(OPENROUTER).unwrap();
         let mut changed = manager.load_config().unwrap();
         changed
             .providers
@@ -3262,7 +3338,7 @@ mod provider_tests {
         // then selecting it: the old listing belongs to the first entry.
         let first = openrouter_selected("https://openrouter.ai/api/v1", "vendor/old");
         let (_data, _resources, manager) = manager_with(&first);
-        let snapshot = manager.asr_selection_snapshot(OPENROUTER).unwrap().unwrap();
+        let snapshot = manager.openrouter_listing_snapshot(OPENROUTER).unwrap();
         let mut removed = manager.load_config().unwrap();
         removed
             .providers
@@ -3298,7 +3374,61 @@ mod provider_tests {
             Some(ModelRef::new(OPENROUTER, model))
         );
         // A new listing requested now does clear it.
-        let current = manager.asr_selection_snapshot(OPENROUTER).unwrap().unwrap();
+        let current = manager.openrouter_listing_snapshot(OPENROUTER).unwrap();
+        assert!(manager
+            .clear_openrouter_selection_if_unchanged(&current, true)
+            .unwrap());
+        assert_eq!(selected_asr_ref(&manager), None);
+
+        // Changing the API key: the old listing was made for the old key and
+        // does not clear the selection now.
+        let first = openrouter_selected("https://openrouter.ai/api/v1", "vendor/old");
+        let (_data, _resources, manager) = manager_with(&first);
+        let snapshot = manager.openrouter_listing_snapshot(OPENROUTER).unwrap();
+        let mut rekeyed = manager.load_config().unwrap();
+        rekeyed
+            .providers
+            .get_mut(OPENROUTER)
+            .unwrap()
+            .credentials
+            .insert("api_key".into(), Value::String("another-key".into()));
+        save(&manager, &rekeyed);
+        assert!(!manager
+            .clear_openrouter_selection_if_unchanged(&snapshot, true)
+            .unwrap());
+        assert_eq!(
+            selected_asr_ref(&manager),
+            Some(ModelRef::new(OPENROUTER, model))
+        );
+        // A listing requested with the new key does clear it.
+        let current = manager.openrouter_listing_snapshot(OPENROUTER).unwrap();
+        assert_eq!(current.api_key(), "another-key");
+        assert!(manager
+            .clear_openrouter_selection_if_unchanged(&current, true)
+            .unwrap());
+        assert_eq!(selected_asr_ref(&manager), None);
+
+        // Clearing the selection and selecting the same model again is a new
+        // selection generation: the old listing must not clear it.
+        let first = openrouter_selected("https://openrouter.ai/api/v1", "vendor/old");
+        let (_data, _resources, manager) = manager_with(&first);
+        let snapshot = manager.openrouter_listing_snapshot(OPENROUTER).unwrap();
+        let mut cleared = manager.load_config().unwrap();
+        cleared.active.set(CapabilityKind::Asr, None);
+        save(&manager, &cleared);
+        let mut reselected = cleared;
+        reselected
+            .active
+            .set(CapabilityKind::Asr, Some(ModelRef::new(OPENROUTER, model)));
+        save(&manager, &reselected);
+        assert!(!manager
+            .clear_openrouter_selection_if_unchanged(&snapshot, true)
+            .unwrap());
+        assert_eq!(
+            selected_asr_ref(&manager),
+            Some(ModelRef::new(OPENROUTER, model))
+        );
+        let current = manager.openrouter_listing_snapshot(OPENROUTER).unwrap();
         assert!(manager
             .clear_openrouter_selection_if_unchanged(&current, true)
             .unwrap());
@@ -3571,5 +3701,171 @@ mod provider_tests {
             .model(OFFLINE)
             .is_none());
         assert_eq!(saved.selection(CapabilityKind::Asr), None);
+    }
+
+    const OFFLINE_ASR: &str = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8";
+
+    fn write_model_files(data: &Path, model_id: &str, marker: &str) -> std::path::PathBuf {
+        let registry = fixtures::registry();
+        let entry = registry.model(model_id).expect("offline model in catalog");
+        let dir = crate::model::model_path(data, model_id);
+        fs::create_dir_all(&dir).unwrap();
+        if entry.model_files.is_empty() {
+            fs::write(dir.join("model.onnx"), marker).unwrap();
+        } else {
+            for file in entry.model_files.values() {
+                if let Some(parent) = dir.join(file).parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::write(dir.join(file), marker).unwrap();
+            }
+        }
+        dir
+    }
+
+    fn local_offline_config() -> AppConfig {
+        selecting(
+            with_model(
+                config(json!({})),
+                "local_asr",
+                CapabilityKind::Asr,
+                OFFLINE_ASR,
+            ),
+            "local_asr",
+            CapabilityKind::Asr,
+            OFFLINE_ASR,
+        )
+    }
+
+    #[test]
+    fn startup_restores_an_interrupted_delete_before_the_config_commit() {
+        let data = tempfile::tempdir().unwrap();
+        let resources = tempfile::tempdir().unwrap();
+        fs::write(
+            data.path().join("config.yaml"),
+            to_yaml(&local_offline_config()),
+        )
+        .unwrap();
+        let live = write_model_files(data.path(), OFFLINE_ASR, "weights");
+        let staging = crate::model::StagedModelDeletion::staging_path(data.path(), OFFLINE_ASR);
+        fs::rename(&live, &staging).unwrap();
+        assert!(!live.exists() && staging.exists());
+
+        // The real initialization entry point reconciles the staged directory.
+        let manager = ConfigManager::new(data.path(), resources.path());
+        assert!(
+            live.exists(),
+            "staged files were restored to the live directory"
+        );
+        assert!(!staging.exists());
+        let loaded = manager.load_config().unwrap();
+        assert!(loaded
+            .provider("local_asr")
+            .unwrap()
+            .asr
+            .as_ref()
+            .unwrap()
+            .model(OFFLINE_ASR)
+            .is_some());
+        assert_eq!(
+            loaded.selection(CapabilityKind::Asr),
+            Some(&ModelRef::new("local_asr", OFFLINE_ASR))
+        );
+        let registry = fixtures::registry();
+        assert!(crate::model::get_downloaded_models(data.path(), &registry)
+            .contains(&OFFLINE_ASR.to_string()));
+    }
+
+    #[test]
+    fn startup_cleans_an_interrupted_delete_after_the_config_commit() {
+        let data = tempfile::tempdir().unwrap();
+        let resources = tempfile::tempdir().unwrap();
+        fs::write(data.path().join("config.yaml"), to_yaml(&config(json!({})))).unwrap();
+        let staging = crate::model::StagedModelDeletion::staging_path(data.path(), OFFLINE_ASR);
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("model.onnx"), "weights").unwrap();
+
+        let manager = ConfigManager::new(data.path(), resources.path());
+        let live = crate::model::model_path(data.path(), OFFLINE_ASR);
+        assert!(!staging.exists(), "committed deletion leftover was removed");
+        assert!(!live.exists(), "it was not restored");
+        let loaded = manager.load_config().unwrap();
+        assert!(loaded
+            .provider("local_asr")
+            .and_then(|provider| provider.asr.as_ref())
+            .and_then(|asr| asr.model(OFFLINE_ASR))
+            .is_none());
+        assert_eq!(loaded.selection(CapabilityKind::Asr), None);
+    }
+
+    #[test]
+    fn the_first_scan_reports_conflicts_protects_them_and_retries_after_resolution() {
+        let data = tempfile::tempdir().unwrap();
+        let resources = tempfile::tempdir().unwrap();
+        fs::write(
+            data.path().join("config.yaml"),
+            to_yaml(&local_offline_config()),
+        )
+        .unwrap();
+        let live = write_model_files(data.path(), OFFLINE_ASR, "fresh");
+        let staging = crate::model::StagedModelDeletion::staging_path(data.path(), OFFLINE_ASR);
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("old.onnx"), "staged").unwrap();
+
+        // Non-model or shared-model leftovers are outside this operation.
+        let shared = [
+            ("silero-vad", "shared-vad"),
+            (
+                "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12",
+                "shared-punct",
+            ),
+            ("not-a-model", "unknown"),
+        ];
+        let mut leftovers = Vec::new();
+        for (id, payload) in shared {
+            let dir = crate::model::StagedModelDeletion::staging_path(data.path(), id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("keep.onnx"), payload).unwrap();
+            leftovers.push((dir, payload));
+        }
+        let staged_file =
+            crate::model::StagedModelDeletion::staging_path(data.path(), "file-leftover");
+        fs::write(&staged_file, "not a directory").unwrap();
+
+        // Startup leaves the conflict untouched and does not delete unrelated files.
+        let manager = ConfigManager::new(data.path(), resources.path());
+        assert!(live
+            .join(
+                fixtures::registry()
+                    .model(OFFLINE_ASR)
+                    .unwrap()
+                    .model_files
+                    .values()
+                    .next()
+                    .map(String::as_str)
+                    .unwrap_or("model.onnx")
+            )
+            .exists());
+        assert!(staging.join("old.onnx").exists());
+        for (dir, payload) in &leftovers {
+            assert_eq!(fs::read_to_string(dir.join("keep.onnx")).unwrap(), *payload);
+        }
+        assert_eq!(fs::read_to_string(&staged_file).unwrap(), "not a directory");
+
+        // The first scan (the command's scan entry) reports the conflict and can retry.
+        let issues = manager.reconcile_staged_deletions();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].model_id, OFFLINE_ASR);
+        assert_eq!(issues[0].error.code, AppErrorCode::ModelDeleteFailed);
+        assert!(staging.exists() && live.exists());
+
+        // After the conflict is resolved, the next scan restores the staged files.
+        fs::remove_dir_all(&live).unwrap();
+        assert!(manager.reconcile_staged_deletions().is_empty());
+        assert!(live.exists() && !staging.exists());
+        assert_eq!(fs::read_to_string(live.join("old.onnx")).unwrap(), "staged");
+        for (dir, payload) in &leftovers {
+            assert_eq!(fs::read_to_string(dir.join("keep.onnx")).unwrap(), *payload);
+        }
     }
 }

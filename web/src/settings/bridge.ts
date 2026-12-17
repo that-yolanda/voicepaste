@@ -377,13 +377,31 @@ export async function getModelRegistry(): Promise<RegistryPayload> {
   return { providers: [], models: Array.isArray(result) ? result : [] };
 }
 
-export async function getDownloadedModels(): Promise<string[]> {
-  const result = await invoke<{ models?: string[] } | string[]>("get_downloaded_models");
-  // Backend returns { models: [...] }; extract the models array.
-  if (result && typeof result === "object" && "models" in result && Array.isArray(result.models)) {
-    return result.models;
+export interface ModelRecoveryError {
+  modelId: string;
+  error: { code?: string; params?: Record<string, string>; detail?: string | null };
+}
+
+export interface DownloadedModelsScan {
+  models: string[];
+  recoveryErrors: ModelRecoveryError[];
+}
+
+export async function scanDownloadedModels(): Promise<DownloadedModelsScan> {
+  const result = await invoke<
+    { models?: string[]; recoveryErrors?: ModelRecoveryError[] } | string[]
+  >("get_downloaded_models");
+  if (result && typeof result === "object" && !Array.isArray(result)) {
+    return {
+      models: Array.isArray(result.models) ? result.models : [],
+      recoveryErrors: Array.isArray(result.recoveryErrors) ? result.recoveryErrors : [],
+    };
   }
-  return Array.isArray(result) ? result : [];
+  return { models: Array.isArray(result) ? result : [], recoveryErrors: [] };
+}
+
+export async function getDownloadedModels(): Promise<string[]> {
+  return (await scanDownloadedModels()).models;
 }
 
 export async function downloadModel(modelId: string): Promise<void> {

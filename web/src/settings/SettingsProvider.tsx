@@ -20,6 +20,8 @@ interface SettingsContextValue {
    * a change a merge cannot say, such as a removal.
    */
   replaceConfig: (build: (latest: ConfigPayload) => ConfigPayload) => Promise<void>;
+  /** Runs a backend command that changes the config, in the same queue as saves. */
+  runConfigCommand: (command: () => Promise<void>) => Promise<void>;
   refresh: () => Promise<void>;
 }
 
@@ -68,6 +70,9 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   const loadSeqRef = useRef(0);
   const appliedLoadRef = useRef(0);
   const saveEpochRef = useRef(0);
+  // True after a backend write until a reload has read the resulting config.
+  // A save must never build from configRef while this is true.
+  const configStaleRef = useRef(true);
 
   const load = useCallback(async () => {
     const seq = ++loadSeqRef.current;
@@ -82,8 +87,12 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       setSettings(data);
       setConfig(parsed as ParsedConfig);
       configRef.current = parsed;
+      configStaleRef.current = false;
     } catch (cause) {
-      if (!stale()) setError(true);
+      if (!stale()) {
+        setError(true);
+        configStaleRef.current = true;
+      }
       throw cause;
     } finally {
       if (!stale()) setLoading(false);
@@ -110,18 +119,37 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     [refresh],
   );
 
-  const replaceConfig = useCallback(
-    (build: (latest: ConfigPayload) => ConfigPayload) => {
+  const queueConfigWrite = useCallback(
+    <T,>(write: () => Promise<T>): Promise<T> => {
       const pending = saveChainRef.current.then(async () => {
-        await saveConfigObject(build(configRef.current ?? {}));
+        // A previous write whose reload failed left configRef stale: read the
+        // backend's current config before building anything else on it.
+        if (configStaleRef.current) await load();
+        const result = await write();
         saveEpochRef.current += 1;
+        configStaleRef.current = true;
         await load();
+        return result;
       });
-      // A save that failed must not hold back the ones queued behind it.
-      saveChainRef.current = pending.catch(() => {});
+      // A write that failed must not hold back the ones queued behind it.
+      saveChainRef.current = pending.then(
+        () => undefined,
+        () => undefined,
+      );
       return pending;
     },
     [load],
+  );
+
+  const replaceConfig = useCallback(
+    (build: (latest: ConfigPayload) => ConfigPayload) =>
+      queueConfigWrite(() => saveConfigObject(build(configRef.current ?? {}))),
+    [queueConfigWrite],
+  );
+
+  const runConfigCommand = useCallback(
+    (command: () => Promise<void>) => queueConfigWrite(command),
+    [queueConfigWrite],
   );
 
   const scheduleSave = useCallback(
@@ -131,7 +159,16 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <SettingsContext
-      value={{ settings, config, loading, error, scheduleSave, replaceConfig, refresh }}
+      value={{
+        settings,
+        config,
+        loading,
+        error,
+        scheduleSave,
+        replaceConfig,
+        runConfigCommand,
+        refresh,
+      }}
     >
       {children}
     </SettingsContext>

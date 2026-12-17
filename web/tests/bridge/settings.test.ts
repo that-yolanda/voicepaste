@@ -57,6 +57,7 @@ import {
   saveConfigObject,
   saveHotwords,
   savePrompts,
+  scanDownloadedModels,
   selectSoundFile,
 } from "@/settings/bridge";
 
@@ -151,6 +152,17 @@ describe("settings bridge — data methods", () => {
   it("getDownloadedModels invokes get_downloaded_models", async () => {
     await getDownloadedModels();
     expect(invoke).toHaveBeenCalledWith("get_downloaded_models");
+  });
+
+  it("scanDownloadedModels keeps the models and recovery errors from the scan", async () => {
+    mockInvoke.mockResolvedValueOnce({
+      models: ["m1"],
+      recoveryErrors: [{ modelId: "m1", error: { code: "model.delete_failed" } }],
+    });
+    await expect(scanDownloadedModels()).resolves.toEqual({
+      models: ["m1"],
+      recoveryErrors: [{ modelId: "m1", error: { code: "model.delete_failed" } }],
+    });
   });
 
   it("downloadModel invokes download_model with modelId", async () => {

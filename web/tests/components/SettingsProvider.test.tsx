@@ -7,13 +7,15 @@ const mocks = vi.hoisted(() => ({
   getData: vi.fn(),
   saveConfigObject: vi.fn(),
   onWindowFocus: vi.fn(),
+  runCommand: vi.fn(),
 }));
 vi.mock("@/settings/bridge", () => mocks);
 
 import { SettingsProvider, useSettings } from "@/settings/SettingsProvider";
 
 function Harness() {
-  const { loading, error, config, refresh, scheduleSave, replaceConfig } = useSettings();
+  const { loading, error, config, refresh, scheduleSave, replaceConfig, runConfigCommand } =
+    useSettings();
   return (
     <>
       <p>{loading ? "loading" : error ? "error" : config?.app?.theme}</p>
@@ -51,6 +53,12 @@ function Harness() {
         }
       >
         replace language
+      </button>
+      <button
+        type="button"
+        onClick={() => void runConfigCommand(() => mocks.runCommand()).catch(() => {})}
+      >
+        run config command
       </button>
     </>
   );
@@ -215,5 +223,120 @@ describe("whole-config saves", () => {
       expect(mocks.saveConfigObject).toHaveBeenLastCalledWith({ app: { theme: "dark" } }),
     );
     expect(mocks.saveConfigObject).toHaveBeenLastCalledWith({ app: { theme: "dark" } });
+  });
+
+  it("queues a backend config command with whole-config saves and rereads between them", async () => {
+    let onDisk: ConfigPayload = {
+      app: { theme: "light" },
+      providers: { qwen: { asr: { models: [{ id: "m1" }] } } },
+      active: { asr: { provider: "qwen", model_id: "m1" }, llm: null },
+    };
+    let releaseSave: () => void = () => {};
+    let holdSave = false;
+    mocks.getData.mockImplementation(async () => ({
+      parsedConfig: JSON.parse(JSON.stringify(onDisk)),
+    }));
+    mocks.saveConfigObject.mockImplementation(async (next: ConfigPayload) => {
+      if (holdSave) {
+        holdSave = false;
+        await new Promise<void>((resolve) => {
+          releaseSave = resolve;
+        });
+      }
+      onDisk = JSON.parse(JSON.stringify(next));
+    });
+    mocks.runCommand.mockImplementation(async () => {
+      const { providers: _providers, ...rest } = onDisk;
+      onDisk = {
+        ...rest,
+        app: { ...(rest.app as Record<string, unknown>) },
+        active: { asr: null, llm: null },
+      };
+    });
+    render(
+      <SettingsProvider>
+        <Harness />
+      </SettingsProvider>,
+    );
+    await screen.findByText("light");
+
+    // Delete first, then save a normal setting: the save is built after the reread.
+    fireEvent.click(screen.getByText("run config command"));
+    fireEvent.click(screen.getByText("save"));
+    await waitFor(() =>
+      expect(mocks.saveConfigObject).toHaveBeenLastCalledWith({
+        app: { theme: "dark" },
+        active: { asr: null, llm: null },
+      }),
+    );
+    expect(mocks.runCommand).toHaveBeenCalledOnce();
+
+    // Save first while a delete is queued behind it; the delete keeps the saved theme.
+    onDisk = {
+      app: { theme: "light" },
+      providers: { qwen: { asr: { models: [{ id: "m1" }] } } },
+      active: { asr: { provider: "qwen", model_id: "m1" }, llm: null },
+    };
+    mocks.saveConfigObject.mockClear();
+    mocks.runCommand.mockClear();
+    holdSave = true;
+    fireEvent.click(screen.getByText("save"));
+    await waitFor(() => expect(mocks.saveConfigObject).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByText("run config command"));
+    expect(mocks.runCommand).not.toHaveBeenCalled();
+    releaseSave();
+    await waitFor(() => expect(mocks.runCommand).toHaveBeenCalledOnce());
+    await waitFor(() => expect(mocks.saveConfigObject).toHaveBeenCalledTimes(1));
+    expect(onDisk).toEqual({
+      app: { theme: "dark" },
+      active: { asr: null, llm: null },
+    });
+  });
+
+  it("does not submit the old whole config when the reread after a command fails", async () => {
+    let onDisk: ConfigPayload = {
+      app: { theme: "light" },
+      providers: { qwen: { asr: { models: [{ id: "m1" }] } } },
+      active: { asr: { provider: "qwen", model_id: "m1" }, llm: null },
+    };
+    mocks.getData.mockImplementation(async () => ({
+      parsedConfig: JSON.parse(JSON.stringify(onDisk)),
+    }));
+    mocks.saveConfigObject.mockImplementation(async (next: ConfigPayload) => {
+      onDisk = JSON.parse(JSON.stringify(next));
+    });
+    mocks.runCommand.mockImplementation(async () => {
+      const { providers: _providers, ...rest } = onDisk;
+      onDisk = {
+        ...rest,
+        app: { ...(rest.app as Record<string, unknown>) },
+        active: { asr: null, llm: null },
+      };
+    });
+    render(
+      <SettingsProvider>
+        <Harness />
+      </SettingsProvider>,
+    );
+    await screen.findByText("light");
+
+    // The command succeeds, but its reread fails.
+    mocks.getData.mockRejectedValueOnce(new Error("read failed"));
+    fireEvent.click(screen.getByText("run config command"));
+    await waitFor(() => expect(mocks.runCommand).toHaveBeenCalledOnce());
+
+    // The next save must not build from the pre-command snapshot.
+    fireEvent.click(screen.getByText("save"));
+    await waitFor(() => expect(mocks.getData).toHaveBeenCalledTimes(4));
+    await waitFor(() =>
+      expect(mocks.saveConfigObject).toHaveBeenLastCalledWith({
+        app: { theme: "dark" },
+        active: { asr: null, llm: null },
+      }),
+    );
+    expect(onDisk).toEqual({
+      app: { theme: "dark" },
+      active: { asr: null, llm: null },
+    });
   });
 });

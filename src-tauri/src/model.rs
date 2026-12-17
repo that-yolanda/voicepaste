@@ -657,6 +657,98 @@ impl StagedModelDeletion {
     }
 }
 
+/// A staged offline-model delete that could not be reconciled automatically.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRecoveryIssue {
+    pub model_id: String,
+    pub error: AppError,
+}
+
+fn recovery_error(error: impl Into<String>) -> AppError {
+    AppError::new(AppErrorCode::ModelDeleteFailed).with_detail(error)
+}
+
+/// Reconcile hidden `.deleting-<model>` directories left by an interrupted
+/// offline deletion. Only directories naming a downloadable offline ASR model
+/// are considered. If the config still holds the model entry, the whole staged
+/// directory is restored; if the config no longer holds it, the leftover is
+/// removed. When the normal directory and a staged one both exist, both are
+/// left untouched and an issue is returned for the next scan to retry.
+pub(crate) fn reconcile_staged_deletions(
+    data_dir: &Path,
+    config: &AppConfig,
+    registry: &ModelRegistry,
+) -> Vec<ModelRecoveryIssue> {
+    let base = models_dir(data_dir);
+    let Ok(entries) = fs::read_dir(&base) else {
+        return Vec::new();
+    };
+    let mut issues = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(model_id) = name.strip_prefix(".deleting-") else {
+            continue;
+        };
+        if model_id.is_empty()
+            || model_id.contains(['/', '\\'])
+            || model_id == "."
+            || model_id == ".."
+        {
+            continue;
+        }
+        let Some(model) = registry.models.iter().find(|model| {
+            model.id == model_id
+                && model.engine == "sherpa-onnx"
+                && model.category == ModelCategory::Asr
+                && model.model_type == "offline"
+                && model.provider.is_some()
+                && model.is_downloadable()
+        }) else {
+            continue;
+        };
+        let _ = model;
+        let staging = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&staging) else {
+            continue;
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let live = base.join(model_id);
+        if live.exists() {
+            issues.push(ModelRecoveryIssue {
+                model_id: model_id.to_string(),
+                error: recovery_error("both the model directory and staged deletion exist"),
+            });
+            continue;
+        }
+        let has_entry = config.providers.values().any(|provider| {
+            provider
+                .asr
+                .as_ref()
+                .is_some_and(|asr| asr.model(model_id).is_some())
+        });
+        let result = if has_entry {
+            fs::create_dir_all(&base)
+                .and_then(|_| fs::rename(&staging, &live))
+                .map_err(|error| error.to_string())
+        } else {
+            fs::remove_dir_all(&staging).map_err(|error| error.to_string())
+        };
+        if let Err(detail) = result {
+            issues.push(ModelRecoveryIssue {
+                model_id: model_id.to_string(),
+                error: recovery_error(detail),
+            });
+        }
+    }
+    issues
+}
+
 /// Resolve the model directory path for a given model ID.
 pub fn model_path(data_dir: &Path, model_id: &str) -> PathBuf {
     models_dir(data_dir).join(model_id)

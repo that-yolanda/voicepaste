@@ -138,7 +138,7 @@ export function ProviderDetailPage({
   onBack,
 }: ProviderDetailPageProps) {
   const { t, i18n } = useTranslation();
-  const { settings, refresh, replaceConfig } = useSettings();
+  const { settings, refresh, replaceConfig, runConfigCommand } = useSettings();
   const { toast, showToast } = useToast();
 
   const config = (settings?.parsedConfig || {}) as Config;
@@ -310,14 +310,15 @@ export function ProviderDetailPage({
     }
     if (model.type === "offline") {
       // The backend moves the files aside, removes the entry and selection,
-      // and drops the files only once the config is saved.
+      // and drops the files only once the config is saved. It runs in the
+      // settings queue so a whole-config save cannot overtake it with an old
+      // snapshot, and the queue rereads the config before the next edit.
       try {
-        await deleteLocalAsrModel(provider.id, model.id);
+        await runConfigCommand(() => deleteLocalAsrModel(provider.id, model.id));
       } catch (error) {
         showToast(errText(error), "error");
         return;
       }
-      await refresh();
       await onDownloadedChange();
       return;
     }

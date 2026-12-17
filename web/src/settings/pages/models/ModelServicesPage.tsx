@@ -6,10 +6,10 @@ import { useTranslation } from "react-i18next";
 import { errText } from "@/i18n/errText";
 import {
   getAudioConfigDefaults,
-  getDownloadedModels,
   getModelRegistry,
   type ModelDownloadProgress,
   onModelDownloadProgress,
+  scanDownloadedModels,
 } from "@/settings/bridge";
 import { Badge } from "@/settings/components/Badge";
 import { Button } from "@/settings/components/Button";
@@ -98,14 +98,18 @@ export function ModelServicesPage({ setupTarget }: { setupTarget?: ModelSetupTar
 
   const refreshDownloaded = useCallback(async () => {
     try {
-      const ids = await getDownloadedModels();
+      const { models: ids, recoveryErrors } = await scanDownloadedModels();
       if (mounted.current) setDownloaded(Array.isArray(ids) ? ids : []);
+      const issue = recoveryErrors[0];
+      if (issue && mounted.current) {
+        showToast(`${issue.modelId}: ${errText(issue.error)}`, "error");
+      }
     } catch {
       /* ignore */
     } finally {
       if (mounted.current) setDownloadsLoading(false);
     }
-  }, []);
+  }, [showToast]);
 
   /** Re-fetch the model registry; returns the fresh model list so callers can
    * act on entries they just added or removed. */

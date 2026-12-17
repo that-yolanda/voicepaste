@@ -768,9 +768,14 @@ pub async fn get_model_registry(
     serde_json::to_value(&registry).map_err(|e| format!("Failed to serialize registry: {}", e))
 }
 
-/// Get list of downloaded model IDs.
+/// Get list of downloaded model IDs. Reconciliation of interrupted offline
+/// deletions runs before the scan; unresolved issues are returned so the page
+/// can show them and the next scan can retry.
 #[tauri::command]
-pub async fn get_downloaded_models(app: AppHandle) -> Result<serde_json::Value, String> {
+pub async fn get_downloaded_models(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
     let data_dir = app
         .path()
         .app_data_dir()
@@ -779,10 +784,14 @@ pub async fn get_downloaded_models(app: AppHandle) -> Result<serde_json::Value, 
         .path()
         .resource_dir()
         .map_err(|e| format!("Failed to resolve resource dir: {}", e))?;
+    let recovery_errors = state.config_manager.reconcile_staged_deletions();
     // Only built-in models can be downloaded.
     let registry = model::bundled_registry(&resource_dir);
     let downloaded = model::get_downloaded_models(&data_dir, &registry);
-    Ok(serde_json::json!({ "models": downloaded }))
+    Ok(serde_json::json!({
+        "models": downloaded,
+        "recoveryErrors": recovery_errors,
+    }))
 }
 
 /// Download a model by ID.
@@ -857,7 +866,6 @@ pub async fn list_llm_models(
 /// key still works.
 #[tauri::command]
 pub async fn list_asr_models(
-    app: AppHandle,
     state: State<'_, AppState>,
     provider_id: String,
 ) -> Result<serde_json::Value, AppError> {
@@ -865,29 +873,19 @@ pub async fn list_asr_models(
         return Err(AppError::new(AppErrorCode::AsrRequestInvalid)
             .with_detail(format!("provider {provider_id} has no online ASR catalog")));
     }
-    let config = state
+    // The address, key and selection come from one config snapshot taken under
+    // the config lock. The request runs outside that lock; the same snapshot
+    // checks whether the response may clear the selection.
+    let snapshot = state
         .config_manager
-        .load_config()
-        .map_err(|_| AppError::new(AppErrorCode::ConfigInvalid))?;
-    let registry = model::load_registry(&config, &resource_dir(&app)?);
-    let credentials = crate::config::provider_credentials(
-        &config,
-        &registry,
-        &provider_id,
-        model::CapabilityKind::Asr,
-    )?;
-    let url = credentials.url();
-    // What the selection was when the listing was requested. A listing that
-    // arrives after an address, request model or entry changed speaks only for
-    // the selection it was requested for.
-    let snapshot = state.config_manager.asr_selection_snapshot(&provider_id)?;
-    let catalog = crate::asr::openrouter::list_stt_models(&url, credentials.api_key()).await?;
+        .openrouter_listing_snapshot(&provider_id)?;
+    let catalog =
+        crate::asr::openrouter::list_stt_models(snapshot.url(), snapshot.api_key()).await?;
     let mut result = crate::asr::openrouter::catalog_entries(&catalog);
     // The model in use is gone from the catalog its own address serves: its
     // selection is cleared in the same breath. Nothing is selected instead.
-    if let Some(snapshot) = snapshot {
-        let excluded =
-            crate::asr::openrouter::catalog_excludes_model(&catalog, snapshot.request_model());
+    if let Some(request_model) = snapshot.request_model() {
+        let excluded = crate::asr::openrouter::catalog_excludes_model(&catalog, request_model);
         if state
             .config_manager
             .clear_openrouter_selection_if_unchanged(&snapshot, excluded)?
