@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use serde_json::Value as Json;
@@ -141,6 +142,18 @@ pub(crate) struct PolishSnapshot {
     pub llm_revision: Option<u64>,
 }
 
+/// The result of a whole-config save checked against the revision the page
+/// built it from. A conflict returns the current file so the caller can retry.
+pub(crate) enum SaveConfigOutcome {
+    Saved(u64),
+    Conflict { config: Value, revision: u64 },
+}
+
+pub(crate) struct SettingsSnapshot {
+    pub raw: Value,
+    pub config_revision: u64,
+}
+
 /// Handles loading, saving and managing the application configuration.
 /// Configuration is cached in memory for fast access and synchronized with disk on write.
 pub struct ConfigManager {
@@ -162,6 +175,9 @@ pub struct ConfigManager {
     /// While the file still holds exactly this, it is not a user config and
     /// cannot decide staged-deletion recovery.
     seeded_template: Option<String>,
+    /// Incremented after every successful config write, so a whole-config save
+    /// can detect that a background write landed after the page loaded.
+    config_revision: AtomicU64,
 }
 
 impl ConfigManager {
@@ -280,6 +296,7 @@ impl ConfigManager {
             cached_prompts: RwLock::new(prompts),
             model_revisions: Mutex::new(revisions),
             seeded_template,
+            config_revision: AtomicU64::new(0),
         }
     }
 
@@ -351,9 +368,49 @@ impl ConfigManager {
     /// Save the whole config as the settings page built it. A config that
     /// cannot be read, or that stores something where the registry does not
     /// put it, is refused and the file is left as it was.
+    #[cfg(test)]
     pub fn save_config(&self, config: &Value) -> Result<(), AppError> {
         let _guard = self.hotkey_updates.lock().unwrap();
         self.save_config_locked(config)
+    }
+
+    /// Save a whole config only if no backend write happened since the page
+    /// read `expected_revision`. On a mismatch the current file is returned
+    /// for the page to rebuild its edit on top of it.
+    pub(crate) fn save_config_if_revision(
+        &self,
+        config: &Value,
+        expected_revision: Option<u64>,
+    ) -> Result<SaveConfigOutcome, AppError> {
+        let _guard = self.hotkey_updates.lock().unwrap();
+        if let Some(expected) = expected_revision {
+            let current = self.config_revision();
+            if current != expected {
+                let latest = self.get_editable_config()?;
+                return Ok(SaveConfigOutcome::Conflict {
+                    config: latest,
+                    revision: current,
+                });
+            }
+        }
+        self.save_config_locked(config)?;
+        Ok(SaveConfigOutcome::Saved(self.config_revision()))
+    }
+
+    /// The current editable file together with the write revision it belongs
+    /// to, read under the same config lock.
+    pub(crate) fn settings_snapshot(&self) -> Result<SettingsSnapshot, AppError> {
+        let _guard = self.hotkey_updates.lock().unwrap();
+        let raw = self.get_editable_config()?;
+        let config_revision = self.config_revision();
+        Ok(SettingsSnapshot {
+            raw,
+            config_revision,
+        })
+    }
+
+    pub fn config_revision(&self) -> u64 {
+        self.config_revision.load(Ordering::SeqCst)
     }
 
     /// `save_config` with the config lock already held.
@@ -768,6 +825,7 @@ impl ConfigManager {
         // Re-read from disk to populate cache, avoiding JSON→YAML value round-trip
         // deserialization issues that can cause silent fallback to defaults.
         *self.cached_config.write().unwrap() = Self::read_config_from_disk(&self.config_path);
+        self.config_revision.fetch_add(1, Ordering::SeqCst);
         if let Ok(parsed) = serde_norway::from_value::<AppConfig>(config.clone()) {
             self.model_revisions.lock().unwrap().sync(&parsed);
         }
@@ -3701,6 +3759,69 @@ mod provider_tests {
             .model(OFFLINE)
             .is_none());
         assert_eq!(saved.selection(CapabilityKind::Asr), None);
+    }
+
+    #[test]
+    fn a_stale_whole_config_save_reports_a_conflict_and_replays_on_the_current_file() {
+        let initial = openrouter_selected("https://openrouter.ai/api/v1", "vendor/old");
+        let (_data, _resources, manager) = manager_with(&initial);
+        let base = manager.config_revision();
+        let snapshot = manager.openrouter_listing_snapshot(OPENROUTER).unwrap();
+        assert!(manager
+            .clear_openrouter_selection_if_unchanged(&snapshot, true)
+            .unwrap());
+        let cleared_revision = manager.config_revision();
+        assert_ne!(base, cleared_revision);
+
+        let mut stale = initial.clone();
+        stale.app.theme = "dark".to_string();
+        let outcome = manager
+            .save_config_if_revision(&serde_norway::to_value(&stale).unwrap(), Some(base))
+            .unwrap();
+        let SaveConfigOutcome::Conflict { config, revision } = outcome else {
+            panic!("the stale save must conflict");
+        };
+        assert_eq!(revision, cleared_revision);
+        let latest: AppConfig = serde_norway::from_value(config).unwrap();
+        assert_eq!(latest.selection(CapabilityKind::Asr), None);
+        assert_ne!(latest.app.theme, "dark");
+
+        // The page rebuilds the theme change on the current empty selection.
+        let mut themed = latest;
+        themed.app.theme = "dark".to_string();
+        let outcome = manager
+            .save_config_if_revision(
+                &serde_norway::to_value(&themed).unwrap(),
+                Some(cleared_revision),
+            )
+            .unwrap();
+        let SaveConfigOutcome::Saved(saved_revision) = outcome else {
+            panic!("the replayed save should succeed");
+        };
+        let saved = manager.load_config().unwrap();
+        assert_eq!(saved.app.theme, "dark");
+        assert_eq!(saved.selection(CapabilityKind::Asr), None);
+
+        // An explicit new selection built on the fresh config is kept too.
+        let mut selected = saved;
+        selected.active.set(
+            CapabilityKind::Asr,
+            Some(ModelRef::new(OPENROUTER, "openrouter-vendor-model")),
+        );
+        let outcome = manager
+            .save_config_if_revision(
+                &serde_norway::to_value(&selected).unwrap(),
+                Some(saved_revision),
+            )
+            .unwrap();
+        assert!(matches!(outcome, SaveConfigOutcome::Saved(_)));
+        assert_eq!(
+            manager
+                .load_config()
+                .unwrap()
+                .selection(CapabilityKind::Asr),
+            Some(&ModelRef::new(OPENROUTER, "openrouter-vendor-model"))
+        );
     }
 
     const OFFLINE_ASR: &str = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8";

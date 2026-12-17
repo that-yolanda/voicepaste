@@ -60,6 +60,17 @@ function Harness() {
       >
         run config command
       </button>
+      <button
+        type="button"
+        onClick={() =>
+          void replaceConfig((latest) => ({
+            ...latest,
+            active: { asr: { provider: "openrouter", model_id: "new-model" }, llm: null },
+          }))
+        }
+      >
+        select new model
+      </button>
     </>
   );
 }
@@ -211,7 +222,7 @@ describe("whole-config saves", () => {
     await waitFor(() =>
       expect(mocks.saveConfigObject).toHaveBeenCalledWith({ app: { theme: "light" } }),
     );
-    await waitFor(() => expect(mocks.getData).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(mocks.getData).toHaveBeenCalledTimes(4));
 
     // The old read answers after the save's own reload completed.
     await act(async () => releaseRefresh(oldSnapshot));
@@ -327,7 +338,7 @@ describe("whole-config saves", () => {
 
     // The next save must not build from the pre-command snapshot.
     fireEvent.click(screen.getByText("save"));
-    await waitFor(() => expect(mocks.getData).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(mocks.getData).toHaveBeenCalledTimes(5));
     await waitFor(() =>
       expect(mocks.saveConfigObject).toHaveBeenLastCalledWith({
         app: { theme: "dark" },
@@ -338,5 +349,115 @@ describe("whole-config saves", () => {
       app: { theme: "dark" },
       active: { asr: null, llm: null },
     });
+  });
+
+  it("replays a whole-config save on the fresh config when the backend changed first", async () => {
+    let onDisk: ConfigPayload = {
+      app: { theme: "light" },
+      providers: { openrouter: { asr: { models: [{ id: "old-model" }] } } },
+      active: { asr: { provider: "openrouter", model_id: "old-model" }, llm: null },
+    };
+    let revision = 1;
+    mocks.getData.mockImplementation(async () => ({
+      parsedConfig: JSON.parse(JSON.stringify(onDisk)),
+      runtime: { configRevision: revision },
+    }));
+    mocks.saveConfigObject.mockImplementation(
+      async (next: ConfigPayload, baseRevision?: number) => {
+        if (baseRevision !== revision) {
+          return {
+            ok: false,
+            conflict: true,
+            parsedConfig: JSON.parse(JSON.stringify(onDisk)),
+            runtime: { configRevision: revision },
+          };
+        }
+        onDisk = JSON.parse(JSON.stringify(next));
+        revision += 1;
+        return {
+          ok: true,
+          parsedConfig: JSON.parse(JSON.stringify(onDisk)),
+          runtime: { configRevision: revision },
+        };
+      },
+    );
+    render(
+      <SettingsProvider>
+        <Harness />
+      </SettingsProvider>,
+    );
+    await screen.findByText("light");
+
+    // Backend cleared the selection in the background; the window has not been told yet.
+    onDisk = { ...onDisk, active: { asr: null, llm: null } };
+    revision = 2;
+    fireEvent.click(screen.getByText("save"));
+
+    await waitFor(() =>
+      expect(onDisk).toEqual({
+        app: { theme: "dark" },
+        providers: { openrouter: { asr: { models: [{ id: "old-model" }] } } },
+        active: { asr: null, llm: null },
+      }),
+    );
+    expect(mocks.saveConfigObject).toHaveBeenCalledTimes(2);
+    expect(mocks.saveConfigObject).toHaveBeenNthCalledWith(
+      2,
+      {
+        app: { theme: "dark" },
+        providers: { openrouter: { asr: { models: [{ id: "old-model" }] } } },
+        active: { asr: null, llm: null },
+      },
+      2,
+    );
+  });
+
+  it("keeps an explicit new selection when an older save conflicts", async () => {
+    let onDisk: ConfigPayload = {
+      app: { theme: "light" },
+      providers: { openrouter: { asr: { models: [{ id: "old-model" }] } } },
+      active: { asr: { provider: "openrouter", model_id: "old-model" }, llm: null },
+    };
+    let revision = 1;
+    mocks.getData.mockImplementation(async () => ({
+      parsedConfig: JSON.parse(JSON.stringify(onDisk)),
+      runtime: { configRevision: revision },
+    }));
+    mocks.saveConfigObject.mockImplementation(
+      async (next: ConfigPayload, baseRevision?: number) => {
+        if (baseRevision !== revision) {
+          return {
+            ok: false,
+            conflict: true,
+            parsedConfig: JSON.parse(JSON.stringify(onDisk)),
+            runtime: { configRevision: revision },
+          };
+        }
+        onDisk = JSON.parse(JSON.stringify(next));
+        revision += 1;
+        return {
+          ok: true,
+          parsedConfig: JSON.parse(JSON.stringify(onDisk)),
+          runtime: { configRevision: revision },
+        };
+      },
+    );
+    render(
+      <SettingsProvider>
+        <Harness />
+      </SettingsProvider>,
+    );
+    await screen.findByText("light");
+    onDisk = { ...onDisk, active: { asr: null, llm: null } };
+    revision = 2;
+
+    fireEvent.click(screen.getByText("select new model"));
+    await waitFor(() =>
+      expect(onDisk).toEqual({
+        app: { theme: "light" },
+        providers: { openrouter: { asr: { models: [{ id: "old-model" }] } } },
+        active: { asr: { provider: "openrouter", model_id: "new-model" }, llm: null },
+      }),
+    );
   });
 });

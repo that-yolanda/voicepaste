@@ -55,6 +55,7 @@ export interface ConfigPayload {
 
 export interface SaveConfigResult {
   ok?: boolean;
+  conflict?: boolean;
   parsedConfig?: Record<string, unknown>;
   runtime?: Record<string, unknown>;
 }
@@ -127,8 +128,11 @@ export async function getData(): Promise<SettingsData> {
   return invoke("get_settings_data");
 }
 
-export async function saveConfigObject(config: ConfigPayload): Promise<SaveConfigResult> {
-  return invoke("save_config_object", { configObject: config });
+export async function saveConfigObject(
+  config: ConfigPayload,
+  baseRevision?: number,
+): Promise<SaveConfigResult> {
+  return invoke("save_config_object", { configObject: config, baseRevision: baseRevision ?? null });
 }
 
 export async function getAudioConfigDefaults(): Promise<Record<string, unknown>> {

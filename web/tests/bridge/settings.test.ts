@@ -77,10 +77,16 @@ describe("settings bridge — data methods", () => {
     expect(invoke).toHaveBeenCalledWith("get_settings_data");
   });
 
-  it("saveConfigObject invokes save_config_object", async () => {
+  it("saveConfigObject invokes save_config_object with the base revision", async () => {
     await saveConfigObject({ app: { hotkey: "F13" } });
     expect(invoke).toHaveBeenCalledWith("save_config_object", {
       configObject: { app: { hotkey: "F13" } },
+      baseRevision: null,
+    });
+    await saveConfigObject({ app: { hotkey: "F14" } }, 7);
+    expect(invoke).toHaveBeenLastCalledWith("save_config_object", {
+      configObject: { app: { hotkey: "F14" } },
+      baseRevision: 7,
     });
   });
 

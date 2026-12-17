@@ -74,6 +74,9 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   // True after a backend write until a reload has read the resulting config.
   // A save must never build from configRef while this is true.
   const configStaleRef = useRef(true);
+  // The backend write revision the loaded config belongs to. A save sends it
+  // so a backend clear that landed in between is detected and replayed.
+  const configRevisionRef = useRef<number | undefined>(undefined);
 
   const load = useCallback(async () => {
     const seq = ++loadSeqRef.current;
@@ -88,6 +91,8 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       setSettings(data);
       setConfig(parsed as ParsedConfig);
       configRef.current = parsed;
+      const revision = (data.runtime as Record<string, unknown> | undefined)?.configRevision;
+      configRevisionRef.current = typeof revision === "number" ? revision : undefined;
       configStaleRef.current = false;
     } catch (cause) {
       if (!stale()) {
@@ -144,8 +149,26 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
 
   const replaceConfig = useCallback(
     (build: (latest: ConfigPayload) => ConfigPayload) =>
-      queueConfigWrite(() => saveConfigObject(build(configRef.current ?? {}))),
-    [queueConfigWrite],
+      queueConfigWrite(async () => {
+        // A backend without write revisions (or a read without one) gets a
+        // fresh read before building, so it still saves on top of current data.
+        if (configRevisionRef.current === undefined) await load();
+        const save = () => {
+          const revision = configRevisionRef.current;
+          const config = build(configRef.current ?? {});
+          return revision === undefined
+            ? saveConfigObject(config)
+            : saveConfigObject(config, revision);
+        };
+        let result = await save();
+        for (let attempt = 0; result?.conflict && attempt < 5; attempt += 1) {
+          await load();
+          result = await save();
+        }
+        if (result?.conflict) throw new Error("configuration changed while saving");
+        return result;
+      }),
+    [queueConfigWrite, load],
   );
 
   const runConfigCommand = useCallback(

@@ -29,7 +29,7 @@ pub(crate) use app::DEFAULT_HOTKEY;
 pub use audio::VadParams;
 pub(crate) use audio::{default_bits, default_channel, default_format, default_rate};
 pub use manager::ConfigManager;
-pub(crate) use manager::{PolishSnapshot, ReasoningRequest};
+pub(crate) use manager::{PolishSnapshot, ReasoningRequest, SaveConfigOutcome};
 pub use prompts::PromptItem;
 pub(crate) use providers::json_object;
 #[cfg(test)]

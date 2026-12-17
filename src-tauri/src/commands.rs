@@ -140,7 +140,8 @@ pub async fn get_settings_data(state: State<'_, AppState>) -> Result<serde_json:
         .config_manager
         .load_config()
         .map_err(|_| AppError::new(AppErrorCode::ConfigInvalid))?;
-    let parsed_config = state.config_manager.get_editable_config()?;
+    let snapshot = state.config_manager.settings_snapshot()?;
+    let parsed_config = snapshot.raw;
 
     let hotkey = match &config.app.hotkey {
         serde_norway::Value::String(s) => s.clone(),
@@ -176,6 +177,7 @@ pub async fn get_settings_data(state: State<'_, AppState>) -> Result<serde_json:
             "platform": std::env::consts::OS,
             "hotkeyIssues": crate::hotkey::compile_bindings(&config.app, &state.config_manager.load_prompts()).1,
             "modelRevisions": state.config_manager.model_revisions(),
+            "configRevision": snapshot.config_revision,
             "theme": {
                 "preference": theme_preference.clone(),
                 "resolved": resolve_theme(&theme_preference),
@@ -190,9 +192,26 @@ pub async fn save_config_object(
     app: AppHandle,
     state: State<'_, AppState>,
     config_object: serde_norway::Value,
+    base_revision: Option<u64>,
 ) -> Result<serde_json::Value, AppError> {
     let previous_config = state.config_manager.load_config().ok();
-    state.config_manager.save_config(&config_object)?;
+    let saved_revision = match state
+        .config_manager
+        .save_config_if_revision(&config_object, base_revision)?
+    {
+        crate::config::SaveConfigOutcome::Saved(revision) => revision,
+        crate::config::SaveConfigOutcome::Conflict { config, revision } => {
+            return Ok(serde_json::json!({
+                "ok": false,
+                "conflict": true,
+                "parsedConfig": config,
+                "runtime": {
+                    "modelRevisions": state.config_manager.model_revisions(),
+                    "configRevision": revision,
+                },
+            }));
+        }
+    };
 
     // Sync hotkey mode from saved config
     let updated_config = state
@@ -273,6 +292,7 @@ pub async fn save_config_object(
             "hotkey": hotkey,
             "hotkeyDisplay": hotkey,
             "modelRevisions": state.config_manager.model_revisions(),
+            "configRevision": saved_revision,
         },
     }))
 }
