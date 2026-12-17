@@ -114,9 +114,9 @@ fn stored_step(manager: &ConfigManager) -> Option<AutoReasoningStep> {
 
 /// A real polish in automatic mode, with the config `manager` has on disk.
 async fn polish(run: &LiveRun, manager: &ConfigManager) -> PolishOutcome {
-    let config = manager.load_config().unwrap();
+    let snapshot = manager.polish_snapshot().unwrap();
     llm::polish_transcript(
-        &config,
+        &snapshot,
         &[],
         Some("prompt-general"),
         &[],

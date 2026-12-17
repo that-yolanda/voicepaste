@@ -3,6 +3,7 @@ import {
   type ConfigPayload,
   getData,
   onWindowFocus,
+  type SaveConfigResult,
   type SettingsData,
   saveConfigObject,
 } from "@/settings/bridge";
@@ -14,12 +15,12 @@ interface SettingsContextValue {
   config: ParsedConfig | null;
   loading: boolean;
   error: boolean;
-  scheduleSave: (updates: Partial<ConfigPayload>) => Promise<void>;
+  scheduleSave: (updates: Partial<ConfigPayload>) => Promise<SaveConfigResult>;
   /**
    * Saves the whole config as `build` makes it from the latest loaded one, for
    * a change a merge cannot say, such as a removal.
    */
-  replaceConfig: (build: (latest: ConfigPayload) => ConfigPayload) => Promise<void>;
+  replaceConfig: (build: (latest: ConfigPayload) => ConfigPayload) => Promise<SaveConfigResult>;
   /** Runs a backend command that changes the config, in the same queue as saves. */
   runConfigCommand: (command: () => Promise<void>) => Promise<void>;
   refresh: () => Promise<void>;

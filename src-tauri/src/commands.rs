@@ -272,6 +272,7 @@ pub async fn save_config_object(
         "runtime": {
             "hotkey": hotkey,
             "hotkeyDisplay": hotkey,
+            "modelRevisions": state.config_manager.model_revisions(),
         },
     }))
 }
@@ -907,23 +908,20 @@ pub async fn record_auto_reasoning_step(
     provider_id: String,
     entry_id: String,
     model_id: Option<String>,
-    base_url: Option<String>,
+    base_url: String,
     expected: Option<AutoReasoningStep>,
-    revision: Option<u64>,
+    revision: u64,
     step: Option<AutoReasoningStep>,
 ) -> Result<bool, AppError> {
-    let Some(base_url) = base_url else {
-        return Ok(false);
-    };
-    state.config_manager.record_detected_step_at(
-        &provider_id,
-        &entry_id,
-        model_id.as_deref(),
-        &base_url,
+    let request = crate::config::ReasoningRequest {
+        provider: provider_id,
+        entry_id,
+        request_model: model_id,
+        base_url,
         expected,
         revision,
-        step,
-    )
+    };
+    state.config_manager.record_reasoning_step(&request, step)
 }
 
 /// Resolve the resource directory, where the bundled registry is read from.

@@ -16,7 +16,7 @@ import i18next from "i18next";
 import type { FeedbackEnvironment, FeedbackPayload } from "@/settings/lib/feedback";
 import type { HistoryPage } from "@/settings/types/history";
 import type { HotwordData } from "@/settings/types/hotwords";
-import type { AutoReasoningStep, RemoteModel } from "@/settings/types/models";
+import type { AutoReasoningStep, ReasoningStepContext, RemoteModel } from "@/settings/types/models";
 import type { PromptItem } from "@/settings/types/prompts";
 
 export async function getFeedbackEnvironment(): Promise<FeedbackEnvironment> {
@@ -51,6 +51,12 @@ export interface SettingsData {
 
 export interface ConfigPayload {
   [key: string]: unknown;
+}
+
+export interface SaveConfigResult {
+  ok?: boolean;
+  parsedConfig?: Record<string, unknown>;
+  runtime?: Record<string, unknown>;
 }
 
 export interface SettingsEvent {
@@ -121,7 +127,7 @@ export async function getData(): Promise<SettingsData> {
   return invoke("get_settings_data");
 }
 
-export async function saveConfigObject(config: ConfigPayload): Promise<void> {
+export async function saveConfigObject(config: ConfigPayload): Promise<SaveConfigResult> {
   return invoke("save_config_object", { configObject: config });
 }
 
@@ -435,17 +441,10 @@ export async function cancelModelTest(testId: string): Promise<void> {
 /**
  * Record the automatic reasoning step a detection settled on for a saved
  * model; `null` clears it, once the model accepts "off". Only the backend
- * records steps, and it refuses for a model with a manual tier.
+ * records steps, and it refuses for a model with a manual tier. A result
+ * without the base address and entry revision of the request that found it is
+ * never sent.
  */
-export interface ReasoningStepContext {
-  /** Normalized base address the detection request was sent to. */
-  baseUrl?: string;
-  /** Stored automatic step seen when the detection request began. */
-  expected?: AutoReasoningStep;
-  /** Lifecycle token of the entry the detection request was started for. */
-  revision?: number;
-}
-
 export async function recordAutoReasoningStep(
   providerId: string,
   entryId: string,
@@ -453,14 +452,24 @@ export async function recordAutoReasoningStep(
   step: AutoReasoningStep | null,
   context?: ReasoningStepContext,
 ): Promise<boolean> {
+  if (
+    !context ||
+    typeof context.baseUrl !== "string" ||
+    context.baseUrl.trim() === "" ||
+    typeof context.revision !== "number" ||
+    !Number.isInteger(context.revision) ||
+    context.revision < 0
+  ) {
+    return false;
+  }
   return invoke("record_auto_reasoning_step", {
     providerId,
     entryId,
     modelId,
     step,
-    baseUrl: context?.baseUrl ?? null,
-    expected: context?.expected ?? null,
-    revision: context?.revision ?? null,
+    baseUrl: context.baseUrl,
+    expected: context.expected ?? null,
+    revision: context.revision,
   });
 }
 

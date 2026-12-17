@@ -190,14 +190,17 @@ pub(crate) async fn retry_pending_polish(app_handle: AppHandle) -> bool {
         Interrupted(PolishRetryCommand),
     }
 
-    let config = app_inner.config_manager.load_config().ok();
-    let step = if let Some(config) = config.as_ref() {
+    let polish_config = app_inner.config_manager.polish_snapshot().ok();
+    let config = polish_config
+        .as_ref()
+        .map(|snapshot| snapshot.config.clone());
+    let step = if let (Some(snapshot), Some(config)) = (polish_config.as_ref(), config.as_ref()) {
         let prompts = app_inner.config_manager.load_prompts();
         let hotwords = app_inner.hotword_manager.active_words();
         let registry = load_registry(&app_handle, config);
         tokio::select! {
             outcome = crate::llm::polish_transcript(
-                config,
+                snapshot,
                 &prompts,
                 Some(pending.prompt_id.as_str()),
                 &hotwords,
@@ -347,18 +350,18 @@ pub(crate) async fn repolish_history_entry(
         return Err(AppError::new(AppErrorCode::StatsNoPolishText));
     }
 
-    let config = app_inner
+    let snapshot = app_inner
         .config_manager
-        .load_config()
+        .polish_snapshot()
         .map_err(|_| AppError::new(AppErrorCode::InvalidConfig))?;
-    let registry = load_registry(&app_handle, &config);
-    crate::llm::validate_llm_config(&config, &registry)?;
+    let registry = load_registry(&app_handle, &snapshot.config);
+    crate::llm::validate_llm_config(&snapshot.config, &registry)?;
 
     let prompts = app_inner.config_manager.load_prompts();
     let hotwords = app_inner.hotword_manager.active_words();
 
     let polished = match crate::llm::polish_transcript(
-        &config,
+        &snapshot,
         &prompts,
         Some(prompt_id.as_str()),
         &hotwords,

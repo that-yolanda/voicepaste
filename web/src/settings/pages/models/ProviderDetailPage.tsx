@@ -24,6 +24,7 @@ import {
   type ModelDownloadProgress,
   openExternalUrl,
   recordAutoReasoningStep,
+  type SaveConfigResult,
 } from "@/settings/bridge";
 import { Badge } from "@/settings/components/Badge";
 import { Button } from "@/settings/components/Button";
@@ -34,7 +35,6 @@ import { renderControl } from "@/settings/components/models/FieldControl";
 import {
   AsrModelConfigModal,
   LlmModelConfigModal,
-  type LlmStepContext,
   ModelAddActions,
 } from "@/settings/components/models/ModelConfigModal";
 import { SegmentedControl } from "@/settings/components/SegmentedControl";
@@ -98,6 +98,7 @@ import type {
   CredentialField,
   LlmModelEntry,
   ModelEntry,
+  ReasoningStepContext,
   RegistryModel,
   RegistryProvider,
   RemoteModel,
@@ -184,15 +185,15 @@ export function ProviderDetailPage({
    * and not on a screen that has not caught up yet.
    */
   const save = useCallback(
-    (build: (latest: Config) => Config) => {
+    (build: (latest: Config) => Config): Promise<SaveConfigResult | null> => {
       // A test or "use model" asked for at once works from the edit, before
       // the save brings the config back.
       testConfig.current = build(testConfig.current);
       return replaceConfig(build).then(
-        () => true,
+        (result) => result ?? {},
         (error) => {
           showToast(errText(error), "error");
-          return false;
+          return null;
         },
       );
     },
@@ -329,27 +330,40 @@ export function ProviderDetailPage({
   /**
    * Have the backend record the automatic reasoning step a detection settled
    * on for a saved model; `undefined` clears it. Only the backend records
-   * steps. A failure is said rather than thrown: the model works without its
-   * step.
+   * steps, and only with the request context that found the step. A failure
+   * is said rather than thrown: the model works without its step.
    */
   const recordStep = async (
     entryId: string,
     modelId: string | undefined,
     step: AutoReasoningStep | undefined,
-    context?: LlmStepContext,
+    context: ReasoningStepContext | undefined,
   ) => {
+    if (!context?.baseUrl?.trim() || context.revision === undefined) return;
     try {
-      const current = liveRef.current;
-      const sent = context ?? {
-        baseUrl: capabilityUrl(current.config, provider, "llm"),
-        expected: undefined,
-        revision: modelRevision(current.settings?.runtime, "llm", provider.id, entryId),
-      };
-      await recordAutoReasoningStep(provider.id, entryId, modelId ?? null, step ?? null, sent);
+      await recordAutoReasoningStep(provider.id, entryId, modelId ?? null, step ?? null, context);
       await refresh();
     } catch (error) {
       showToast(errText(error), "error");
     }
+  };
+
+  /**
+   * Bind a step found before a just-added model existed to that model's saved
+   * entry: its revision comes from the save, and the request's address must
+   * still be the saved one.
+   */
+  const addedStepContext = (
+    saved: SaveConfigResult,
+    entryId: string,
+    context: ReasoningStepContext | undefined,
+  ): ReasoningStepContext | undefined => {
+    if (!context?.baseUrl?.trim()) return undefined;
+    const revision = modelRevision(saved.runtime, "llm", provider.id, entryId);
+    if (revision === undefined) return undefined;
+    const savedConfig = asRecord(saved.parsedConfig ?? testConfig.current);
+    if (capabilityUrl(savedConfig, provider, "llm") !== context.baseUrl) return undefined;
+    return { ...context, revision };
   };
 
   /** Add an ASR entry; resolves to the reloaded registry, or undefined on failure. */
@@ -861,7 +875,7 @@ export function ProviderDetailPage({
             recordStep(modelEntry.entry.id, modelId, step, context)
           }
           getRecordContext={(expected) => ({
-            baseUrl: capabilityUrl(liveRef.current.config, provider, "llm"),
+            baseUrl: capabilityUrl(testConfig.current, provider, "llm"),
             expected,
             revision: modelRevision(
               liveRef.current.settings?.runtime,
@@ -927,7 +941,11 @@ export function ProviderDetailPage({
             if (!savingModel) setNewModel(null);
           }}
           onChange={setNewModel}
-          onAdd={async (added, useModel, step) => {
+          getRecordContext={(expected) => ({
+            baseUrl: capabilityUrl(testConfig.current, provider, "llm"),
+            expected,
+          })}
+          onAdd={async (added, useModel, step, context) => {
             if (savingModel) return;
             setSavingModel(true);
             try {
@@ -940,8 +958,16 @@ export function ProviderDetailPage({
                     })
                   : next;
               });
-              // The model is saved now, so the step found for it can be recorded.
-              if (saved && step) await recordStep(added.id, added.request_model, step);
+              // The model is saved now, so the step found for it can be
+              // recorded against the entry's new revision.
+              if (saved && step) {
+                await recordStep(
+                  added.id,
+                  added.request_model,
+                  step,
+                  addedStepContext(saved, added.id, context),
+                );
+              }
               if (saved) setNewModel(null);
             } finally {
               setSavingModel(false);
@@ -1104,10 +1130,21 @@ export function ProviderDetailPage({
             provider.id === "openrouter"
               ? catalogAutoStep(remoteModels.find((model) => model.id === id)?.reasoning)
               : undefined;
+          const catalogContext: ReasoningStepContext = {
+            baseUrl: capabilityUrl(testConfig.current, provider, "llm"),
+            expected: undefined,
+          };
           void save((latest) => withAddedModel(latest, provider.id, "llm", { id, name })).then(
             async (saved) => {
               if (!saved) return;
-              if (decided && decided !== "none") await recordStep(id, undefined, decided);
+              if (decided && decided !== "none") {
+                await recordStep(
+                  id,
+                  undefined,
+                  decided,
+                  addedStepContext(saved, id, catalogContext),
+                );
+              }
               setModelModal({ kind: "llm", entryId: id, detect: decided === undefined });
             },
           );

@@ -103,8 +103,12 @@ pub(super) async fn finalize_and_paste(
         trimmed.chars().count()
     );
 
-    // Load config + model registry for LLM / behavior settings.
-    let config = app_inner.config_manager.load_config().ok();
+    // Load config + model registry for LLM / behavior settings, with the
+    // selected LLM entry's revision from the same snapshot.
+    let polish_config = app_inner.config_manager.polish_snapshot().ok();
+    let config = polish_config
+        .as_ref()
+        .map(|snapshot| snapshot.config.clone());
 
     let resource_dir = app_handle
         .path()
@@ -162,14 +166,14 @@ pub(super) async fn finalize_and_paste(
 
     // Apply LLM structure_text only when a prompt-specific hotkey was used.
     // The main hotkey (active_prompt_id = None) pastes raw text without polishing.
-    let final_text = match (&config, &active_prompt_id) {
-        (Some(config), Some(prompt_id)) => {
+    let final_text = match (&polish_config, &active_prompt_id) {
+        (Some(snapshot), Some(prompt_id)) => {
             let prompts = app_inner.config_manager.load_prompts();
             let hotwords = app_inner.hotword_manager.active_words();
             // Show a "润色中…" hint (with shimmer) while the LLM is working.
             emit_hint(app_handle, "润色中…", "info", "progress");
             let outcome = crate::llm::polish_transcript(
-                config,
+                snapshot,
                 &prompts,
                 Some(prompt_id.as_str()),
                 &hotwords,

@@ -189,21 +189,13 @@ describe("settings bridge — data methods", () => {
   });
 
   it("recordAutoReasoningStep invokes record_auto_reasoning_step, null meaning clear", async () => {
-    await recordAutoReasoningStep("qwen", "m1", null, "low");
-    expect(invoke).toHaveBeenCalledWith("record_auto_reasoning_step", {
-      providerId: "qwen",
-      entryId: "m1",
-      modelId: null,
-      step: "low",
-      baseUrl: null,
-      expected: null,
-      revision: null,
-    });
-    await recordAutoReasoningStep("qwen", "m1", "vendor/m", null, {
+    mockInvoke.mockResolvedValueOnce(true);
+    const sent = await recordAutoReasoningStep("qwen", "m1", "vendor/m", null, {
       baseUrl: "https://maas.qianwenaiapi.com/compatible-mode/v1",
       expected: "low",
       revision: 7,
     });
+    expect(sent).toBe(true);
     expect(invoke).toHaveBeenLastCalledWith("record_auto_reasoning_step", {
       providerId: "qwen",
       entryId: "m1",
@@ -213,6 +205,23 @@ describe("settings bridge — data methods", () => {
       expected: "low",
       revision: 7,
     });
+  });
+
+  it("recordAutoReasoningStep refuses a result without request identity", async () => {
+    invoke.mockClear();
+    await expect(recordAutoReasoningStep("qwen", "m1", null, "low")).resolves.toBe(false);
+    await expect(
+      recordAutoReasoningStep("qwen", "m1", null, "low", {
+        baseUrl: "https://example.test/v1",
+      }),
+    ).resolves.toBe(false);
+    await expect(
+      recordAutoReasoningStep("qwen", "m1", null, "low", {
+        baseUrl: " ",
+        revision: 3,
+      }),
+    ).resolves.toBe(false);
+    expect(invoke).not.toHaveBeenCalled();
   });
 
   it("loadHotwords invokes load_hotwords", async () => {

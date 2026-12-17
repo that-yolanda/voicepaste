@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { errText } from "@/i18n/errText";
 import { cancelModelTest, testModel } from "@/settings/bridge";
 import { Button } from "@/settings/components/Button";
+import type { ReasoningStepContext } from "@/settings/types/models";
 
 export interface ModelTestTarget {
   providerId: string;
@@ -25,19 +26,28 @@ function successMessage(step: string | undefined, t: TFunction): string {
 }
 
 /** Whether a request reached the provider, so that it succeeded or failed. */
-type Outcome = { ok: true; step?: string } | { ok: false };
+type Outcome = { ok: true; step?: string; context?: ReasoningStepContext } | { ok: false };
+
+export interface ProbeOutcome {
+  step?: string;
+  context?: ReasoningStepContext;
+}
 
 export function useModelTest(
   target: ModelTestTarget | undefined,
-  /** Receives the reasoning step of each successful request that names one. */
-  onReasoningStep?: (step: string) => void,
-  /** Called when a test request actually starts, before its result is awaited. */
-  onRequestStart?: () => void,
+  /** Receives the reasoning step of each successful request that names one, with its request context. */
+  onReasoningStep?: (step: string, context?: ReasoningStepContext) => void,
+  /** Reads the context of one request as it starts, never shared between requests. */
+  getRequestContext?: () => ReasoningStepContext | undefined,
 ) {
   const { t } = useTranslation();
   const [testing, setTesting] = useState(false);
   /** The step of the last successful request, with the entry it was sent for. */
-  const [settled, setSettled] = useState<{ signature: string; step: string } | null>(null);
+  const [settled, setSettled] = useState<{
+    signature: string;
+    step: string;
+    context?: ReasoningStepContext;
+  } | null>(null);
   const active = useRef<{ id: string; signature: string } | null>(null);
   const signature = () =>
     JSON.stringify([target?.providerId, target?.modelId, target?.getConfig()], (key, value) => {
@@ -71,8 +81,8 @@ export function useModelTest(
     if (!target || target.disabled || active.current) return undefined;
     const sent = { id: crypto.randomUUID(), signature: signature() };
     active.current = sent;
-    onRequestStart?.();
     setTesting(true);
+    const context = getRequestContext?.();
     try {
       const result = await testModel(
         target.getConfig(),
@@ -83,8 +93,12 @@ export function useModelTest(
       );
       if (active.current !== sent) return undefined;
       if (result.reasoning_step)
-        setSettled({ signature: sent.signature, step: result.reasoning_step });
-      return { ok: true, step: result.reasoning_step ?? undefined };
+        setSettled({
+          signature: sent.signature,
+          step: result.reasoning_step,
+          context,
+        });
+      return { ok: true, step: result.reasoning_step ?? undefined, context };
     } catch (failure) {
       const current = active.current === sent;
       if (current) target.showToast(errText(failure), "error");
@@ -101,7 +115,7 @@ export function useModelTest(
     const outcome = await request();
     if (!target || !outcome?.ok) return;
     target.showToast(successMessage(outcome.step, t), "success");
-    if (outcome.step) onReasoningStep?.(outcome.step);
+    if (outcome.step) onReasoningStep?.(outcome.step, outcome.context);
   };
 
   /**
@@ -110,9 +124,11 @@ export function useModelTest(
    * it is now is reused. `budgetMs` is what is left of the time a detection may
    * take. Undefined when no request succeeded.
    */
-  const probe = async (budgetMs = DETECTION_TIMEOUT_MS): Promise<string | undefined> => {
+  const probe = async (budgetMs = DETECTION_TIMEOUT_MS): Promise<ProbeOutcome | undefined> => {
     if (!target) return undefined;
-    if (settled?.signature === signature()) return settled.step;
+    if (settled?.signature === signature()) {
+      return { step: settled.step, context: settled.context };
+    }
     /** The time ran out: the model goes on without its step. */
     const giveUp = (requestInFlight: boolean) => {
       // `cancel` forgets the request, so its own cleanup will not run: put
@@ -139,9 +155,9 @@ export function useModelTest(
       if (!outcome?.ok) return undefined;
       if (outcome.step) {
         target.showToast(t("ui.models.reasoning_detected", { step: outcome.step }), "success");
-        onReasoningStep?.(outcome.step);
+        onReasoningStep?.(outcome.step, outcome.context);
       }
-      return outcome.step;
+      return { step: outcome.step, context: outcome.context };
     } finally {
       clearTimeout(timer);
     }

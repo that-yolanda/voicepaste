@@ -3,7 +3,8 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    provider_credentials, resolve_active, AppConfig, ConfigManager, ModelRef, PromptItem,
+    provider_credentials, resolve_active, AppConfig, ConfigManager, ModelRef, PolishSnapshot,
+    PromptItem,
 };
 use crate::errors::{AppError, AppErrorCode};
 use crate::model::{CapabilityKind, ModelRegistry};
@@ -328,7 +329,7 @@ pub enum PolishOutcome {
 /// caller owns the UI feedback (hint emit / log) and the raw-text fallback —
 /// this module stays free of overlay/Tauri dependencies.
 pub async fn polish_transcript(
-    config: &AppConfig,
+    snapshot: &PolishSnapshot,
     prompts: &[PromptItem],
     active_prompt_id: Option<&str>,
     hotwords: &[String],
@@ -336,6 +337,8 @@ pub async fn polish_transcript(
     raw_text: &str,
     config_manager: &ConfigManager,
 ) -> PolishOutcome {
+    let config = &snapshot.config;
+    let llm_revision = snapshot.llm_revision;
     // Main hotkey (no prompt): paste raw text without polishing.
     let Some(pid) = active_prompt_id else {
         return PolishOutcome::NotPolished;
@@ -378,6 +381,7 @@ pub async fn polish_transcript(
         &system_prompt,
         LlmPurpose::Polish {
             persist_to: config_manager,
+            revision: llm_revision,
         },
     )
     .await;
@@ -601,8 +605,12 @@ fn apply_reasoning(body: &mut serde_json::Value, provider_id: &str, step: Reason
 /// Why an LLM request is made: picks the request budget and whether the
 /// automatic reasoning result is persisted.
 pub(crate) enum LlmPurpose<'a> {
-    /// A real polish. Records the step the automatic chain settled on.
-    Polish { persist_to: &'a ConfigManager },
+    /// A real polish. Records the step the automatic chain settled on, bound
+    /// to the revision captured with its config snapshot.
+    Polish {
+        persist_to: &'a ConfigManager,
+        revision: Option<u64>,
+    },
     /// The settings "test" button. Sends the same requests but leaves the
     /// stored result alone.
     Test,
@@ -858,13 +866,10 @@ pub(crate) async fn call_llm(
     let started = Instant::now();
     let budget = purpose.budget();
     let resolved = resolve_endpoint(config, catalog)?;
-    // The entry's lifecycle token when the call begins: if the user removes
-    // it and adds another with the same settings while the request is in
-    // flight, the reply must not record its step on the new entry.
+    // The revision came with the config snapshot this request was resolved
+    // from; without one the result cannot be written anywhere.
     let revision = match &purpose {
-        LlmPurpose::Polish { persist_to } => {
-            persist_to.model_revision(CapabilityKind::Llm, &resolved.provider, &resolved.entry_id)
-        }
+        LlmPurpose::Polish { revision, .. } => *revision,
         LlmPurpose::Test => None,
     };
     let params = Some(&resolved.params);
@@ -912,7 +917,7 @@ pub(crate) async fn call_llm(
                 .await
             {
                 Ok(Ok(text)) => {
-                    if let (true, LlmPurpose::Polish { persist_to }, Some(revision)) =
+                    if let (true, LlmPurpose::Polish { persist_to, .. }, Some(revision)) =
                         (automatic && at > 0, &purpose, revision)
                     {
                         record_auto_reasoning(persist_to, &resolved, saved, revision, step);
@@ -1007,15 +1012,15 @@ fn record_auto_reasoning(
     let Some(settled) = step.auto_step() else {
         return;
     };
-    match persist_to.remember_auto_reasoning_at(
-        &resolved.provider,
-        &resolved.entry_id,
-        resolved.request_model.as_deref(),
-        &resolved.base_url,
+    let request = crate::config::ReasoningRequest {
+        provider: resolved.provider.clone(),
+        entry_id: resolved.entry_id.clone(),
+        request_model: resolved.request_model.clone(),
+        base_url: resolved.base_url.clone(),
         expected,
         revision,
-        settled,
-    ) {
+    };
+    match persist_to.record_reasoning_step(&request, Some(settled)) {
         Ok(true) => crate::log_rec!(
             info,
             "LLM automatic reasoning settled on \"{}\" for {}; recorded",
@@ -2505,9 +2510,9 @@ mod tests {
         }
 
         async fn polish(manager: &ConfigManager) -> PolishOutcome {
-            let config = manager.load_config().unwrap();
+            let snapshot = manager.polish_snapshot().unwrap();
             polish_transcript(
-                &config,
+                &snapshot,
                 &[],
                 Some("prompt-general"),
                 &[],
@@ -2646,6 +2651,97 @@ mod tests {
                 None,
                 "the old request's step must not land on the new entry"
             );
+        }
+
+        #[tokio::test]
+        async fn a_polish_snapshot_from_before_a_remove_and_readd_records_nothing() {
+            let server = MockServer::start().await;
+            on_body(
+                &server,
+                json!({ "enable_thinking": true, "reasoning_effort": "low" }),
+                reply("ok"),
+                1,
+            )
+            .await;
+            let (_data, _resources, manager) = manager_with(&config_yaml(
+                "qwen",
+                &server,
+                with_saved_step(AutoReasoningStep::Low),
+            ));
+            let snapshot = manager.polish_snapshot().unwrap();
+            assert!(snapshot.llm_revision.is_some());
+            let original = manager.load_config().unwrap();
+            let mut removed = original.clone();
+            removed
+                .providers
+                .get_mut("qwen")
+                .unwrap()
+                .llm
+                .as_mut()
+                .unwrap()
+                .models = Some(vec![]);
+            manager
+                .save_config(&serde_norway::to_value(&removed).unwrap())
+                .unwrap();
+            manager
+                .save_config(&serde_norway::to_value(&original).unwrap())
+                .unwrap();
+
+            let outcome = polish_transcript(
+                &snapshot,
+                &[],
+                Some("prompt-general"),
+                &[],
+                &registry(),
+                "hi",
+                &manager,
+            )
+            .await;
+            assert!(matches!(outcome, PolishOutcome::Polished(text) if text == "ok"));
+            assert_eq!(
+                stored_auto_step(&manager),
+                None,
+                "the old snapshot's revision must not write to the new entry"
+            );
+        }
+
+        #[tokio::test]
+        async fn polish_without_an_entry_revision_records_no_step() {
+            let server = MockServer::start().await;
+            on_body(
+                &server,
+                json!({ "enable_thinking": false }),
+                refused("enable_thinking is restricted to True"),
+                1,
+            )
+            .await;
+            on_body(
+                &server,
+                json!({ "enable_thinking": true, "reasoning_effort": "low" }),
+                reply("ok"),
+                1,
+            )
+            .await;
+            let (_data, _resources, manager) = manager_with(&config_yaml("qwen", &server, None));
+            let snapshot = manager.polish_snapshot().unwrap();
+            assert!(snapshot.llm_revision.is_some());
+            let without_revision = PolishSnapshot {
+                config: snapshot.config,
+                llm_revision: None,
+            };
+
+            let outcome = polish_transcript(
+                &without_revision,
+                &[],
+                Some("prompt-general"),
+                &[],
+                &registry(),
+                "hi",
+                &manager,
+            )
+            .await;
+            assert!(matches!(outcome, PolishOutcome::Polished(text) if text == "ok"));
+            assert_eq!(stored_auto_step(&manager), None);
         }
 
         #[tokio::test]

@@ -127,3 +127,17 @@ export interface ModelEntry<P = unknown> {
 
 /** One entry of a provider's LLM model list in config.yaml. */
 export type LlmModelEntry = ModelEntry<LlmModelParams>;
+
+/**
+ * What one reasoning detection request or catalog decision was started for.
+ * Sent back unchanged with its result so the backend writes only to the entry
+ * and endpoint it observed.
+ */
+export interface ReasoningStepContext {
+  /** Normalized base address the request was sent to. */
+  baseUrl: string;
+  /** Stored automatic step seen when the request began. */
+  expected?: AutoReasoningStep;
+  /** Lifecycle token of the saved entry the request was started for. */
+  revision?: number;
+}

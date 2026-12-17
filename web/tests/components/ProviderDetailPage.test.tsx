@@ -63,6 +63,42 @@ const defaults = {
   vad: { ...registry.defaults.vad, threshold: 0.7 },
 } as AsrDefaults;
 
+/** Keys of every model entry in `config`, as the runtime revision map spells them. */
+function modelKeys(config: Rec): string[] {
+  const keys: string[] = [];
+  for (const [providerId, provider] of Object.entries(rec(config.providers))) {
+    for (const capability of ["asr", "llm"]) {
+      const block = rec(rec(provider)[capability]);
+      const entries = Array.isArray(block.models) ? (block.models as Rec[]) : [];
+      for (const entry of entries) {
+        if (typeof entry.id === "string" && entry.id) {
+          keys.push(`${capability}:${providerId}:${entry.id}`);
+        }
+      }
+    }
+  }
+  return keys;
+}
+
+let revisionCounter = 0;
+
+/** Backend-like revisions: existing tokens stay, new entries get a fresh one. */
+function nextRevisions(config: Rec): Record<string, number> {
+  const revisions: Record<string, number> = {};
+  for (const [key, value] of Object.entries(rec(rec(mocks.runtime.modelRevisions)))) {
+    if (typeof value === "number") revisions[key] = value;
+  }
+  for (const key of modelKeys(config)) {
+    if (revisions[key] === undefined) revisionCounter += 1;
+    if (revisions[key] === undefined) revisions[key] = revisionCounter;
+  }
+  return revisions;
+}
+
+function ensureRuntimeRevisions() {
+  mocks.runtime = { ...mocks.runtime, modelRevisions: nextRevisions(mocks.config) };
+}
+
 function detailNode(provider: RegistryProvider, registryModels = models) {
   return (
     <ProviderDetailPage
@@ -118,8 +154,17 @@ beforeEach(() => {
   let queue = Promise.resolve();
   mocks.replace.mockImplementation((build: (current: Rec) => unknown) => {
     const pending = queue.then(async () => {
-      await mocks.save(build(mocks.config));
+      const next = build(mocks.config) as Rec;
+      const revisions = nextRevisions(next);
+      const result = {
+        ok: true,
+        parsedConfig: next,
+        runtime: { modelRevisions: revisions },
+      };
+      await mocks.save(next);
+      mocks.runtime = { ...mocks.runtime, modelRevisions: revisions };
       await mocks.refresh();
+      return result;
     });
     queue = pending.catch(() => {});
     return pending;
@@ -130,6 +175,7 @@ beforeEach(() => {
   mocks.cancelTest.mockReset().mockResolvedValue(undefined);
   mocks.recordStep.mockReset().mockResolvedValue(true);
   mocks.runtime = {};
+  revisionCounter = 0;
 });
 afterEach(cleanup);
 
@@ -226,6 +272,7 @@ function openSavedLlmModel(
       llm: { provider: "deepseek", model_id: "elsewhere" },
     },
   };
+  ensureRuntimeRevisions();
   letSavesApply(view, provider);
   // A provider that only does LLM shows its models without tabs; nothing else
   // would render the models just put into the config.
@@ -260,7 +307,7 @@ function openNewLlmModel(
   name = "New LLM",
   provider: RegistryProvider = bytedance,
 ) {
-  detail(provider);
+  const view = detail(provider);
   if (screen.queryByRole("tab", { name: "大语言" })) {
     fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
   }
@@ -268,7 +315,7 @@ function openNewLlmModel(
   fireEvent.click(screen.getByRole("button", { name: "添加自定义模型" }));
   fireEvent.change(screen.getByRole("textbox", { name: "Model ID" }), { target: { value: id } });
   fireEvent.change(screen.getByRole("textbox", { name: "显示名称" }), { target: { value: name } });
-  return () => within(screen.getByRole("dialog"));
+  return Object.assign(() => within(screen.getByRole("dialog")), { view });
 }
 
 /** Pick `entry` from OpenRouter's model list, which adds it and opens it. */
@@ -1843,6 +1890,129 @@ test("renaming an LLM model keeps a reasoning tier the dialog cannot display", a
       params: { reasoning_effort: "ultra", temperature: 0.2 },
     },
   ]);
+});
+
+test("adding a model binds its detected step to the revision its save returned", async () => {
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "low",
+  });
+  const dialog = openNewLlmModel();
+  fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+  await waitFor(GONE);
+  await waitFor(() => expect(mocks.recordStep).toHaveBeenCalledOnce());
+  expect(mocks.recordStep).toHaveBeenCalledWith(
+    "bytedance",
+    "new-model",
+    null,
+    "low",
+    expect.objectContaining({
+      baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
+      revision: 1,
+    }),
+  );
+});
+
+test("a new model records nothing when its save returns no entry revision", async () => {
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "low",
+  });
+  mocks.replace.mockImplementationOnce(async (build: (current: Rec) => unknown) => {
+    const next = build(mocks.config) as Rec;
+    await mocks.save(next);
+    return { ok: true, parsedConfig: next, runtime: {} };
+  });
+  const dialog = openNewLlmModel();
+  fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+  await waitFor(GONE);
+  expect(mocks.save).toHaveBeenCalledOnce();
+  expect(mocks.recordStep).not.toHaveBeenCalled();
+});
+
+test("a new model's detection is not recorded after the saved address changes", async () => {
+  mocks.config = {
+    ...mocks.config,
+    providers: {
+      ...rec(mocks.config.providers),
+      bytedance: { llm: { credentials: { url: "https://old.example/v1" }, models: [] } },
+    },
+  };
+  const dialog = openNewLlmModel();
+  const running = pendingAnswer<{ output: string; elapsed_ms: number; reasoning_step: string }>();
+  mocks.testModel.mockReturnValueOnce(running.promise);
+  fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+  await waitFor(() => expect(mocks.testModel).toHaveBeenCalledOnce());
+
+  mocks.config = {
+    ...mocks.config,
+    providers: {
+      ...rec(mocks.config.providers),
+      bytedance: { llm: { credentials: { url: "https://new.example/v1" }, models: [] } },
+    },
+  };
+  dialog.view.rerender(detailNode(bytedance));
+  running.answer({ output: "Hello", elapsed_ms: 1000, reasoning_step: "low" });
+  await waitFor(GONE);
+  expect(mocks.save).toHaveBeenCalledOnce();
+  expect(mocks.recordStep).not.toHaveBeenCalled();
+});
+
+test("a detection with no revision for its saved entry records nothing", async () => {
+  mocks.testModel.mockResolvedValue({
+    output: "Hello",
+    elapsed_ms: 1000,
+    reasoning_step: "low",
+  });
+  const view = detail(bytedance);
+  const dialog = openSavedLlmModel(view);
+  mocks.runtime = {};
+  view.rerender(detailNode(bytedance));
+  fireEvent.click(dialog().getByRole("button", { name: "测试" }));
+  expect(await screen.findByText("模型请求成功（本次请求：low）")).toBeInTheDocument();
+  await settleAnswers();
+  expect(mocks.recordStep).not.toHaveBeenCalled();
+});
+
+test("catalog detection and a manual test keep their own request contexts", async () => {
+  mocks.runtime = { modelRevisions: { "llm:openrouter:chosen": 5 } };
+  const view = detail(openrouter);
+  letBackendRecord(view, openrouter);
+  const lookup = pendingAnswer<{ data: unknown }>();
+  mocks.listModels.mockImplementationOnce(() => lookup.promise);
+  const dialog = openSavedLlmModel(view, undefined, openrouter);
+  const request = pendingAnswer<{ output: string; elapsed_ms: number; reasoning_step: string }>();
+  mocks.testModel.mockReturnValueOnce(request.promise);
+  rebind(dialog, "new-model");
+  await waitFor(() => expect(mocks.listModels).toHaveBeenCalledOnce());
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+
+  fireEvent.click(dialog().getByRole("button", { name: "测试" }));
+  await waitFor(() => expect(mocks.testModel).toHaveBeenCalledOnce());
+  // The runtime token moves on while both requests are still in flight. Their
+  // results must carry the revision each request observed, not the newest one.
+  mocks.runtime = { modelRevisions: { "llm:openrouter:chosen": 6 } };
+  view.rerender(detailNode(openrouter));
+  lookup.answer({
+    data: [{ id: "new-model", reasoning: { mandatory: true, supported_efforts: ["low"] } }],
+  });
+  await waitFor(() => expect(mocks.recordStep).toHaveBeenCalledTimes(1));
+  request.answer({ output: "Hello", elapsed_ms: 1000, reasoning_step: "low" });
+  await waitFor(() => expect(mocks.recordStep).toHaveBeenCalledTimes(2));
+
+  for (const call of mocks.recordStep.mock.calls) {
+    expect(call[0]).toBe("openrouter");
+    expect(call[1]).toBe("chosen");
+    expect(call[3]).toBe("low");
+    expect(call[4]).toEqual(
+      expect.objectContaining({
+        baseUrl: "https://openrouter.ai/api/v1",
+        revision: 5,
+      }),
+    );
+  }
 });
 
 test("resetting a saved LLM model clears request model and parameters", async () => {
