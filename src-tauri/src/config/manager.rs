@@ -962,28 +962,37 @@ impl ConfigManager {
         Ok(true)
     }
 
-    /// Refuse to create a config while staged model files wait for one to
-    /// decide their recovery: a saved file in place of the lost one could not
-    /// tell a committed deletion from an interrupted one. Checked before
-    /// anything reaches the disk, so a refused write leaves nothing behind.
-    fn check_config_may_be_created(&self) -> Result<(), AppError> {
-        if self.config_path.exists() {
+    /// Staged model files wait for a real config to decide their recovery.
+    /// While they do, a config that is missing or cannot be read as a whole
+    /// is not replaced: what replaced it could not tell a committed deletion
+    /// from an interrupted one, and a later scan would erase the staged files.
+    /// Decided from the file as just read, before anything reaches the disk,
+    /// so a refused write leaves the original and the staged files as they are.
+    fn check_config_may_be_replaced(&self, on_disk: Option<&str>) -> Result<(), AppError> {
+        // The strict parse recovery trusts, on the content just read: a
+        // usable config ends here without looking any further.
+        let unusable = match on_disk {
+            None => Some(AppErrorCode::ConfigIoRead),
+            Some(content) if Self::parse_disk_config(content).is_ok() => None,
+            Some(_) => Some(AppErrorCode::ConfigInvalid),
+        };
+        let Some(code) = unusable else {
             return Ok(());
-        }
+        };
         let Some(data_dir) = self.config_path.parent() else {
             return Ok(());
         };
         if !crate::model::staged_deletion_waits(data_dir, &bundled_registry(&self.resource_dir)) {
             return Ok(());
         }
-        Err(AppError::new(AppErrorCode::ConfigIoRead)
-            .with_detail("config.yaml is missing while a staged model deletion waits for it"))
+        Err(AppError::new(code)
+            .with_detail("staged model files wait for a readable current config"))
     }
 
     fn write_config(&self, config: &Value) -> Result<(), AppError> {
         check_format_version(config)?;
-        check_on_disk_format(&self.config_path)?;
-        self.check_config_may_be_created()?;
+        let on_disk = check_on_disk_format(&self.config_path)?;
+        self.check_config_may_be_replaced(on_disk.as_deref())?;
         let yaml = serde_norway::to_string(config)
             .map_err(|e| AppError::new(AppErrorCode::ConfigIoWrite).with_detail(e.to_string()))?;
         // Replace the file atomically: write a sibling and rename it over
@@ -1079,15 +1088,17 @@ fn check_format_version(config: &Value) -> Result<(), AppError> {
 }
 
 /// Refuse to write over a file the next launch could not read: an older
-/// format put there while the app was running must be left as it is.
-fn check_on_disk_format(path: &Path) -> Result<(), AppError> {
+/// format put there while the app was running must be left as it is. Returns
+/// what was read, `None` for no file, so a later check need not read it again.
+fn check_on_disk_format(path: &Path) -> Result<Option<String>, AppError> {
     if !path.exists() {
-        return Ok(());
+        return Ok(None);
     }
     let content = fs::read_to_string(path).map_err(|error| invalid(&error.to_string()))?;
     let config: Value =
         serde_norway::from_str(&content).map_err(|error| invalid(&error.to_string()))?;
-    check_format_version(&config)
+    check_format_version(&config)?;
+    Ok(Some(content))
 }
 
 fn invalid(detail: &str) -> AppError {
@@ -4565,6 +4576,70 @@ mod provider_tests {
         let fresh = ConfigManager::new(data.path(), resources.path());
         assert!(config_path.exists());
         assert_eq!(fresh.get_editable_config().unwrap()["config_version"], 2);
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_as_a_whole_is_not_replaced_while_staged_files_wait() {
+        let data = tempfile::tempdir().unwrap();
+        let resources = tempfile::tempdir().unwrap();
+        let config_path = data.path().join("config.yaml");
+        let broken = "config_version: 2\napp: {}\nproviders: broken\n";
+        fs::write(&config_path, broken).unwrap();
+        let staging = write_staged_weight(data.path(), OFFLINE_ASR);
+        let live = crate::model::model_path(data.path(), OFFLINE_ASR);
+
+        let manager = ConfigManager::new(data.path(), resources.path());
+        assert_eq!(manager.reconcile_staged_deletions().len(), 1);
+
+        // What the page sends when a provider is added: the config it loaded
+        // with the unreadable `providers` rebuilt. It would not name the model.
+        let mut added = manager.get_editable_config().unwrap();
+        added["providers"] = serde_norway::to_value(json!({"openrouter": {}})).unwrap();
+        let error = manager
+            .save_config_if_revision(&added, None)
+            .err()
+            .expect("a save over a config that cannot be read as a whole is refused");
+        assert_eq!(error.code, AppErrorCode::ConfigInvalid);
+        // A background writer gets past its own read and meets the same check.
+        let error = manager.remember_polish_prompt("a-prompt").unwrap_err();
+        assert_eq!(error.code, AppErrorCode::ConfigInvalid);
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), broken);
+        assert_staged_weight_is_the_only_copy(&staging, &live);
+
+        // The scan and the next launch still report the recovery to retry.
+        assert_eq!(manager.reconcile_staged_deletions().len(), 1);
+        let restarted = ConfigManager::new(data.path(), resources.path());
+        assert_eq!(restarted.reconcile_staged_deletions().len(), 1);
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), broken);
+        assert_staged_weight_is_the_only_copy(&staging, &live);
+
+        // A real config ends the wait: the scan restores the files, and the
+        // same save built on that config goes through.
+        fs::write(&config_path, to_yaml(&local_offline_config())).unwrap();
+        assert!(restarted.reconcile_staged_deletions().is_empty());
+        assert!(live.join("weights.onnx").exists());
+        let mut added = restarted.get_editable_config().unwrap();
+        added["providers"] = serde_norway::to_value(json!({"openrouter": {}})).unwrap();
+        let outcome = restarted.save_config_if_revision(&added, None).unwrap();
+        assert!(matches!(outcome, SaveConfigOutcome::Saved(_)));
+        assert!(on_disk(data.path()).provider("openrouter").is_some());
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_as_a_whole_can_be_replaced_when_nothing_is_staged() {
+        let data = tempfile::tempdir().unwrap();
+        let resources = tempfile::tempdir().unwrap();
+        fs::write(
+            data.path().join("config.yaml"),
+            "config_version: 2\napp: {}\nproviders: broken\n",
+        )
+        .unwrap();
+        let manager = ConfigManager::new(data.path(), resources.path());
+        let mut added = manager.get_editable_config().unwrap();
+        added["providers"] = serde_norway::to_value(json!({"openrouter": {}})).unwrap();
+        let outcome = manager.save_config_if_revision(&added, None).unwrap();
+        assert!(matches!(outcome, SaveConfigOutcome::Saved(_)));
+        assert!(on_disk(data.path()).provider("openrouter").is_some());
     }
 
     #[test]
