@@ -611,15 +611,15 @@ impl StagedModelDeletion {
     }
 
     /// Move the model's files aside. A leftover staging directory from an
-    /// interrupted attempt is reused; one next to a fresh download is dropped.
+    /// interrupted attempt is reused; one next to a fresh download is refused
+    /// so both copies stay intact until the conflict is resolved.
     pub(crate) fn stage(data_dir: &Path, model_id: &str) -> Result<Self, AppError> {
         let live = models_dir(data_dir).join(model_id);
         let staging = Self::staging_path(data_dir, model_id);
         if live.exists() {
             if staging.exists() {
-                fs::remove_dir_all(&staging).map_err(|error| {
-                    AppError::new(AppErrorCode::ModelDeleteFailed).with_detail(error.to_string())
-                })?;
+                return Err(AppError::new(AppErrorCode::ModelDeleteFailed)
+                    .with_detail("both the model directory and staged deletion exist"));
             }
             fs::create_dir_all(models_dir(data_dir)).map_err(|error| {
                 AppError::new(AppErrorCode::ModelDeleteFailed).with_detail(error.to_string())
@@ -677,7 +677,7 @@ fn recovery_error(error: impl Into<String>) -> AppError {
 /// left untouched and an issue is returned for the next scan to retry.
 pub(crate) fn reconcile_staged_deletions(
     data_dir: &Path,
-    config: &AppConfig,
+    config: Result<&AppConfig, &str>,
     registry: &ModelRegistry,
 ) -> Vec<ModelRecoveryIssue> {
     let base = models_dir(data_dir);
@@ -726,6 +726,25 @@ pub(crate) fn reconcile_staged_deletions(
             });
             continue;
         }
+        let config = match config {
+            Ok(config) if config.config_version == crate::config::CONFIG_VERSION => config,
+            Ok(_) => {
+                issues.push(ModelRecoveryIssue {
+                    model_id: model_id.to_string(),
+                    error: recovery_error("the config is not in the current format"),
+                });
+                continue;
+            }
+            Err(detail) => {
+                issues.push(ModelRecoveryIssue {
+                    model_id: model_id.to_string(),
+                    error: recovery_error(format!(
+                        "cannot reconcile without a readable current config: {detail}"
+                    )),
+                });
+                continue;
+            }
+        };
         let has_entry = config.providers.values().any(|provider| {
             provider
                 .asr

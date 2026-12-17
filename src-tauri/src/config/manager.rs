@@ -158,6 +158,10 @@ pub struct ConfigManager {
     cached_prompts: RwLock<Vec<PromptItem>>,
     /// In-memory lifecycle tokens of model entries, for results that arrive late.
     model_revisions: Mutex<ModelRevisions>,
+    /// Content written from `config.yaml.example` on a fresh start, if any.
+    /// While the file still holds exactly this, it is not a user config and
+    /// cannot decide staged-deletion recovery.
+    seeded_template: Option<String>,
 }
 
 impl ConfigManager {
@@ -179,9 +183,10 @@ impl ConfigManager {
         };
 
         // Ensure config file exists
+        let mut created_from_template = false;
         if !config_path.exists() {
             if let Some(ref example) = config_example_path {
-                let _ = fs::copy(example, &config_path);
+                created_from_template = fs::copy(example, &config_path).is_ok();
             }
         }
 
@@ -230,16 +235,28 @@ impl ConfigManager {
         let config = Self::read_config_from_disk(&config_path);
         let mut revisions = ModelRevisions::default();
         revisions.sync(&config);
-        if config.config_version == CONFIG_VERSION {
-            let registry = bundled_registry(resource_dir);
-            for issue in crate::model::reconcile_staged_deletions(data_dir, &config, &registry) {
-                crate::log_rec!(
-                    warn,
-                    "Staged deletion for model {} needs attention: {}",
-                    issue.model_id,
-                    issue.error.code
-                );
-            }
+        let seeded_template = if created_from_template {
+            fs::read_to_string(&config_path).ok()
+        } else {
+            None
+        };
+        let recovery_config = if seeded_template.is_some() {
+            Err("config.yaml is still the default template".to_string())
+        } else {
+            Self::read_disk_config_strict(&config_path)
+        };
+        let registry = bundled_registry(resource_dir);
+        for issue in crate::model::reconcile_staged_deletions(
+            data_dir,
+            recovery_config.as_ref().map_err(|error| error.as_str()),
+            &registry,
+        ) {
+            crate::log_rec!(
+                warn,
+                "Staged deletion for model {} needs attention: {}",
+                issue.model_id,
+                issue.error.code
+            );
         }
 
         // Load prompts into memory cache (read-only, no default merge).
@@ -262,6 +279,7 @@ impl ConfigManager {
             cached_config: RwLock::new(config),
             cached_prompts: RwLock::new(prompts),
             model_revisions: Mutex::new(revisions),
+            seeded_template,
         }
     }
 
@@ -272,6 +290,32 @@ impl ConfigManager {
             Err(_) => return AppConfig::default(),
         };
         serde_norway::from_str(&content).unwrap_or_default()
+    }
+
+    /// Parse a config that must be a complete current-format document.
+    fn parse_disk_config(content: &str) -> Result<AppConfig, String> {
+        let value: Value =
+            serde_norway::from_str(content).map_err(|error| format!("parse config: {error}"))?;
+        if !value.is_mapping() {
+            return Err("config must be a mapping".to_string());
+        }
+        if value.get("config_version").and_then(Value::as_u64) != Some(u64::from(CONFIG_VERSION)) {
+            return Err("config_version is not the current format".to_string());
+        }
+        let config: AppConfig = serde_norway::from_value(value)
+            .map_err(|error| format!("parse config structure: {error}"))?;
+        if config.config_version != CONFIG_VERSION {
+            return Err("config_version is not the current format".to_string());
+        }
+        Ok(config)
+    }
+
+    /// Read a current-format config from disk, failing on absent, unreadable,
+    /// malformed or structurally invalid files instead of using a fallback.
+    fn read_disk_config_strict(config_path: &Path) -> Result<AppConfig, String> {
+        let content =
+            fs::read_to_string(config_path).map_err(|error| format!("read config: {error}"))?;
+        Self::parse_disk_config(&content)
     }
 
     /// Read prompts from disk into typed items. Read-only — never merges
@@ -536,17 +580,24 @@ impl ConfigManager {
     /// Retry reconciliation of hidden staged deletions on the first model scan.
     pub(crate) fn reconcile_staged_deletions(&self) -> Vec<crate::model::ModelRecoveryIssue> {
         let _guard = self.hotkey_updates.lock().unwrap();
-        let Ok(config) = self.load_config() else {
-            return Vec::new();
-        };
-        if config.config_version != CONFIG_VERSION {
-            return Vec::new();
-        }
         let Some(data_dir) = self.config_path.parent() else {
             return Vec::new();
         };
+        let config = fs::read_to_string(&self.config_path)
+            .map_err(|error| format!("read config: {error}"))
+            .and_then(|content| {
+                if self.seeded_template.as_deref() == Some(content.as_str()) {
+                    Err("config.yaml is still the default template".to_string())
+                } else {
+                    Self::parse_disk_config(&content)
+                }
+            });
         let registry = bundled_registry(&self.resource_dir);
-        crate::model::reconcile_staged_deletions(data_dir, &config, &registry)
+        crate::model::reconcile_staged_deletions(
+            data_dir,
+            config.as_ref().map_err(|error| error.as_str()),
+            &registry,
+        )
     }
 
     /// Delete a downloaded offline ASR model together with its config entry
@@ -3816,5 +3867,204 @@ mod provider_tests {
         for (dir, payload) in &leftovers {
             assert_eq!(fs::read_to_string(dir.join("keep.onnx")).unwrap(), *payload);
         }
+    }
+
+    fn write_staged_weight(data: &Path, model_id: &str) -> PathBuf {
+        let staging = crate::model::StagedModelDeletion::staging_path(data, model_id);
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("weights.onnx"), "recoverable").unwrap();
+        staging
+    }
+
+    #[test]
+    fn startup_and_scan_keep_staged_files_when_the_config_was_seeded_from_the_template() {
+        let data = tempfile::tempdir().unwrap();
+        let resources = tempfile::tempdir().unwrap();
+        fs::write(
+            resources.path().join("config.yaml.example"),
+            include_str!("../../../config.yaml.example"),
+        )
+        .unwrap();
+        let staging = write_staged_weight(data.path(), OFFLINE_ASR);
+        let live = crate::model::model_path(data.path(), OFFLINE_ASR);
+
+        // Missing config: startup copies the template, but that synthesized
+        // file cannot decide that the user committed a deletion.
+        let manager = ConfigManager::new(data.path(), resources.path());
+        assert!(data.path().join("config.yaml").exists());
+        assert_eq!(
+            fs::read_to_string(staging.join("weights.onnx")).unwrap(),
+            "recoverable"
+        );
+        assert!(!live.exists());
+
+        // The first scan reports the unresolved recovery instead of deleting.
+        let issues = manager.reconcile_staged_deletions();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].model_id, OFFLINE_ASR);
+        assert_eq!(issues[0].error.code, AppErrorCode::ModelDeleteFailed);
+        assert_eq!(
+            fs::read_to_string(staging.join("weights.onnx")).unwrap(),
+            "recoverable"
+        );
+
+        // Once a real config names the model, the next scan restores the files.
+        fs::write(manager.config_path(), to_yaml(&local_offline_config())).unwrap();
+        assert!(manager.reconcile_staged_deletions().is_empty());
+        assert!(!staging.exists());
+        assert_eq!(
+            fs::read_to_string(live.join("weights.onnx")).unwrap(),
+            "recoverable"
+        );
+    }
+
+    #[test]
+    fn startup_and_scan_keep_staged_files_when_the_config_is_not_a_valid_current_config() {
+        let cases: &[(&str, &str)] = &[
+            ("corrupt-yaml", "config_version: 2\nproviders: [unterminated\n"),
+            (
+                "wrong-provider-structure",
+                "config_version: 2\napp:\n  theme: dark\nproviders: broken\n",
+            ),
+            (
+                "wrong-app-type-with-model-entry",
+                "config_version: 2\napp: broken\nproviders:\n  local_asr:\n    asr:\n      models:\n        - id: sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8\n",
+            ),
+            ("wrong-version", "config_version: 1\nproviders: {}\n"),
+        ];
+        for (name, yaml) in cases {
+            let data = tempfile::tempdir().unwrap();
+            let resources = tempfile::tempdir().unwrap();
+            fs::write(data.path().join("config.yaml"), yaml).unwrap();
+            let staging = write_staged_weight(data.path(), OFFLINE_ASR);
+            let live = crate::model::model_path(data.path(), OFFLINE_ASR);
+
+            let manager = ConfigManager::new(data.path(), resources.path());
+            assert_eq!(
+                fs::read_to_string(staging.join("weights.onnx")).unwrap(),
+                "recoverable",
+                "{name}: startup changed staged files"
+            );
+            assert!(
+                !live.exists(),
+                "{name}: startup restored without a valid config"
+            );
+            let issues = manager.reconcile_staged_deletions();
+            assert_eq!(
+                issues.len(),
+                1,
+                "{name}: scan did not report the unresolved recovery"
+            );
+            assert_eq!(issues[0].model_id, OFFLINE_ASR, "{name}");
+            assert_eq!(
+                issues[0].error.code,
+                AppErrorCode::ModelDeleteFailed,
+                "{name}"
+            );
+            assert_eq!(
+                fs::read_to_string(staging.join("weights.onnx")).unwrap(),
+                "recoverable",
+                "{name}: scan deleted or moved staged files"
+            );
+
+            // Retry: after the config is fixed, the same scan resolves it.
+            fs::write(manager.config_path(), to_yaml(&local_offline_config())).unwrap();
+            assert!(manager.reconcile_staged_deletions().is_empty(), "{name}");
+            assert_eq!(
+                fs::read_to_string(live.join("weights.onnx")).unwrap(),
+                "recoverable",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_and_scan_keep_staged_files_when_the_config_cannot_be_read() {
+        let data = tempfile::tempdir().unwrap();
+        let resources = tempfile::tempdir().unwrap();
+        let config_path = data.path().join("config.yaml");
+        // A directory where the config file belongs makes reading the file fail.
+        fs::create_dir_all(&config_path).unwrap();
+        let staging = write_staged_weight(data.path(), OFFLINE_ASR);
+        let live = crate::model::model_path(data.path(), OFFLINE_ASR);
+
+        let manager = ConfigManager::new(data.path(), resources.path());
+        assert_eq!(
+            fs::read_to_string(staging.join("weights.onnx")).unwrap(),
+            "recoverable"
+        );
+        let issues = manager.reconcile_staged_deletions();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].error.code, AppErrorCode::ModelDeleteFailed);
+        assert_eq!(
+            fs::read_to_string(staging.join("weights.onnx")).unwrap(),
+            "recoverable"
+        );
+
+        fs::remove_dir_all(&config_path).unwrap();
+        fs::write(&config_path, to_yaml(&local_offline_config())).unwrap();
+        assert!(manager.reconcile_staged_deletions().is_empty());
+        assert_eq!(
+            fs::read_to_string(live.join("weights.onnx")).unwrap(),
+            "recoverable"
+        );
+    }
+
+    #[test]
+    fn scan_does_not_delete_staged_files_from_the_cached_fallback_config() {
+        let data = tempfile::tempdir().unwrap();
+        let resources = tempfile::tempdir().unwrap();
+        fs::write(
+            data.path().join("config.yaml"),
+            "config_version: 2\nproviders: broken\n",
+        )
+        .unwrap();
+        let manager = ConfigManager::new(data.path(), resources.path());
+        // At this point the cache fell back to AppConfig::default(): version 2
+        // with no model entry. The staged directory is created afterwards.
+        let staging = write_staged_weight(data.path(), OFFLINE_ASR);
+        let live = crate::model::model_path(data.path(), OFFLINE_ASR);
+
+        let issues = manager.reconcile_staged_deletions();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].model_id, OFFLINE_ASR);
+        assert_eq!(
+            fs::read_to_string(staging.join("weights.onnx")).unwrap(),
+            "recoverable"
+        );
+        assert!(!live.exists());
+    }
+
+    #[test]
+    fn deleting_an_offline_model_refuses_when_live_and_staging_both_exist() {
+        let (data, _resources, manager) = manager_with(&local_offline_config());
+        let live = crate::model::model_path(data.path(), OFFLINE_ASR);
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("fresh.bin"), "live").unwrap();
+        let staging = crate::model::StagedModelDeletion::staging_path(data.path(), OFFLINE_ASR);
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("old.bin"), "staged").unwrap();
+        let before = fs::read(manager.config_path()).unwrap();
+
+        let error = manager
+            .delete_local_asr_model("local_asr", OFFLINE_ASR)
+            .expect_err("both directories must be preserved");
+        assert_eq!(error.code, AppErrorCode::ModelDeleteFailed);
+        assert_eq!(fs::read_to_string(live.join("fresh.bin")).unwrap(), "live");
+        assert_eq!(
+            fs::read_to_string(staging.join("old.bin")).unwrap(),
+            "staged"
+        );
+        assert_eq!(fs::read(manager.config_path()).unwrap(), before);
+        assert!(manager
+            .load_config()
+            .unwrap()
+            .provider("local_asr")
+            .unwrap()
+            .asr
+            .as_ref()
+            .unwrap()
+            .model(OFFLINE_ASR)
+            .is_some());
     }
 }
