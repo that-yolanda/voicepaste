@@ -277,14 +277,6 @@ pub struct ConfigManager {
     cached_prompts: RwLock<Vec<PromptItem>>,
     /// In-memory lifecycle tokens of model entries, for results that arrive late.
     model_revisions: Mutex<ModelRevisions>,
-    /// Content written from `config.yaml.example` on a fresh start, if any.
-    /// While the file still holds exactly this, it is not a user config and
-    /// cannot decide staged-deletion recovery.
-    seeded_template: Option<String>,
-    /// Persistent hold used while a missing config was not replaced because
-    /// staged model files needed a trustworthy config. It stores the content
-    /// last written by the manager; a different valid file is a user repair.
-    recovery_hold_path: PathBuf,
     /// Incremented after every successful config write, so a whole-config save
     /// can detect that a background write landed after the page loaded.
     config_revision: AtomicU64,
@@ -303,8 +295,6 @@ impl ConfigManager {
         } else {
             None
         };
-        let recovery_hold_path = Self::recovery_hold_path(data_dir);
-        let mut recovery_hold = Self::read_recovery_hold(&recovery_hold_path);
         let registry = bundled_registry(resource_dir);
 
         let prompts_example_path = if builtin_prompts_path.exists() {
@@ -313,23 +303,13 @@ impl ConfigManager {
             None
         };
 
-        // Ensure config file exists, unless staged model files are waiting for
-        // a trustworthy config. In that case do not synthesize a template: it
-        // would look like an empty user config and could erase the staged files
-        // on a later launch or scan.
-        let mut created_from_template = false;
-        if !config_path.exists() && recovery_hold.is_none() {
-            let pending_staged = !crate::model::reconcile_staged_deletions(
-                data_dir,
-                Err("config.yaml is missing"),
-                &registry,
-            )
-            .is_empty();
-            if pending_staged {
-                let _ = fs::write(&recovery_hold_path, "");
-                recovery_hold = Some(String::new());
-            } else if let Some(ref example) = config_example_path {
-                created_from_template = fs::copy(example, &config_path).is_ok();
+        // Ensure config file exists. While staged model files wait for a real
+        // config to decide their recovery, a missing one is not replaced by the
+        // template: a synthesized file could not tell a committed deletion from
+        // an interrupted one, and would erase the staged files on a later scan.
+        if !config_path.exists() && !crate::model::staged_deletion_waits(data_dir, &registry) {
+            if let Some(ref example) = config_example_path {
+                let _ = fs::copy(example, &config_path);
             }
         }
 
@@ -355,26 +335,21 @@ impl ConfigManager {
         // Separate the global wake key from the old raw-input binding once.
         // Legacy hold keys cannot also remain the global toggle wake key. A file
         // of another format is left to `migration` and never rewritten here.
-        // A config under recovery hold is not rewritten automatically either.
-        if recovery_hold.is_none() {
-            if let Ok(text) = fs::read_to_string(&config_path) {
-                if let Ok(mut value) = serde_norway::from_str::<Value>(&text) {
-                    if let Ok(typed) = serde_norway::from_value::<AppConfig>(value.clone()) {
-                        if typed.config_version == CONFIG_VERSION
-                            && typed.app.voice_hotkey.is_none()
-                        {
-                            let key = if typed.app.hotkey_mode == "hold" {
-                                "".to_string()
-                            } else {
-                                typed.app.hotkey.as_str().unwrap_or("").to_string()
-                            };
-                            if !value["app"].is_mapping() {
-                                value["app"] = Value::Mapping(Default::default());
-                            }
-                            value["app"]["voice_hotkey"] = Value::String(key);
-                            if let Ok(yaml) = serde_norway::to_string(&value) {
-                                let _ = fs::write(&config_path, yaml);
-                            }
+        if let Ok(text) = fs::read_to_string(&config_path) {
+            if let Ok(mut value) = serde_norway::from_str::<Value>(&text) {
+                if let Ok(typed) = serde_norway::from_value::<AppConfig>(value.clone()) {
+                    if typed.config_version == CONFIG_VERSION && typed.app.voice_hotkey.is_none() {
+                        let key = if typed.app.hotkey_mode == "hold" {
+                            "".to_string()
+                        } else {
+                            typed.app.hotkey.as_str().unwrap_or("").to_string()
+                        };
+                        if !value["app"].is_mapping() {
+                            value["app"] = Value::Mapping(Default::default());
+                        }
+                        value["app"]["voice_hotkey"] = Value::String(key);
+                        if let Ok(yaml) = serde_norway::to_string(&value) {
+                            let _ = fs::write(&config_path, yaml);
                         }
                     }
                 }
@@ -383,16 +358,7 @@ impl ConfigManager {
         let config = Self::read_config_from_disk(&config_path);
         let mut revisions = ModelRevisions::default();
         revisions.sync(&config);
-        let seeded_template = if created_from_template {
-            fs::read_to_string(&config_path).ok()
-        } else {
-            None
-        };
-        let recovery_config = Self::recovery_config(
-            &config_path,
-            &recovery_hold_path,
-            seeded_template.as_deref(),
-        );
+        let recovery_config = Self::read_disk_config_strict(&config_path);
         let mut credential_revisions = CredentialRevisions::default();
         credential_revisions.sync(&config, &registry);
         for issue in crate::model::reconcile_staged_deletions(
@@ -428,8 +394,6 @@ impl ConfigManager {
             cached_config: RwLock::new(config),
             cached_prompts: RwLock::new(prompts),
             model_revisions: Mutex::new(revisions),
-            seeded_template,
-            recovery_hold_path,
             config_revision: AtomicU64::new(0),
             credential_revisions: Mutex::new(credential_revisions),
         }
@@ -444,38 +408,12 @@ impl ConfigManager {
         serde_norway::from_str(&content).unwrap_or_default()
     }
 
-    fn recovery_hold_path(data_dir: &Path) -> PathBuf {
-        data_dir.join(".config-recovery-hold")
-    }
-
-    fn read_recovery_hold(path: &Path) -> Option<String> {
-        fs::read_to_string(path).ok()
-    }
-
-    /// Read the current config only when it is trustworthy enough to decide
-    /// staged-deletion recovery. While a persistent hold is active, the file
-    /// last written by the manager (or a missing file) is not trusted; a
-    /// different document that parses as a current config is a user repair and
-    /// clears the hold.
-    fn recovery_config(
-        config_path: &Path,
-        hold_path: &Path,
-        seeded_template: Option<&str>,
-    ) -> Result<AppConfig, String> {
-        let content =
-            fs::read_to_string(config_path).map_err(|error| format!("read config: {error}"))?;
-        if let Some(held) = Self::read_recovery_hold(hold_path) {
-            if held == content {
-                return Err("config.yaml is not a trusted configuration yet".to_string());
-            }
-            let config = Self::parse_disk_config(&content)?;
-            let _ = fs::remove_file(hold_path);
-            return Ok(config);
-        }
-        if seeded_template == Some(content.as_str()) {
-            return Err("config.yaml is still the default template".to_string());
-        }
-        Self::parse_disk_config(&content)
+    /// Read a current-format config from disk, failing on absent, unreadable,
+    /// malformed or structurally invalid files instead of using a fallback.
+    fn read_disk_config_strict(config_path: &Path) -> Result<AppConfig, String> {
+        Self::parse_disk_config(
+            &fs::read_to_string(config_path).map_err(|error| format!("read config: {error}"))?,
+        )
     }
 
     /// Parse a config that must be a complete current-format document.
@@ -846,11 +784,7 @@ impl ConfigManager {
         let Some(data_dir) = self.config_path.parent() else {
             return Vec::new();
         };
-        let config = Self::recovery_config(
-            &self.config_path,
-            &self.recovery_hold_path,
-            self.seeded_template.as_deref(),
-        );
+        let config = Self::read_disk_config_strict(&self.config_path);
         let registry = bundled_registry(&self.resource_dir);
         crate::model::reconcile_staged_deletions(
             data_dir,
@@ -1028,25 +962,38 @@ impl ConfigManager {
         Ok(true)
     }
 
+    /// Refuse to create a config while staged model files wait for one to
+    /// decide their recovery: a saved file in place of the lost one could not
+    /// tell a committed deletion from an interrupted one. Checked before
+    /// anything reaches the disk, so a refused write leaves nothing behind.
+    fn check_config_may_be_created(&self) -> Result<(), AppError> {
+        if self.config_path.exists() {
+            return Ok(());
+        }
+        let Some(data_dir) = self.config_path.parent() else {
+            return Ok(());
+        };
+        if !crate::model::staged_deletion_waits(data_dir, &bundled_registry(&self.resource_dir)) {
+            return Ok(());
+        }
+        Err(AppError::new(AppErrorCode::ConfigIoRead)
+            .with_detail("config.yaml is missing while a staged model deletion waits for it"))
+    }
+
     fn write_config(&self, config: &Value) -> Result<(), AppError> {
         check_format_version(config)?;
         check_on_disk_format(&self.config_path)?;
+        self.check_config_may_be_created()?;
         let yaml = serde_norway::to_string(config)
             .map_err(|e| AppError::new(AppErrorCode::ConfigIoWrite).with_detail(e.to_string()))?;
         // Replace the file atomically: write a sibling and rename it over
         // config.yaml, so a crash mid-write cannot leave a truncated config.
         let staging = self.config_path.with_extension("yaml.tmp");
-        fs::write(&staging, &yaml)
+        fs::write(&staging, yaml)
             .map_err(|e| AppError::new(AppErrorCode::ConfigIoWrite).with_detail(e.to_string()))?;
         if let Err(error) = fs::rename(&staging, &self.config_path) {
             let _ = fs::remove_file(&staging);
             return Err(AppError::new(AppErrorCode::ConfigIoWrite).with_detail(error.to_string()));
-        }
-        // Ordinary saves keep a recovery hold active: record the file they
-        // just wrote as still untrusted, so restarting or scanning cannot
-        // mistake it for a repaired config.
-        if self.recovery_hold_path.exists() && fs::write(&self.recovery_hold_path, &yaml).is_err() {
-            crate::log_rec!(warn, "Could not update the config recovery hold");
         }
         // Re-read from disk to populate cache, avoiding JSON→YAML value round-trip
         // deserialization issues that can cause silent fallback to defaults.
@@ -4472,8 +4419,10 @@ mod provider_tests {
         assert!(!live.exists());
     }
 
-    #[test]
-    fn a_theme_save_does_not_unlock_staged_recovery_written_while_config_was_missing() {
+    /// A data directory whose config is missing while the only copy of a
+    /// model's files is staged, with the bundled template available.
+    fn data_with_staged_files_and_template(
+    ) -> (tempfile::TempDir, tempfile::TempDir, PathBuf, PathBuf) {
         let data = tempfile::tempdir().unwrap();
         let resources = tempfile::tempdir().unwrap();
         fs::write(
@@ -4483,28 +4432,10 @@ mod provider_tests {
         .unwrap();
         let staging = write_staged_weight(data.path(), OFFLINE_ASR);
         let live = crate::model::model_path(data.path(), OFFLINE_ASR);
+        (data, resources, staging, live)
+    }
 
-        let manager = ConfigManager::new(data.path(), resources.path());
-        let mut themed = manager.load_config().unwrap();
-        themed.app.theme = "dark".to_string();
-        manager
-            .save_config(&serde_norway::to_value(&themed).unwrap())
-            .unwrap();
-
-        // An ordinary settings save must not turn the synthesized config into
-        // recovery evidence, both in this process and after a restart.
-        let issues = manager.reconcile_staged_deletions();
-        assert_eq!(issues.len(), 1);
-        assert_eq!(issues[0].error.code, AppErrorCode::ModelDeleteFailed);
-        assert_eq!(
-            fs::read_to_string(staging.join("weights.onnx")).unwrap(),
-            "recoverable"
-        );
-
-        let restarted = ConfigManager::new(data.path(), resources.path());
-        let issues = restarted.reconcile_staged_deletions();
-        assert_eq!(issues.len(), 1);
-        assert_eq!(issues[0].error.code, AppErrorCode::ModelDeleteFailed);
+    fn assert_staged_weight_is_the_only_copy(staging: &Path, live: &Path) {
         assert_eq!(
             fs::read_to_string(staging.join("weights.onnx")).unwrap(),
             "recoverable"
@@ -4513,7 +4444,99 @@ mod provider_tests {
     }
 
     #[test]
-    fn a_valid_config_restored_after_a_theme_save_reconciles_staged_files() {
+    fn no_write_replaces_a_missing_config_while_staged_files_wait() {
+        let (data, resources, staging, live) = data_with_staged_files_and_template();
+        let config_path = data.path().join("config.yaml");
+
+        let manager = ConfigManager::new(data.path(), resources.path());
+        assert!(!config_path.exists());
+        let mut themed = manager.load_config().unwrap();
+        themed.app.theme = "dark".to_string();
+        let themed = serde_norway::to_value(&themed).unwrap();
+
+        // The decision comes before anything reaches the disk: a write that
+        // could not have landed is still refused for the real reason.
+        let blocker = data.path().join("config.yaml.tmp");
+        fs::create_dir_all(&blocker).unwrap();
+        let error = manager.save_config(&themed).unwrap_err();
+        assert_eq!(error.code, AppErrorCode::ConfigIoRead);
+        fs::remove_dir(&blocker).unwrap();
+        // Both save entries and a background writer refuse to create a config
+        // in place of the lost one.
+        let error = manager
+            .save_config_if_revision(&themed, None)
+            .err()
+            .expect("a save that would create the config is refused");
+        assert_eq!(error.code, AppErrorCode::ConfigIoRead);
+        let error = manager.remember_polish_prompt("a-prompt").unwrap_err();
+        assert_eq!(error.code, AppErrorCode::ConfigIoRead);
+        assert!(!config_path.exists());
+        assert!(!blocker.exists());
+        assert_staged_weight_is_the_only_copy(&staging, &live);
+
+        // The scan reports a recovery to retry, and the settings data stays
+        // unreadable, so the settings page keeps offering its retry.
+        let issues = manager.reconcile_staged_deletions();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].model_id, OFFLINE_ASR);
+        assert_eq!(issues[0].error.code, AppErrorCode::ModelDeleteFailed);
+        let error = manager
+            .settings_snapshot()
+            .err()
+            .expect("the settings data stays unreadable while the config is missing");
+        assert_eq!(error.code, AppErrorCode::ConfigIoRead);
+
+        // Nothing was left for the next launch to mistake for a real config.
+        let restarted = ConfigManager::new(data.path(), resources.path());
+        assert!(!config_path.exists());
+        let issues = restarted.reconcile_staged_deletions();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].error.code, AppErrorCode::ModelDeleteFailed);
+        assert_staged_weight_is_the_only_copy(&staging, &live);
+
+        // A real config naming the model ends the wait through the normal
+        // entry, and saves work again.
+        fs::write(&config_path, to_yaml(&local_offline_config())).unwrap();
+        assert!(restarted.reconcile_staged_deletions().is_empty());
+        assert!(!staging.exists());
+        assert_eq!(
+            fs::read_to_string(live.join("weights.onnx")).unwrap(),
+            "recoverable"
+        );
+        let mut next = on_disk(data.path());
+        next.app.theme = "dark".to_string();
+        restarted
+            .save_config(&serde_norway::to_value(&next).unwrap())
+            .unwrap();
+        assert_eq!(on_disk(data.path()).app.theme, "dark");
+    }
+
+    #[test]
+    fn a_config_lost_after_startup_is_not_recreated_while_staged_files_wait() {
+        let data = tempfile::tempdir().unwrap();
+        let resources = tempfile::tempdir().unwrap();
+        fs::write(data.path().join("config.yaml"), to_yaml(&config(json!({})))).unwrap();
+        let manager = ConfigManager::new(data.path(), resources.path());
+        let mut next = manager.load_config().unwrap();
+        next.app.theme = "dark".to_string();
+        let next = serde_norway::to_value(&next).unwrap();
+
+        // The wait begins while the app runs: what protects the files is read
+        // from the disk by the write itself, not remembered at startup.
+        fs::remove_file(manager.config_path()).unwrap();
+        let staging = write_staged_weight(data.path(), OFFLINE_ASR);
+        let live = crate::model::model_path(data.path(), OFFLINE_ASR);
+        let error = manager.save_config(&next).unwrap_err();
+        assert_eq!(error.code, AppErrorCode::ConfigIoRead);
+        assert!(!manager.config_path().exists());
+        let issues = manager.reconcile_staged_deletions();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].error.code, AppErrorCode::ModelDeleteFailed);
+        assert_staged_weight_is_the_only_copy(&staging, &live);
+    }
+
+    #[test]
+    fn an_uninspectable_models_directory_keeps_a_missing_config_from_being_created() {
         let data = tempfile::tempdir().unwrap();
         let resources = tempfile::tempdir().unwrap();
         fs::write(
@@ -4521,25 +4544,27 @@ mod provider_tests {
             include_str!("../../../config.yaml.example"),
         )
         .unwrap();
-        let staging = write_staged_weight(data.path(), OFFLINE_ASR);
-        let live = crate::model::model_path(data.path(), OFFLINE_ASR);
+        let config_path = data.path().join("config.yaml");
 
+        // Nothing can say whether files are staged: that is not "none".
+        fs::write(data.path().join("models"), "not a directory").unwrap();
         let manager = ConfigManager::new(data.path(), resources.path());
+        assert!(!config_path.exists());
         let mut themed = manager.load_config().unwrap();
         themed.app.theme = "dark".to_string();
-        manager
+        let error = manager
             .save_config(&serde_norway::to_value(&themed).unwrap())
-            .unwrap();
-        assert_eq!(manager.reconcile_staged_deletions().len(), 1);
+            .unwrap_err();
+        assert_eq!(error.code, AppErrorCode::ConfigIoRead);
+        assert!(!config_path.exists());
 
-        // A real config naming the model replaces the untrusted file.
-        fs::write(manager.config_path(), to_yaml(&local_offline_config())).unwrap();
-        assert!(manager.reconcile_staged_deletions().is_empty());
-        assert!(!staging.exists());
-        assert_eq!(
-            fs::read_to_string(live.join("weights.onnx")).unwrap(),
-            "recoverable"
-        );
+        // Once the models directory can be inspected and holds nothing staged,
+        // the next launch seeds the template for a fresh install as usual.
+        fs::remove_file(data.path().join("models")).unwrap();
+        fs::create_dir(data.path().join("models")).unwrap();
+        let fresh = ConfigManager::new(data.path(), resources.path());
+        assert!(config_path.exists());
+        assert_eq!(fresh.get_editable_config().unwrap()["config_version"], 2);
     }
 
     #[test]
@@ -4551,10 +4576,32 @@ mod provider_tests {
             include_str!("../../../config.yaml.example"),
         )
         .unwrap();
+        // Leftovers recovery does not handle are not a staged model: a shared
+        // base model, an unknown id, and a file where a model's directory
+        // would be.
+        for id in ["silero-vad", "not-a-model"] {
+            let dir = crate::model::StagedModelDeletion::staging_path(data.path(), id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("keep.onnx"), id).unwrap();
+        }
+        fs::write(
+            crate::model::StagedModelDeletion::staging_path(data.path(), OFFLINE_ASR),
+            "not a directory",
+        )
+        .unwrap();
+        let config_path = data.path().join("config.yaml");
+
         let manager = ConfigManager::new(data.path(), resources.path());
-        assert!(data.path().join("config.yaml").exists());
+        assert!(config_path.exists());
         let raw = manager.get_editable_config().unwrap();
         assert_eq!(raw["config_version"], 2);
+        // Nothing waits, so an ordinary save is not held back either.
+        let mut themed = manager.load_config().unwrap();
+        themed.app.theme = "dark".to_string();
+        manager
+            .save_config(&serde_norway::to_value(&themed).unwrap())
+            .unwrap();
+        assert_eq!(on_disk(data.path()).app.theme, "dark");
     }
 
     #[test]

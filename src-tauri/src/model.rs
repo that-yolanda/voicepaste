@@ -669,6 +669,61 @@ fn recovery_error(error: impl Into<String>) -> AppError {
     AppError::new(AppErrorCode::ModelDeleteFailed).with_detail(error)
 }
 
+/// The downloadable offline ASR model a `.deleting-<id>` entry of the models
+/// directory names, when recovery handles that model's files.
+fn staged_deletion_model<'a>(name: &str, registry: &'a ModelRegistry) -> Option<&'a ModelEntry> {
+    let model_id = name.strip_prefix(".deleting-")?;
+    if model_id.is_empty() || model_id.contains(['/', '\\']) || model_id == "." || model_id == ".."
+    {
+        return None;
+    }
+    registry.models.iter().find(|model| {
+        model.id == model_id
+            && model.engine == "sherpa-onnx"
+            && model.category == ModelCategory::Asr
+            && model.model_type == "offline"
+            && model.provider.is_some()
+            && model.is_downloadable()
+    })
+}
+
+/// Whether model files are staged for a deletion only a real config can
+/// confirm or undo. While they are, a missing config is not replaced: a
+/// saved file in its place could not tell a committed deletion from an
+/// interrupted one. The models directory counts as holding such files
+/// whenever it cannot be inspected; only one that is certainly absent holds
+/// none.
+pub(crate) fn staged_deletion_waits(data_dir: &Path, registry: &ModelRegistry) -> bool {
+    let base = models_dir(data_dir);
+    let entries = match fs::read_dir(&base) {
+        Ok(entries) => entries,
+        Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => return true,
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if staged_deletion_model(name, registry).is_none() {
+            continue;
+        }
+        // The same directories recovery acts on: a real one, not a link.
+        match fs::symlink_metadata(entry.path()) {
+            Ok(metadata) => {
+                if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
 /// Reconcile hidden `.deleting-<model>` directories left by an interrupted
 /// offline deletion. Only directories naming a downloadable offline ASR model
 /// are considered. If the config still holds the model entry, the whole staged
@@ -690,27 +745,10 @@ pub(crate) fn reconcile_staged_deletions(
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        let Some(model_id) = name.strip_prefix(".deleting-") else {
+        let Some(model) = staged_deletion_model(name, registry) else {
             continue;
         };
-        if model_id.is_empty()
-            || model_id.contains(['/', '\\'])
-            || model_id == "."
-            || model_id == ".."
-        {
-            continue;
-        }
-        let Some(model) = registry.models.iter().find(|model| {
-            model.id == model_id
-                && model.engine == "sherpa-onnx"
-                && model.category == ModelCategory::Asr
-                && model.model_type == "offline"
-                && model.provider.is_some()
-                && model.is_downloadable()
-        }) else {
-            continue;
-        };
-        let _ = model;
+        let model_id = model.id.as_str();
         let staging = entry.path();
         let Ok(metadata) = fs::symlink_metadata(&staging) else {
             continue;
