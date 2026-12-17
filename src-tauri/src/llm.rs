@@ -1019,6 +1019,8 @@ fn record_auto_reasoning(
         base_url: resolved.base_url.clone(),
         expected,
         revision,
+        from_catalog: false,
+        credential_revision: None,
     };
     match persist_to.record_reasoning_step(&request, Some(settled)) {
         Ok(true) => crate::log_rec!(

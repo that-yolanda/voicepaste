@@ -180,6 +180,11 @@ export function credentialValue(
     : credentialDefault(provider, scope, key);
 }
 
+/** Whether `value` is one opaque integer credential revision token. */
+export function isCredentialRevision(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
 /** One opaque token from the runtime credential source revisions. */
 export function credentialRevision(
   runtime: unknown,

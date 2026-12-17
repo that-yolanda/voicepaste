@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { AsrDefaults } from "@/settings/lib/model";
 import { ProviderDetailPage } from "@/settings/pages/models/ProviderDetailPage";
@@ -14,6 +14,7 @@ const rec = (value: unknown): Rec => (value && typeof value === "object" ? (valu
 const mocks = vi.hoisted(() => ({
   onDisk: {} as Rec,
   revision: 1,
+  llmCredentialRevision: 1,
   getData: vi.fn(),
   save: vi.fn(),
   onWindowFocus: vi.fn(),
@@ -52,13 +53,25 @@ const defaults = {
 } as AsrDefaults;
 
 function runtime() {
+  const modelRevisions: Record<string, number> = {
+    "asr:openrouter:old-model": 1,
+    "asr:openrouter:new-model": 2,
+  };
+  for (const [providerId, provider] of Object.entries(rec(mocks.onDisk.providers))) {
+    const models = rec(rec(provider).llm).models;
+    if (!Array.isArray(models)) continue;
+    models.forEach((entry, index) => {
+      const id = rec(entry).id;
+      if (typeof id === "string" && id) modelRevisions[`llm:${providerId}:${id}`] = 10 + index;
+    });
+  }
   return {
     configRevision: mocks.revision,
-    modelRevisions: {
-      "asr:openrouter:old-model": 1,
-      "asr:openrouter:new-model": 2,
+    modelRevisions,
+    credentialRevisions: {
+      "asr:openrouter": 1,
+      "llm:openrouter": mocks.llmCredentialRevision,
     },
-    credentialRevisions: { "asr:openrouter": 1, "llm:openrouter": 1 },
   };
 }
 
@@ -125,6 +138,7 @@ beforeEach(() => {
     active: { asr: { provider: "openrouter", model_id: "old-model" }, llm: null },
   };
   mocks.revision = 1;
+  mocks.llmCredentialRevision = 1;
   mocks.getData.mockImplementation(async () => ({
     parsedConfig: clone(mocks.onDisk),
     runtime: runtime(),
@@ -230,4 +244,58 @@ test("an explicit new selection survives a stale OpenRouter listing response", a
       active: { asr: { provider: "openrouter", model_id: "new-model" }, llm: null },
     }),
   );
+});
+
+test("a save conflict that changes the OpenRouter key drops the custom catalog step", async () => {
+  mocks.listLlm.mockResolvedValueOnce({
+    data: [{ id: "vendor/model", reasoning: { mandatory: true, supported_efforts: ["low"] } }],
+    source: { url: "https://openrouter.ai/api/v1", credentialRevision: 1 },
+  });
+  render(
+    <SettingsProvider>
+      <Screen />
+    </SettingsProvider>,
+  );
+  await waitFor(() => expect(screen.getByTestId("theme")).toHaveTextContent("light"));
+  fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  await waitFor(() => expect(mocks.listLlm).toHaveBeenCalledOnce());
+  fireEvent.click(screen.getByRole("button", { name: "添加自定义模型" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Model ID" }), {
+    target: { value: "vendor/model" },
+  });
+  fireEvent.change(screen.getByRole("textbox", { name: "显示名称" }), {
+    target: { value: "Vendor Model" },
+  });
+
+  // The backend changes the key at the same address after the catalog lookup
+  // and before this save: the save conflicts and replays on the new config.
+  const openrouterCfg = rec(rec(mocks.onDisk.providers).openrouter);
+  mocks.onDisk = {
+    ...mocks.onDisk,
+    providers: {
+      ...rec(mocks.onDisk.providers),
+      openrouter: {
+        ...openrouterCfg,
+        credentials: { ...rec(openrouterCfg.credentials), api_key: "key-b" },
+      },
+    },
+  };
+  mocks.revision = 2;
+  mocks.llmCredentialRevision = 2;
+
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "添加模型" }));
+  await waitFor(() =>
+    expect(rec(rec(rec(mocks.onDisk.providers).openrouter).llm).models).toEqual([
+      { id: "vendor/model", name: "Vendor Model" },
+    ]),
+  );
+  await waitFor(() =>
+    expect(rec(rec(rec(mocks.onDisk.providers).openrouter).credentials).api_key).toBe("key-b"),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(mocks.recordStep).not.toHaveBeenCalled();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });

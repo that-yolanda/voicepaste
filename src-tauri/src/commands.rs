@@ -937,6 +937,8 @@ pub async fn record_auto_reasoning_step(
     expected: Option<AutoReasoningStep>,
     revision: u64,
     step: Option<AutoReasoningStep>,
+    from_catalog: Option<bool>,
+    credential_revision: Option<u64>,
 ) -> Result<bool, AppError> {
     let request = crate::config::ReasoningRequest {
         provider: provider_id,
@@ -945,6 +947,8 @@ pub async fn record_auto_reasoning_step(
         base_url,
         expected,
         revision,
+        from_catalog: from_catalog.unwrap_or(false),
+        credential_revision,
     };
     state.config_manager.record_reasoning_step(&request, step)
 }

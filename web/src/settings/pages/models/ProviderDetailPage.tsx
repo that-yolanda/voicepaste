@@ -74,6 +74,7 @@ import {
   credentialFields,
   credentialValues,
   customModelId,
+  isCredentialRevision,
   llmModelViews,
   localizedProviderFields,
   type ModelSelection,
@@ -95,9 +96,9 @@ import {
 } from "@/settings/lib/providers";
 import { useSettings } from "@/settings/SettingsProvider";
 import type {
-  AutoReasoningDecision,
   AutoReasoningStep,
   CapabilityKind,
+  CatalogReasoningResult,
   CredentialField,
   LlmModelEntry,
   LlmModelListSource,
@@ -197,7 +198,12 @@ export function ProviderDetailPage({
   const [removeProviderOpen, setRemoveProviderOpen] = useState(false);
   const [remoteModels, setRemoteModels] = useState<RemoteModel[]>([]);
   const [remoteModelsSource, setRemoteModelsSource] = useState<
-    { capability: CapabilityKind; source: CatalogSource } | undefined
+    | {
+        capability: CapabilityKind;
+        source: CatalogSource;
+        credentialRevision?: number;
+      }
+    | undefined
   >(undefined);
   const [fetchingModels, setFetchingModels] = useState(false);
   const modelFetchSequence = useRef(0);
@@ -313,19 +319,26 @@ export function ProviderDetailPage({
   /** The provider's online model list and the source it was requested from. */
   const loadModels = async (
     capability: CapabilityKind,
-  ): Promise<{ models: RemoteModel[]; source: CatalogSource } | undefined> => {
+  ): Promise<
+    { models: RemoteModel[]; source: CatalogSource; credentialRevision?: number } | undefined
+  > => {
     const source = currentSourceFor(capability);
     const result =
       capability === "llm" ? await listLlmModels(provider.id) : await listAsrModels(provider.id);
     if ("selectionCleared" in result && result.selectionCleared) await refresh();
+    let credentialRevision: number | undefined;
     if (capability === "llm") {
       const remoteSource = (result as { source?: LlmModelListSource }).source;
       if (!listingSourceMatches(source, remoteSource)) return undefined;
+      if (typeof remoteSource?.credentialRevision === "number") {
+        credentialRevision = remoteSource.credentialRevision;
+      }
     }
     if (!sameCatalogSource(source, currentSourceFor(capability))) return undefined;
     return {
       models: Array.isArray(result.data) ? result.data.filter((m) => typeof m.id === "string") : [],
       source,
+      ...(capability === "llm" ? { credentialRevision } : {}),
     };
   };
 
@@ -342,7 +355,11 @@ export function ProviderDetailPage({
         return;
       }
       setRemoteModels(loaded.models);
-      setRemoteModelsSource({ capability, source: loaded.source });
+      setRemoteModelsSource({
+        capability,
+        source: loaded.source,
+        credentialRevision: loaded.credentialRevision,
+      });
     } catch (error) {
       if (
         sequence === modelFetchSequence.current &&
@@ -360,17 +377,32 @@ export function ProviderDetailPage({
    * of `requestId`. Only OpenRouter describes reasoning; undefined means a
    * detection request has to answer.
    */
-  const catalogStep = async (requestId: string): Promise<AutoReasoningDecision | undefined> => {
+  const catalogStep = async (requestId: string): Promise<CatalogReasoningResult | undefined> => {
     if (provider.id !== "openrouter") return undefined;
     const source = currentSourceFor("llm");
     const cached =
       remoteModelsSource?.capability === "llm" &&
       sameCatalogSource(remoteModelsSource.source, source)
-        ? remoteModels
-        : [];
-    const list =
-      cached.length > 0 ? cached : (await loadModels("llm").catch(() => undefined))?.models;
-    return catalogAutoStep(list?.find((model) => model.id === requestId)?.reasoning);
+        ? {
+            models: remoteModelsCurrent,
+            credentialRevision: remoteModelsSource.credentialRevision,
+          }
+        : undefined;
+    let list = cached && cached.models.length > 0 ? cached : undefined;
+    if (!list) {
+      const loaded = await loadModels("llm").catch(() => undefined);
+      if (loaded) {
+        list = {
+          models: loaded.models,
+          credentialRevision: loaded.credentialRevision,
+        };
+      }
+    }
+    const decision = catalogAutoStep(
+      list?.models.find((model) => model.id === requestId)?.reasoning,
+    );
+    if (decision === undefined) return undefined;
+    return { step: decision, credentialRevision: list?.credentialRevision };
   };
 
   const removeProvider = async () => {
@@ -422,6 +454,7 @@ export function ProviderDetailPage({
     context: ReasoningStepContext | undefined,
   ) => {
     if (!context?.baseUrl?.trim() || context.revision === undefined) return;
+    if (context.fromCatalog && !isCredentialRevision(context.credentialRevision)) return;
     try {
       await recordAutoReasoningStep(provider.id, entryId, modelId ?? null, step ?? null, context);
       await refresh();
@@ -446,15 +479,21 @@ export function ProviderDetailPage({
     if (revision === undefined) return undefined;
     const savedConfig = asRecord(saved.parsedConfig ?? testConfig.current);
     if (capabilityUrl(savedConfig, provider, "llm") !== context.baseUrl) return undefined;
-    if (source) {
-      const savedSource = catalogSource(
-        savedConfig,
-        provider,
-        "llm",
-        saved.runtime ?? liveRef.current.settings?.runtime,
-      );
-      if (!sameCatalogSource(source, savedSource)) return undefined;
+    const savedSource = catalogSource(
+      savedConfig,
+      provider,
+      "llm",
+      saved.runtime ?? liveRef.current.settings?.runtime,
+    );
+    if (context.fromCatalog) {
+      if (
+        !isCredentialRevision(context.credentialRevision) ||
+        savedSource.credentialRevision !== context.credentialRevision
+      ) {
+        return undefined;
+      }
     }
+    if (source && !sameCatalogSource(source, savedSource)) return undefined;
     return { ...context, revision };
   };
 
@@ -1226,6 +1265,12 @@ export function ProviderDetailPage({
           const catalogContext: ReasoningStepContext = {
             baseUrl: source.url,
             expected: undefined,
+            fromCatalog: true,
+            credentialRevision:
+              remoteModelsSource?.capability === "llm" &&
+              sameCatalogSource(remoteModelsSource.source, source)
+                ? remoteModelsSource.credentialRevision
+                : undefined,
           };
           void save((latest) => withAddedModel(latest, provider.id, "llm", { id, name })).then(
             async (saved) => {

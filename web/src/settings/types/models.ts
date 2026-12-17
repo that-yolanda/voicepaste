@@ -140,6 +140,16 @@ export interface ReasoningStepContext {
   expected?: AutoReasoningStep;
   /** Lifecycle token of the saved entry the request was started for. */
   revision?: number;
+  /** True when the step came from a provider catalog lookup, not a live probe. */
+  fromCatalog?: boolean;
+  /** Opaque credential revision of the catalog lookup that produced the step. */
+  credentialRevision?: number;
+}
+
+/** The step one provider catalog lookup settled on, with its opaque source. */
+export interface CatalogReasoningResult {
+  step: AutoReasoningDecision;
+  credentialRevision?: number;
 }
 
 /** Where an online LLM model list was fetched from, as reported by the backend. */

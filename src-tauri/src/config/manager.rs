@@ -133,6 +133,11 @@ pub(crate) struct ReasoningRequest {
     pub base_url: String,
     pub expected: Option<AutoReasoningStep>,
     pub revision: u64,
+    /// True when the step came from a model catalog lookup rather than a live
+    /// probe. Such a result is bound to the opaque credential revision of the
+    /// lookup.
+    pub from_catalog: bool,
+    pub credential_revision: Option<u64>,
 }
 
 /// The config a polish starts from, with the selected LLM entry's lifecycle
@@ -964,10 +969,28 @@ impl ConfigManager {
         }
         let catalog = bundled_registry(&self.resource_dir);
         let mut raw = self.get_editable_config()?;
-        if llm_base_url(&parse(&raw), &catalog, &request.provider).as_deref()
+        let parsed = parse(&raw);
+        if llm_base_url(&parsed, &catalog, &request.provider).as_deref()
             != Some(request.base_url.as_str())
         {
             return Ok(false);
+        }
+        // A catalog result is valid only for the credential source that produced
+        // it. Sync against the file just read under this same lock so an
+        // external or concurrent key change cannot breathe new identity into an
+        // old lookup; a catalog result without its source is skipped too.
+        if request.from_catalog || request.credential_revision.is_some() {
+            let Some(expected_revision) = request.credential_revision else {
+                return Ok(false);
+            };
+            let Some(config) = parsed.as_ref() else {
+                return Ok(false);
+            };
+            let mut revisions = self.credential_revisions.lock().unwrap();
+            revisions.sync(config, &catalog);
+            if revisions.token(CapabilityKind::Llm, &request.provider) != Some(expected_revision) {
+                return Ok(false);
+            }
         }
         let Some(entry) = llm_entry_mut(&mut raw, &request.provider, &request.entry_id) else {
             return Ok(false);
@@ -1479,6 +1502,8 @@ fn test_reasoning_request(
         revision: manager
             .model_revision(CapabilityKind::Llm, provider, entry_id)
             .unwrap_or(0),
+        from_catalog: false,
+        credential_revision: None,
     }
 }
 
@@ -3772,6 +3797,8 @@ mod provider_tests {
             base_url: base_url.into(),
             expected: None,
             revision: old,
+            from_catalog: false,
+            credential_revision: None,
         };
         // The automatic polish that began for the old entry cannot write its step.
         assert!(!manager
@@ -3803,6 +3830,8 @@ mod provider_tests {
             base_url: base_url.into(),
             expected: None,
             revision: new,
+            from_catalog: false,
+            credential_revision: None,
         };
         // A result for the new entry is recorded under its own token.
         assert!(manager
@@ -4081,6 +4110,112 @@ mod provider_tests {
         save(&manager, &other_setting);
         let unchanged = manager.llm_listing_snapshot(OPENROUTER).unwrap();
         assert_eq!(unchanged.credential_revision(), Some(rekeyed_token));
+    }
+
+    #[test]
+    fn catalog_reasoning_source_cannot_write_after_a_same_url_key_change() {
+        use crate::llm::AutoReasoningStep::{Low, On};
+        let model = "vendor/model";
+        let initial = with_model(
+            with_credentials(
+                config(json!({})),
+                OPENROUTER,
+                CredentialScope::Shared,
+                json!({"api_key": "a-key"}),
+            ),
+            OPENROUTER,
+            CapabilityKind::Llm,
+            model,
+        );
+        let (_data, _resources, manager) = manager_with(&initial);
+        let first = manager.llm_listing_snapshot(OPENROUTER).unwrap();
+        let base_url = first.url().to_string();
+        let token_a = first.credential_revision().unwrap();
+        let revision = manager
+            .model_revision(CapabilityKind::Llm, OPENROUTER, model)
+            .unwrap();
+
+        // Change only the key at the same address.
+        let mut rekeyed = manager.load_config().unwrap();
+        rekeyed
+            .providers
+            .get_mut(OPENROUTER)
+            .unwrap()
+            .credentials
+            .insert("api_key".into(), Value::String("b-key".into()));
+        save(&manager, &rekeyed);
+        let token_b = manager
+            .llm_listing_snapshot(OPENROUTER)
+            .unwrap()
+            .credential_revision()
+            .unwrap();
+        assert_ne!(token_a, token_b);
+
+        let request = |expected: Option<AutoReasoningStep>,
+                       token: Option<u64>,
+                       from_catalog: bool| ReasoningRequest {
+            provider: OPENROUTER.into(),
+            entry_id: model.into(),
+            request_model: None,
+            base_url: base_url.clone(),
+            expected,
+            revision,
+            from_catalog,
+            credential_revision: token,
+        };
+
+        // The old catalog source and a catalog result without its source are
+        // both skipped; nothing reaches the new key's config.
+        assert!(!manager
+            .record_reasoning_step(&request(None, Some(token_a), true), Some(Low))
+            .unwrap());
+        assert!(!manager
+            .record_reasoning_step(&request(None, None, true), Some(Low))
+            .unwrap());
+        assert_eq!(
+            stored_auto_step_of(&manager, OPENROUTER, model),
+            None,
+            "a stale catalog result changed the saved step"
+        );
+
+        // The new source for the same key can still record normally.
+        assert!(manager
+            .record_reasoning_step(&request(None, Some(token_b), true), Some(Low))
+            .unwrap());
+        assert_eq!(stored_auto_step_of(&manager, OPENROUTER, model), Some(Low));
+        let mut themed = manager.load_config().unwrap();
+        themed.app.theme = "dark".into();
+        save(&manager, &themed);
+        let token_after_theme = manager
+            .llm_listing_snapshot(OPENROUTER)
+            .unwrap()
+            .credential_revision()
+            .unwrap();
+        assert_eq!(token_after_theme, token_b);
+        assert!(manager
+            .record_reasoning_step(&request(Some(Low), Some(token_after_theme), true), Some(On))
+            .unwrap());
+        assert_eq!(stored_auto_step_of(&manager, OPENROUTER, model), Some(On));
+
+        // A later change to yet another key rejects the old token again.
+        let mut third = manager.load_config().unwrap();
+        third
+            .providers
+            .get_mut(OPENROUTER)
+            .unwrap()
+            .credentials
+            .insert("api_key".into(), Value::String("c-key".into()));
+        save(&manager, &third);
+        assert!(!manager
+            .record_reasoning_step(&request(Some(On), Some(token_b), true), Some(Low))
+            .unwrap());
+        assert_eq!(stored_auto_step_of(&manager, OPENROUTER, model), Some(On));
+
+        // An unrelated live probe has no catalog source and keeps working.
+        assert!(manager
+            .record_reasoning_step(&request(Some(On), None, false), Some(Low))
+            .unwrap());
+        assert_eq!(stored_auto_step_of(&manager, OPENROUTER, model), Some(Low));
     }
 
     const OFFLINE_ASR: &str = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8";

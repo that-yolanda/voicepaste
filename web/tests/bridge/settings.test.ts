@@ -225,6 +225,30 @@ describe("settings bridge — data methods", () => {
       baseUrl: "https://maas.qianwenaiapi.com/compatible-mode/v1",
       expected: "low",
       revision: 7,
+      fromCatalog: false,
+      credentialRevision: null,
+    });
+  });
+
+  it("recordAutoReasoningStep carries an opaque catalog credential revision", async () => {
+    mockInvoke.mockResolvedValueOnce(true);
+    const sent = await recordAutoReasoningStep("openrouter", "m1", "vendor/m", "low", {
+      baseUrl: "https://openrouter.ai/api/v1",
+      revision: 4,
+      fromCatalog: true,
+      credentialRevision: 12,
+    });
+    expect(sent).toBe(true);
+    expect(invoke).toHaveBeenLastCalledWith("record_auto_reasoning_step", {
+      providerId: "openrouter",
+      entryId: "m1",
+      modelId: "vendor/m",
+      step: "low",
+      baseUrl: "https://openrouter.ai/api/v1",
+      expected: null,
+      revision: 4,
+      fromCatalog: true,
+      credentialRevision: 12,
     });
   });
 
@@ -240,6 +264,21 @@ describe("settings bridge — data methods", () => {
       recordAutoReasoningStep("qwen", "m1", null, "low", {
         baseUrl: " ",
         revision: 3,
+      }),
+    ).resolves.toBe(false);
+    await expect(
+      recordAutoReasoningStep("openrouter", "m1", null, "low", {
+        baseUrl: "https://openrouter.ai/api/v1",
+        revision: 3,
+        fromCatalog: true,
+      }),
+    ).resolves.toBe(false);
+    await expect(
+      recordAutoReasoningStep("openrouter", "m1", null, "low", {
+        baseUrl: "https://openrouter.ai/api/v1",
+        revision: 3,
+        fromCatalog: true,
+        credentialRevision: -1,
       }),
     ).resolves.toBe(false);
     expect(invoke).not.toHaveBeenCalled();

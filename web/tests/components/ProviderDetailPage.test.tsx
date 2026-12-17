@@ -159,7 +159,7 @@ beforeEach(() => {
       const result = {
         ok: true,
         parsedConfig: next,
-        runtime: { modelRevisions: revisions },
+        runtime: { ...rec(mocks.runtime), modelRevisions: revisions },
       };
       await mocks.save(next);
       mocks.runtime = { ...mocks.runtime, modelRevisions: revisions };
@@ -319,8 +319,11 @@ function openNewLlmModel(
 }
 
 /** Pick `entry` from OpenRouter's model list, which adds it and opens it. */
-async function addFromCatalog(entry: { id: string; reasoning?: unknown }) {
-  mocks.listModels.mockResolvedValue({ data: [entry] });
+async function addFromCatalog(
+  entry: { id: string; reasoning?: unknown },
+  source?: { url?: string; credentialRevision?: number },
+) {
+  mocks.listModels.mockResolvedValue({ data: [entry], ...(source ? { source } : {}) });
   if (screen.queryByRole("tab", { name: "大语言" })) {
     fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
   }
@@ -1075,9 +1078,11 @@ test("an existing model's detection ignores the previous address's catalog", asy
   fireEvent.change(url, { target: { value: "https://b.example/v1" } });
   fireEvent.blur(url);
   await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+  mocks.runtime = { ...rec(mocks.runtime), credentialRevisions: { "llm:openrouter": 2 } };
 
   mocks.listModels.mockResolvedValueOnce({
     data: [{ id: "vendor/new", reasoning: { mandatory: false } }],
+    source: { url: "https://b.example/v1", credentialRevision: 2 },
   });
   fireEvent.click(screen.getByRole("button", { name: "配置 chosen" }));
   const dialog = () => within(screen.getByRole("dialog"));
@@ -1725,9 +1730,13 @@ test.each([
   ],
   ["allowed to switch reasoning off", { mandatory: false }, null],
 ])("an OpenRouter model from the list takes its step from the catalog: %s", async (_name, reasoning, recorded) => {
+  mocks.runtime = { credentialRevisions: { "llm:openrouter": 1 } };
   const view = detail(openrouter);
   letBackendRecord(view, openrouter);
-  await addFromCatalog({ id: "vendor/model", reasoning });
+  await addFromCatalog(
+    { id: "vendor/model", reasoning },
+    { url: "https://openrouter.ai/api/v1", credentialRevision: 1 },
+  );
   await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
   expect(rec(rec(rec(mocks.save.mock.calls[0][0].providers).openrouter).llm).models).toEqual([
     { id: "vendor/model", name: "vendor/model" },
@@ -1750,6 +1759,221 @@ test.each([
   await waitFor(() =>
     expect(reasoningField(within(screen.getByRole("dialog")))).toBeInTheDocument(),
   );
+});
+
+test("a custom new model keeps the catalog credential revision through its save", async () => {
+  mocks.config.providers = {
+    openrouter: {
+      credentials: { url: "https://openrouter.ai/api/v1", api_key: "key-a" },
+      llm: { models: [] },
+    },
+  };
+  mocks.runtime = { credentialRevisions: { "llm:openrouter": 1 } };
+  mocks.listModels.mockResolvedValue({
+    data: [{ id: "vendor/model", reasoning: { mandatory: true, supported_efforts: ["low"] } }],
+    source: { url: "https://openrouter.ai/api/v1", credentialRevision: 1 },
+  });
+  const dialog = openNewLlmModel("vendor/model", "Vendor Model", openrouter);
+  letSavesApply(dialog.view, openrouter);
+  fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+  await waitFor(() => expect(mocks.recordStep).toHaveBeenCalledOnce());
+  const context = mocks.recordStep.mock.calls[0][4];
+  expect(context).toEqual(
+    expect.objectContaining({
+      baseUrl: "https://openrouter.ai/api/v1",
+      fromCatalog: true,
+      credentialRevision: 1,
+      revision: expect.any(Number),
+    }),
+  );
+  expect(JSON.stringify(context)).not.toContain("key-a");
+});
+
+test("a custom new model skips a catalog step when the saved key changed", async () => {
+  mocks.config.providers = {
+    openrouter: {
+      credentials: { url: "https://openrouter.ai/api/v1", api_key: "key-a" },
+      llm: { models: [] },
+    },
+  };
+  mocks.runtime = { credentialRevisions: { "llm:openrouter": 1 } };
+  mocks.listModels.mockResolvedValue({
+    data: [{ id: "vendor/model", reasoning: { mandatory: true, supported_efforts: ["low"] } }],
+    source: { url: "https://openrouter.ai/api/v1", credentialRevision: 1 },
+  });
+  mocks.replace.mockImplementationOnce(async (build: (current: Rec) => unknown) => {
+    const next = build(mocks.config) as Rec;
+    const providers = { ...rec(next.providers) };
+    const openrouterCfg = { ...rec(providers.openrouter) };
+    openrouterCfg.credentials = { ...rec(openrouterCfg.credentials), api_key: "key-b" };
+    providers.openrouter = openrouterCfg;
+    const saved = { ...next, providers };
+    mocks.config = saved;
+    mocks.runtime = {
+      ...mocks.runtime,
+      credentialRevisions: { "llm:openrouter": 2 },
+      modelRevisions: nextRevisions(saved),
+    };
+    return { ok: true, parsedConfig: saved, runtime: mocks.runtime };
+  });
+  const dialog = openNewLlmModel("vendor/model", "Vendor Model", openrouter);
+  fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+  await waitFor(() => expect(mocks.replace).toHaveBeenCalledOnce());
+  await settleAnswers();
+  expect(mocks.recordStep).not.toHaveBeenCalled();
+});
+
+test("a catalog lookup without a credential revision does not record a new model's step", async () => {
+  mocks.config.providers = {
+    openrouter: {
+      credentials: { url: "https://openrouter.ai/api/v1", api_key: "key-a" },
+      llm: { models: [] },
+    },
+  };
+  mocks.listModels.mockResolvedValue({
+    data: [{ id: "vendor/model", reasoning: { mandatory: true, supported_efforts: ["low"] } }],
+  });
+  const dialog = openNewLlmModel("vendor/model", "Vendor Model", openrouter);
+  letSavesApply(dialog.view, openrouter);
+  fireEvent.click(dialog().getByRole("button", { name: "添加模型" }));
+  await waitFor(() => expect(mocks.replace).toHaveBeenCalledOnce());
+  await settleAnswers();
+  expect(mocks.recordStep).not.toHaveBeenCalled();
+});
+
+test("a direct catalog add keeps the lookup credential revision", async () => {
+  mocks.config.providers = {
+    openrouter: {
+      credentials: { url: "https://openrouter.ai/api/v1", api_key: "key-a" },
+      llm: { models: [] },
+    },
+  };
+  mocks.runtime = { credentialRevisions: { "llm:openrouter": 1 } };
+  const view = detail(openrouter);
+  letBackendRecord(view, openrouter);
+  await addFromCatalog(
+    { id: "vendor/model", reasoning: { mandatory: true, supported_efforts: ["low"] } },
+    { url: "https://openrouter.ai/api/v1", credentialRevision: 1 },
+  );
+  await waitFor(() => expect(mocks.recordStep).toHaveBeenCalledOnce());
+  const context = mocks.recordStep.mock.calls[0][4];
+  expect(context).toEqual(
+    expect.objectContaining({
+      baseUrl: "https://openrouter.ai/api/v1",
+      fromCatalog: true,
+      credentialRevision: 1,
+    }),
+  );
+  expect(JSON.stringify(context)).not.toContain("key-a");
+});
+
+test("a direct catalog add skips its step when the saved key changed", async () => {
+  mocks.config.providers = {
+    openrouter: {
+      credentials: { url: "https://openrouter.ai/api/v1", api_key: "key-a" },
+      llm: { models: [] },
+    },
+  };
+  mocks.runtime = { credentialRevisions: { "llm:openrouter": 1 } };
+  mocks.replace.mockImplementationOnce(async (build: (current: Rec) => unknown) => {
+    const next = build(mocks.config) as Rec;
+    const providers = { ...rec(next.providers) };
+    const openrouterCfg = { ...rec(providers.openrouter) };
+    openrouterCfg.credentials = { ...rec(openrouterCfg.credentials), api_key: "key-b" };
+    providers.openrouter = openrouterCfg;
+    const saved = { ...next, providers };
+    mocks.config = saved;
+    mocks.runtime = {
+      ...mocks.runtime,
+      credentialRevisions: { "llm:openrouter": 2 },
+      modelRevisions: nextRevisions(saved),
+    };
+    return { ok: true, parsedConfig: saved, runtime: mocks.runtime };
+  });
+  detail(openrouter);
+  await addFromCatalog(
+    { id: "vendor/model", reasoning: { mandatory: true, supported_efforts: ["low"] } },
+    { url: "https://openrouter.ai/api/v1", credentialRevision: 1 },
+  );
+  await waitFor(() => expect(mocks.replace).toHaveBeenCalledOnce());
+  await settleAnswers();
+  expect(mocks.recordStep).not.toHaveBeenCalled();
+});
+
+test("a direct catalog lookup without a credential revision does not record a step", async () => {
+  mocks.config.providers = {
+    openrouter: {
+      credentials: { url: "https://openrouter.ai/api/v1", api_key: "key-a" },
+      llm: { models: [] },
+    },
+  };
+  const view = detail(openrouter);
+  letSavesApply(view, openrouter);
+  await addFromCatalog({
+    id: "vendor/model",
+    reasoning: { mandatory: true, supported_efforts: ["low"] },
+  });
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+  await settleAnswers();
+  expect(mocks.recordStep).not.toHaveBeenCalled();
+});
+
+test("a saved model's catalog detection skips a lookup without a credential revision", async () => {
+  mocks.config.providers = {
+    openrouter: {
+      credentials: { url: "https://openrouter.ai/api/v1", api_key: "key-a" },
+      llm: { models: [{ id: "chosen" }] },
+    },
+  };
+  mocks.runtime = { modelRevisions: { "llm:openrouter:chosen": 5 } };
+  mocks.listModels.mockResolvedValue({
+    data: [{ id: "vendor/model", reasoning: { mandatory: true, supported_efforts: ["low"] } }],
+  });
+  const view = detail(openrouter);
+  letSavesApply(view, openrouter);
+  const dialog = openSavedLlmModel(view, undefined, openrouter);
+  rebind(dialog, "vendor/model");
+  await waitFor(() => expect(mocks.listModels).toHaveBeenCalledOnce());
+  await settleAnswers();
+  expect(mocks.recordStep).not.toHaveBeenCalled();
+});
+
+test("a saved model's catalog detection carries the lookup credential revision", async () => {
+  mocks.config.providers = {
+    openrouter: {
+      credentials: { url: "https://openrouter.ai/api/v1", api_key: "key-a" },
+      llm: { models: [{ id: "chosen" }] },
+    },
+  };
+  mocks.runtime = {
+    modelRevisions: { "llm:openrouter:chosen": 5 },
+    credentialRevisions: { "llm:openrouter": 1 },
+  };
+  mocks.listModels.mockResolvedValue({
+    data: [{ id: "vendor/model", reasoning: { mandatory: true, supported_efforts: ["low"] } }],
+    source: { url: "https://openrouter.ai/api/v1", credentialRevision: 1 },
+  });
+  const view = detail(openrouter);
+  letSavesApply(view, openrouter);
+  const dialog = openSavedLlmModel(view, undefined, openrouter);
+  rebind(dialog, "vendor/model");
+  await waitFor(() => expect(mocks.recordStep).toHaveBeenCalledOnce());
+  expect(mocks.recordStep.mock.calls[0].slice(0, 4)).toEqual([
+    "openrouter",
+    "chosen",
+    "vendor/model",
+    "low",
+  ]);
+  expect(mocks.recordStep.mock.calls[0][4]).toEqual(
+    expect.objectContaining({
+      baseUrl: "https://openrouter.ai/api/v1",
+      fromCatalog: true,
+      credentialRevision: 1,
+      revision: 5,
+    }),
+  );
+  expect(JSON.stringify(mocks.recordStep.mock.calls[0][4])).not.toContain("key-a");
+  expect(mocks.testModel).not.toHaveBeenCalled();
 });
 
 test("an OpenRouter model the catalog says nothing about is detected once it is added", async () => {
@@ -1899,10 +2123,12 @@ test("changing the model ID in automatic mode replaces the recorded step", async
 });
 
 test("clearing the request string looks the model's own id up in the catalog", async () => {
+  mocks.runtime = { credentialRevisions: { "llm:openrouter": 1 } };
   const view = detail(openrouter);
   letSavesApply(view, openrouter);
   mocks.listModels.mockResolvedValue({
     data: [{ id: "chosen", reasoning: { mandatory: true, supported_efforts: ["low"] } }],
+    source: { url: "https://openrouter.ai/api/v1", credentialRevision: 1 },
   });
   const dialog = openSavedLlmModel(view, undefined, openrouter, [
     { id: "chosen", request_model: "vendor/override" },
@@ -2147,10 +2373,16 @@ test("a detection with no revision for its saved entry records nothing", async (
 });
 
 test("catalog detection and a manual test keep their own request contexts", async () => {
-  mocks.runtime = { modelRevisions: { "llm:openrouter:chosen": 5 } };
+  mocks.runtime = {
+    modelRevisions: { "llm:openrouter:chosen": 5 },
+    credentialRevisions: { "llm:openrouter": 1 },
+  };
   const view = detail(openrouter);
   letBackendRecord(view, openrouter);
-  const lookup = pendingAnswer<{ data: unknown }>();
+  const lookup = pendingAnswer<{
+    data: unknown;
+    source?: { url?: string; credentialRevision?: number };
+  }>();
   mocks.listModels.mockImplementationOnce(() => lookup.promise);
   const dialog = openSavedLlmModel(view, undefined, openrouter);
   const request = pendingAnswer<{ output: string; elapsed_ms: number; reasoning_step: string }>();
@@ -2163,10 +2395,14 @@ test("catalog detection and a manual test keep their own request contexts", asyn
   await waitFor(() => expect(mocks.testModel).toHaveBeenCalledOnce());
   // The runtime token moves on while both requests are still in flight. Their
   // results must carry the revision each request observed, not the newest one.
-  mocks.runtime = { modelRevisions: { "llm:openrouter:chosen": 6 } };
+  mocks.runtime = {
+    modelRevisions: { "llm:openrouter:chosen": 6 },
+    credentialRevisions: { "llm:openrouter": 1 },
+  };
   view.rerender(detailNode(openrouter));
   lookup.answer({
     data: [{ id: "new-model", reasoning: { mandatory: true, supported_efforts: ["low"] } }],
+    source: { url: "https://openrouter.ai/api/v1", credentialRevision: 1 },
   });
   await waitFor(() => expect(mocks.recordStep).toHaveBeenCalledTimes(1));
   request.answer({ output: "Hello", elapsed_ms: 1000, reasoning_step: "low" });
@@ -2183,6 +2419,12 @@ test("catalog detection and a manual test keep their own request contexts", asyn
       }),
     );
   }
+  const catalogCall = mocks.recordStep.mock.calls.find((call) => call[4]?.fromCatalog);
+  const probeCall = mocks.recordStep.mock.calls.find((call) => !call[4]?.fromCatalog);
+  expect(catalogCall?.[4]).toEqual(
+    expect.objectContaining({ fromCatalog: true, credentialRevision: 1 }),
+  );
+  expect(probeCall?.[4]?.credentialRevision).toBeUndefined();
 });
 
 test("resetting a saved LLM model clears request model and parameters", async () => {

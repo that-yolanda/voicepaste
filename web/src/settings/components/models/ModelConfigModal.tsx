@@ -36,10 +36,10 @@ import {
   type MergedField,
   resolveFieldMeta,
 } from "@/settings/lib/model";
-import { withReasoningEffort } from "@/settings/lib/providers";
+import { isCredentialRevision, withReasoningEffort } from "@/settings/lib/providers";
 import {
-  type AutoReasoningDecision,
   type AutoReasoningStep,
+  type CatalogReasoningResult,
   isAutoReasoningStep,
   isReasoningEffort,
   type LlmModelEntry,
@@ -364,7 +364,7 @@ interface LlmModelConfigModalProps {
    * request. Resolves to undefined when the catalog says nothing about the
    * model, which leaves the question to a detection request.
    */
-  catalogStep?: (requestId: string) => Promise<AutoReasoningDecision | undefined>;
+  catalogStep?: (requestId: string) => Promise<CatalogReasoningResult | undefined>;
   isNew?: boolean;
   /** A new entry whose request string is already used by another model. */
   duplicate?: boolean;
@@ -490,6 +490,7 @@ export function LlmModelConfigModal({
     // has no reasoning setting at all.
     if (!mounted.current || isNew || !showReasoning || current.params?.reasoning_effort) return;
     if (!context?.baseUrl?.trim() || context.revision === undefined) return;
+    if (context.fromCatalog && !isCredentialRevision(context.credentialRevision)) return;
     await onRecordStep?.(
       current.request_model,
       isAutoReasoningStep(step) ? step : undefined,
@@ -557,7 +558,7 @@ export function LlmModelConfigModal({
     requestId: string,
   ): Promise<{ step?: string; context?: ReasoningStepContext } | undefined> => {
     const deadline = Date.now() + DETECTION_TIMEOUT_MS;
-    const catalogContext = requestContextFor(latest.current.autoReasoningStep);
+    const baseCatalogContext = requestContextFor(latest.current.autoReasoningStep);
     const fromCatalog = await byDeadline(
       catalogStep?.(requestId) ?? Promise.resolve(undefined),
       deadline,
@@ -565,8 +566,15 @@ export function LlmModelConfigModal({
     // The lookup gave the entry time to ask for another model, or the dialog to close.
     if (!detectionIsCurrent(requestId)) return undefined;
     if (fromCatalog) {
-      void recordAutoStep(fromCatalog, catalogContext);
-      return { step: fromCatalog, context: catalogContext };
+      const catalogContext: ReasoningStepContext | undefined = baseCatalogContext
+        ? {
+            ...baseCatalogContext,
+            fromCatalog: true,
+            credentialRevision: fromCatalog.credentialRevision,
+          }
+        : undefined;
+      void recordAutoStep(fromCatalog.step, catalogContext);
+      return { step: fromCatalog.step, context: catalogContext };
     }
     setDetecting(true);
     try {

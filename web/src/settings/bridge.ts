@@ -466,6 +466,16 @@ export async function recordAutoReasoningStep(
   ) {
     return false;
   }
+  const fromCatalog = context.fromCatalog === true;
+  const credentialRevision = context.credentialRevision;
+  if (
+    fromCatalog &&
+    (typeof credentialRevision !== "number" ||
+      !Number.isInteger(credentialRevision) ||
+      credentialRevision < 0)
+  ) {
+    return false;
+  }
   return invoke("record_auto_reasoning_step", {
     providerId,
     entryId,
@@ -474,6 +484,11 @@ export async function recordAutoReasoningStep(
     baseUrl: context.baseUrl,
     expected: context.expected ?? null,
     revision: context.revision,
+    fromCatalog,
+    credentialRevision:
+      typeof credentialRevision === "number" && Number.isInteger(credentialRevision)
+        ? credentialRevision
+        : null,
   });
 }
 
