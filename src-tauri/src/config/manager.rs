@@ -152,6 +152,107 @@ pub(crate) enum SaveConfigOutcome {
 pub(crate) struct SettingsSnapshot {
     pub raw: Value,
     pub config_revision: u64,
+    pub credential_revisions: serde_json::Value,
+}
+
+/// Opaque per-provider credential revisions. They change only when the
+/// effective address or API key of a capability changes, so a listing result
+/// can be tied to the source it was fetched from without exposing the key.
+#[derive(Default)]
+struct CredentialRevisions {
+    next: u64,
+    entries: BTreeMap<(String, String), (String, String, u64)>,
+}
+
+impl CredentialRevisions {
+    fn key(capability: CapabilityKind, provider: &str) -> (String, String) {
+        (
+            capability_name(capability).to_string(),
+            provider.to_string(),
+        )
+    }
+
+    fn sync(&mut self, config: &AppConfig, catalog: &ModelRegistry) {
+        let mut present = BTreeSet::new();
+        for provider in config.providers.keys() {
+            for capability in [CapabilityKind::Asr, CapabilityKind::Llm] {
+                let Ok(credentials) =
+                    super::resolve::credentials(config, catalog, provider, capability)
+                else {
+                    continue;
+                };
+                let key = Self::key(capability, provider);
+                present.insert(key.clone());
+                let url = credentials.url();
+                let api_key = credentials.api_key().to_string();
+                let changed = self
+                    .entries
+                    .get(&key)
+                    .is_none_or(|(stored_url, stored_key, _)| {
+                        *stored_url != url || *stored_key != api_key
+                    });
+                if changed {
+                    self.next += 1;
+                    self.entries.insert(key, (url, api_key, self.next));
+                }
+            }
+        }
+        self.entries.retain(|key, _| present.contains(key));
+    }
+
+    fn token(&self, capability: CapabilityKind, provider: &str) -> Option<u64> {
+        self.entries
+            .get(&Self::key(capability, provider))
+            .map(|(_, _, token)| *token)
+    }
+
+    fn as_json(&self) -> serde_json::Value {
+        let mut tokens = serde_json::Map::new();
+        for ((capability, provider), (_, _, token)) in &self.entries {
+            tokens.insert(format!("{capability}:{provider}"), (*token).into());
+        }
+        serde_json::Value::Object(tokens)
+    }
+}
+
+/// The source of an LLM model-list request, captured under the config lock
+/// with the config snapshot the request will use.
+pub(crate) struct LlmListingSnapshot {
+    config: AppConfig,
+    url: String,
+    config_revision: u64,
+    credential_revision: Option<u64>,
+}
+
+impl LlmListingSnapshot {
+    pub(crate) fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    #[cfg(test)]
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+
+    #[cfg(test)]
+    pub(crate) fn config_revision(&self) -> u64 {
+        self.config_revision
+    }
+
+    #[cfg(test)]
+    pub(crate) fn credential_revision(&self) -> Option<u64> {
+        self.credential_revision
+    }
+
+    /// The source metadata sent to the settings page. The API key is never
+    /// part of it; only the opaque credential revision identifies it.
+    pub(crate) fn source_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "url": self.url,
+            "configRevision": self.config_revision,
+            "credentialRevision": self.credential_revision,
+        })
+    }
 }
 
 /// Handles loading, saving and managing the application configuration.
@@ -178,6 +279,8 @@ pub struct ConfigManager {
     /// Incremented after every successful config write, so a whole-config save
     /// can detect that a background write landed after the page loaded.
     config_revision: AtomicU64,
+    /// Opaque network-source tokens derived from effective credentials.
+    credential_revisions: Mutex<CredentialRevisions>,
 }
 
 impl ConfigManager {
@@ -262,6 +365,8 @@ impl ConfigManager {
             Self::read_disk_config_strict(&config_path)
         };
         let registry = bundled_registry(resource_dir);
+        let mut credential_revisions = CredentialRevisions::default();
+        credential_revisions.sync(&config, &registry);
         for issue in crate::model::reconcile_staged_deletions(
             data_dir,
             recovery_config.as_ref().map_err(|error| error.as_str()),
@@ -297,6 +402,7 @@ impl ConfigManager {
             model_revisions: Mutex::new(revisions),
             seeded_template,
             config_revision: AtomicU64::new(0),
+            credential_revisions: Mutex::new(credential_revisions),
         }
     }
 
@@ -403,14 +509,59 @@ impl ConfigManager {
         let _guard = self.hotkey_updates.lock().unwrap();
         let raw = self.get_editable_config()?;
         let config_revision = self.config_revision();
+        let credential_revisions = match serde_norway::from_value::<AppConfig>(raw.clone()) {
+            Ok(config) => self.credential_revisions_for(&config),
+            Err(_) => self.credential_revisions.lock().unwrap().as_json(),
+        };
         Ok(SettingsSnapshot {
             raw,
             config_revision,
+            credential_revisions,
         })
     }
 
     pub fn config_revision(&self) -> u64 {
         self.config_revision.load(Ordering::SeqCst)
+    }
+
+    fn credential_revisions_for(&self, config: &AppConfig) -> serde_json::Value {
+        let catalog = bundled_registry(&self.resource_dir);
+        let mut revisions = self.credential_revisions.lock().unwrap();
+        revisions.sync(config, &catalog);
+        revisions.as_json()
+    }
+
+    /// The current opaque credential revisions for every provider capability.
+    pub fn credential_revisions(&self) -> serde_json::Value {
+        let config = self.load_config().unwrap_or_default();
+        self.credential_revisions_for(&config)
+    }
+
+    /// Snapshot the config, URL and write/credential revisions for one LLM
+    /// model-list request under the config lock.
+    pub(crate) fn llm_listing_snapshot(
+        &self,
+        provider: &str,
+    ) -> Result<LlmListingSnapshot, AppError> {
+        let _guard = self.hotkey_updates.lock().unwrap();
+        let raw = self.get_editable_config()?;
+        let config: AppConfig =
+            serde_norway::from_value(raw).map_err(|error| invalid(&error.to_string()))?;
+        let catalog = bundled_registry(&self.resource_dir);
+        let credential_revision = {
+            let mut revisions = self.credential_revisions.lock().unwrap();
+            revisions.sync(&config, &catalog);
+            revisions.token(CapabilityKind::Llm, provider)
+        };
+        let url = super::resolve::credentials(&config, &catalog, provider, CapabilityKind::Llm)
+            .map(|credentials| credentials.url())
+            .unwrap_or_default();
+        Ok(LlmListingSnapshot {
+            config,
+            url,
+            config_revision: self.config_revision(),
+            credential_revision,
+        })
     }
 
     /// `save_config` with the config lock already held.
@@ -828,6 +979,11 @@ impl ConfigManager {
         self.config_revision.fetch_add(1, Ordering::SeqCst);
         if let Ok(parsed) = serde_norway::from_value::<AppConfig>(config.clone()) {
             self.model_revisions.lock().unwrap().sync(&parsed);
+            let catalog = bundled_registry(&self.resource_dir);
+            self.credential_revisions
+                .lock()
+                .unwrap()
+                .sync(&parsed, &catalog);
         }
         Ok(())
     }
@@ -3822,6 +3978,57 @@ mod provider_tests {
                 .selection(CapabilityKind::Asr),
             Some(&ModelRef::new(OPENROUTER, "openrouter-vendor-model"))
         );
+    }
+
+    #[test]
+    fn llm_listing_source_revisions_change_with_url_and_key_without_exposing_the_key() {
+        let first = openrouter_selected("https://a.example/v1", "vendor/old");
+        let (_data, _resources, manager) = manager_with(&first);
+        let snapshot = manager.llm_listing_snapshot(OPENROUTER).unwrap();
+        assert_eq!(snapshot.url(), "https://a.example/v1");
+        let token = snapshot.credential_revision().unwrap();
+        let source = snapshot.source_json();
+        assert_eq!(source["url"], "https://a.example/v1");
+        assert_eq!(source["credentialRevision"], token);
+        assert_eq!(source["configRevision"], snapshot.config_revision());
+        assert!(!source.to_string().contains("a-key"));
+        let rendered = manager.credential_revisions().to_string();
+        assert!(rendered.contains("llm:openrouter"));
+        assert!(!rendered.contains("a-key"));
+        assert!(!rendered.contains("https://a.example"));
+
+        let mut moved = manager.load_config().unwrap();
+        moved
+            .providers
+            .get_mut(OPENROUTER)
+            .unwrap()
+            .credentials
+            .insert("url".into(), Value::String("https://b.example/v1".into()));
+        save(&manager, &moved);
+        let moved_snapshot = manager.llm_listing_snapshot(OPENROUTER).unwrap();
+        assert_eq!(moved_snapshot.url(), "https://b.example/v1");
+        let moved_token = moved_snapshot.credential_revision().unwrap();
+        assert_ne!(moved_token, token);
+
+        let mut rekeyed = moved;
+        rekeyed
+            .providers
+            .get_mut(OPENROUTER)
+            .unwrap()
+            .credentials
+            .insert("api_key".into(), Value::String("b-key".into()));
+        save(&manager, &rekeyed);
+        let rekeyed_snapshot = manager.llm_listing_snapshot(OPENROUTER).unwrap();
+        let rekeyed_token = rekeyed_snapshot.credential_revision().unwrap();
+        assert_ne!(rekeyed_token, moved_token);
+        let rendered = manager.credential_revisions().to_string();
+        assert!(!rendered.contains("b-key"));
+
+        let mut other_setting = manager.load_config().unwrap();
+        other_setting.app.theme = "dark".to_string();
+        save(&manager, &other_setting);
+        let unchanged = manager.llm_listing_snapshot(OPENROUTER).unwrap();
+        assert_eq!(unchanged.credential_revision(), Some(rekeyed_token));
     }
 
     const OFFLINE_ASR: &str = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8";

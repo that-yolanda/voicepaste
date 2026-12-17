@@ -477,7 +477,9 @@ export async function recordAutoReasoningStep(
   });
 }
 
-export async function listLlmModels(providerId: string): Promise<{ data: RemoteModel[] }> {
+export async function listLlmModels(
+  providerId: string,
+): Promise<{ data: RemoteModel[]; source?: LlmModelListSource }> {
   return invoke("list_llm_models", { providerId });
 }
 

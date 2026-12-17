@@ -923,6 +923,176 @@ test("Qwen LLM credentials use the LLM URL field and stay independent from ASR",
   expect(saved.audio).toEqual(audioSnapshot);
 });
 
+test("an LLM catalog response from an old address is discarded after the URL changes", async () => {
+  mocks.config.providers = {
+    openrouter: {
+      credentials: { url: "https://a.example/v1", api_key: "key-a" },
+      llm: { models: [] },
+    },
+  };
+  const view = detail(openrouter);
+  letSavesApply(view, openrouter);
+  fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
+  const lookup = pendingAnswer<{ data: unknown }>();
+  mocks.listModels.mockImplementationOnce(() => lookup.promise);
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  await waitFor(() => expect(mocks.listModels).toHaveBeenCalledOnce());
+
+  const url = screen.getByDisplayValue("https://a.example/v1");
+  fireEvent.change(url, { target: { value: "https://b.example/v1" } });
+  fireEvent.blur(url);
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+
+  lookup.answer({
+    data: [{ id: "old/model", reasoning: { mandatory: true, supported_efforts: ["low"] } }],
+  });
+  await settleAnswers();
+  expect(screen.queryByText("old/model")).not.toBeInTheDocument();
+});
+
+test("an LLM catalog response from an old key is discarded after the key changes", async () => {
+  mocks.config.providers = {
+    openrouter: {
+      credentials: { url: "https://a.example/v1", api_key: "key-a" },
+      llm: { models: [] },
+    },
+  };
+  const view = detail(openrouter);
+  letSavesApply(view, openrouter);
+  fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
+  const lookup = pendingAnswer<{ data: unknown }>();
+  mocks.listModels.mockImplementationOnce(() => lookup.promise);
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  await waitFor(() => expect(mocks.listModels).toHaveBeenCalledOnce());
+
+  const key = screen.getByDisplayValue("key-a");
+  fireEvent.change(key, { target: { value: "key-b" } });
+  fireEvent.blur(key);
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+
+  lookup.answer({ data: [{ id: "old/model", reasoning: { mandatory: false } }] });
+  await settleAnswers();
+  expect(screen.queryByText("old/model")).not.toBeInTheDocument();
+});
+
+test("an LLM catalog result whose backend source differs is discarded", async () => {
+  mocks.config.providers = {
+    openrouter: {
+      credentials: { url: "https://a.example/v1", api_key: "key-a" },
+      llm: { models: [] },
+    },
+  };
+  mocks.runtime = { credentialRevisions: { "llm:openrouter": 7 } };
+  const view = detail(openrouter);
+  letSavesApply(view, openrouter);
+  fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
+  mocks.listModels.mockResolvedValueOnce({
+    data: [{ id: "old/model" }],
+    source: { url: "https://b.example/v1", credentialRevision: 7 },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  await waitFor(() => expect(mocks.listModels).toHaveBeenCalledOnce());
+  await settleAnswers();
+  expect(screen.queryByText("old/model")).not.toBeInTheDocument();
+});
+
+test("an old LLM catalog cache is discarded after the URL changes", async () => {
+  mocks.config.providers = {
+    openrouter: {
+      credentials: { url: "https://a.example/v1", api_key: "key-a" },
+      llm: { models: [] },
+    },
+  };
+  const view = detail(openrouter);
+  letSavesApply(view, openrouter);
+  fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
+  mocks.listModels.mockResolvedValueOnce({ data: [{ id: "old/model" }] });
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  await screen.findByText("old/model");
+  fireEvent.click(screen.getByRole("button", { name: "Close modal" }));
+
+  const url = screen.getByDisplayValue("https://a.example/v1");
+  fireEvent.change(url, { target: { value: "https://b.example/v1" } });
+  fireEvent.blur(url);
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+
+  const nextList = pendingAnswer<{ data: unknown }>();
+  mocks.listModels.mockImplementationOnce(() => nextList.promise);
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  await waitFor(() => expect(mocks.listModels).toHaveBeenCalledTimes(2));
+  expect(screen.queryByText("old/model")).not.toBeInTheDocument();
+  nextList.answer({ data: [{ id: "new/model" }] });
+  expect(await screen.findByText("new/model")).toBeInTheDocument();
+});
+
+test("an old LLM catalog cache is discarded after the key changes", async () => {
+  mocks.config.providers = {
+    openrouter: {
+      credentials: { url: "https://a.example/v1", api_key: "key-a" },
+      llm: { models: [] },
+    },
+  };
+  const view = detail(openrouter);
+  letSavesApply(view, openrouter);
+  fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
+  mocks.listModels.mockResolvedValueOnce({ data: [{ id: "old/model" }] });
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  await screen.findByText("old/model");
+  fireEvent.click(screen.getByRole("button", { name: "Close modal" }));
+
+  const key = screen.getByDisplayValue("key-a");
+  fireEvent.change(key, { target: { value: "key-b" } });
+  fireEvent.blur(key);
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+
+  const nextList = pendingAnswer<{ data: unknown }>();
+  mocks.listModels.mockImplementationOnce(() => nextList.promise);
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  await waitFor(() => expect(mocks.listModels).toHaveBeenCalledTimes(2));
+  expect(screen.queryByText("old/model")).not.toBeInTheDocument();
+});
+
+test("an existing model's detection ignores the previous address's catalog", async () => {
+  mocks.config.providers = {
+    openrouter: {
+      credentials: { url: "https://a.example/v1", api_key: "key-a" },
+      llm: { models: [{ id: "chosen", request_model: "vendor/old" }] },
+    },
+  };
+  mocks.config.active = { asr: null, llm: { provider: "openrouter", model_id: "chosen" } };
+  mocks.runtime = { modelRevisions: { "llm:openrouter:chosen": 5 } };
+  const view = detail(openrouter);
+  letSavesApply(view, openrouter);
+  fireEvent.click(screen.getByRole("tab", { name: "大语言" }));
+  mocks.listModels.mockResolvedValueOnce({
+    data: [{ id: "other/model", reasoning: { mandatory: true, supported_efforts: ["low"] } }],
+  });
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  await screen.findByText("other/model");
+  fireEvent.click(screen.getByRole("button", { name: "Close modal" }));
+
+  const url = screen.getByDisplayValue("https://a.example/v1");
+  fireEvent.change(url, { target: { value: "https://b.example/v1" } });
+  fireEvent.blur(url);
+  await waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+
+  mocks.listModels.mockResolvedValueOnce({
+    data: [{ id: "vendor/new", reasoning: { mandatory: false } }],
+  });
+  fireEvent.click(screen.getByRole("button", { name: "配置 chosen" }));
+  const dialog = () => within(screen.getByRole("dialog"));
+  rebind(dialog, "vendor/new");
+  await waitFor(() => expect(mocks.listModels).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(mocks.recordStep).toHaveBeenCalledOnce());
+  expect(mocks.testModel).not.toHaveBeenCalled();
+  expect(mocks.recordStep.mock.calls[0].slice(0, 4)).toEqual([
+    "openrouter",
+    "chosen",
+    "vendor/new",
+    null,
+  ]);
+});
+
 test("Qwen LLM discovers and saves models through the add-model flow", async () => {
   mocks.config.providers = {
     qwen: { credentials: { api_key: "qwen-shared-key" } },

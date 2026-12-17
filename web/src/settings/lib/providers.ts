@@ -165,6 +165,73 @@ export function capabilityUrl(
   return value.trim().replace(/\/+$/, "");
 }
 
+/** One credential value, falling back to the catalog default when blank. */
+export function credentialValue(
+  config: Rec,
+  provider: RegistryProvider,
+  capability: CapabilityKind,
+  key: string,
+): string {
+  const scope = credentialScopeOf(provider, capability, key);
+  if (!scope) return "";
+  const stored = credentialValues(config, provider.id, scope)[key];
+  return typeof stored === "string" && stored.trim() !== ""
+    ? stored
+    : credentialDefault(provider, scope, key);
+}
+
+/** One opaque token from the runtime credential source revisions. */
+export function credentialRevision(
+  runtime: unknown,
+  capability: CapabilityKind,
+  providerId: string,
+): number | undefined {
+  const revisions = asRecord(asRecord(runtime).credentialRevisions);
+  const value = revisions[`${capability}:${providerId}`];
+  return typeof value === "number" ? value : undefined;
+}
+
+function keyFingerprint(value: string): string {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${(hash >>> 0).toString(16)}:${value.length}`;
+}
+
+/** The network source an online model list for `provider` is fetched from. */
+export interface CatalogSource {
+  url: string;
+  keyFingerprint: string;
+  credentialRevision?: number;
+}
+
+export function catalogSource(
+  config: Rec,
+  provider: RegistryProvider,
+  capability: CapabilityKind,
+  runtime: unknown,
+): CatalogSource {
+  return {
+    url: capabilityUrl(config, provider, capability),
+    keyFingerprint: keyFingerprint(credentialValue(config, provider, capability, "api_key")),
+    credentialRevision: credentialRevision(runtime, capability, provider.id),
+  };
+}
+
+export function sameCatalogSource(a: CatalogSource, b: CatalogSource): boolean {
+  if (a.url !== b.url || a.keyFingerprint !== b.keyFingerprint) return false;
+  if (
+    a.credentialRevision !== undefined &&
+    b.credentialRevision !== undefined &&
+    a.credentialRevision !== b.credentialRevision
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** The lifecycle token of one model entry, from the runtime settings data. */
 export function modelRevision(
   runtime: unknown,

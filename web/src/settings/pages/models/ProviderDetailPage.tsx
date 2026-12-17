@@ -12,7 +12,7 @@ import {
   Plus,
   Trash2,
 } from "lucide-react";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { errText } from "@/i18n/errText";
 import {
@@ -65,9 +65,11 @@ import {
   asRecord,
   asrModelViews,
   asrRequestModel,
+  type CatalogSource,
   type CredentialScope,
   capabilityUrl,
   catalogAutoStep,
+  catalogSource,
   credentialDefault,
   credentialFields,
   credentialValues,
@@ -77,6 +79,7 @@ import {
   type ModelSelection,
   modelRevision,
   openRouterAsrModel,
+  sameCatalogSource,
   toModelEntry,
   viewBaseRequestId,
   viewRequestId,
@@ -97,6 +100,7 @@ import type {
   CapabilityKind,
   CredentialField,
   LlmModelEntry,
+  LlmModelListSource,
   ModelEntry,
   ReasoningStepContext,
   RegistryModel,
@@ -128,6 +132,22 @@ interface ProviderDetailPageProps {
   onBack: () => void;
 }
 
+function listingSourceMatches(
+  local: CatalogSource,
+  remote: LlmModelListSource | undefined,
+): boolean {
+  if (!remote) return true;
+  if (typeof remote.url === "string" && remote.url !== local.url) return false;
+  if (
+    typeof remote.credentialRevision === "number" &&
+    local.credentialRevision !== undefined &&
+    remote.credentialRevision !== local.credentialRevision
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function ProviderDetailPage({
   provider,
   models,
@@ -157,6 +177,7 @@ export function ProviderDetailPage({
   const switchTab = (next: CapabilityKind) => {
     setTab(next);
     setRemoteModels([]);
+    setRemoteModelsSource(undefined);
   };
   const [modelModal, setModelModal] = useState<ModelModalState>(null);
   /** The LLM model modal's latest edit, kept until that edit's save settles. */
@@ -175,8 +196,40 @@ export function ProviderDetailPage({
   const [savingModel, setSavingModel] = useState(false);
   const [removeProviderOpen, setRemoveProviderOpen] = useState(false);
   const [remoteModels, setRemoteModels] = useState<RemoteModel[]>([]);
+  const [remoteModelsSource, setRemoteModelsSource] = useState<
+    { capability: CapabilityKind; source: CatalogSource } | undefined
+  >(undefined);
   const [fetchingModels, setFetchingModels] = useState(false);
   const modelFetchSequence = useRef(0);
+
+  const currentSourceFor = (capability: CapabilityKind) =>
+    catalogSource(liveRef.current.config, provider, capability, liveRef.current.settings?.runtime);
+  const sourceKeyFor = (capability: CapabilityKind) => {
+    const source = currentSourceFor(capability);
+    return [capability, source.url, source.keyFingerprint, source.credentialRevision ?? ""].join(
+      "\n",
+    );
+  };
+  const currentSourceKey = sourceKeyFor(tab);
+  // A URL or key change invalidates both cached models and requests still in
+  // flight for the old source.
+  useEffect(() => {
+    if (!currentSourceKey) return;
+    modelFetchSequence.current += 1;
+    setFetchingModels(false);
+    setRemoteModels([]);
+    setRemoteModelsSource(undefined);
+  }, [currentSourceKey]);
+  const remoteModelsCurrent = useMemo(() => {
+    if (!remoteModelsSource) return [];
+    const current = catalogSource(
+      config,
+      provider,
+      remoteModelsSource.capability,
+      settings?.runtime,
+    );
+    return sameCatalogSource(remoteModelsSource.source, current) ? remoteModels : [];
+  }, [config, provider, remoteModels, remoteModelsSource, settings?.runtime]);
 
   /**
    * Save the whole config as `build` makes it from the latest loaded one: a
@@ -257,23 +310,46 @@ export function ProviderDetailPage({
 
   /* ---------- actions ---------- */
 
-  /** The provider's online model list; undefined when it could not be read. */
-  const loadModels = async (capability: CapabilityKind): Promise<RemoteModel[] | undefined> => {
+  /** The provider's online model list and the source it was requested from. */
+  const loadModels = async (
+    capability: CapabilityKind,
+  ): Promise<{ models: RemoteModel[]; source: CatalogSource } | undefined> => {
+    const source = currentSourceFor(capability);
     const result =
       capability === "llm" ? await listLlmModels(provider.id) : await listAsrModels(provider.id);
     if ("selectionCleared" in result && result.selectionCleared) await refresh();
-    return Array.isArray(result.data) ? result.data.filter((m) => typeof m.id === "string") : [];
+    if (capability === "llm") {
+      const remoteSource = (result as { source?: LlmModelListSource }).source;
+      if (!listingSourceMatches(source, remoteSource)) return undefined;
+    }
+    if (!sameCatalogSource(source, currentSourceFor(capability))) return undefined;
+    return {
+      models: Array.isArray(result.data) ? result.data.filter((m) => typeof m.id === "string") : [],
+      source,
+    };
   };
 
   const fetchModels = async (capability: CapabilityKind) => {
     const sequence = ++modelFetchSequence.current;
+    const requestSource = currentSourceFor(capability);
     setFetchingModels(true);
     try {
-      const list = await loadModels(capability);
+      const loaded = await loadModels(capability);
       if (sequence !== modelFetchSequence.current) return;
-      setRemoteModels(list ?? []);
+      if (!loaded || !sameCatalogSource(loaded.source, currentSourceFor(capability))) {
+        setRemoteModels([]);
+        setRemoteModelsSource(undefined);
+        return;
+      }
+      setRemoteModels(loaded.models);
+      setRemoteModelsSource({ capability, source: loaded.source });
     } catch (error) {
-      if (sequence === modelFetchSequence.current) showToast(errText(error), "error");
+      if (
+        sequence === modelFetchSequence.current &&
+        sameCatalogSource(requestSource, currentSourceFor(capability))
+      ) {
+        showToast(errText(error), "error");
+      }
     } finally {
       if (sequence === modelFetchSequence.current) setFetchingModels(false);
     }
@@ -286,8 +362,14 @@ export function ProviderDetailPage({
    */
   const catalogStep = async (requestId: string): Promise<AutoReasoningDecision | undefined> => {
     if (provider.id !== "openrouter") return undefined;
+    const source = currentSourceFor("llm");
+    const cached =
+      remoteModelsSource?.capability === "llm" &&
+      sameCatalogSource(remoteModelsSource.source, source)
+        ? remoteModels
+        : [];
     const list =
-      remoteModels.length > 0 ? remoteModels : await loadModels("llm").catch(() => undefined);
+      cached.length > 0 ? cached : (await loadModels("llm").catch(() => undefined))?.models;
     return catalogAutoStep(list?.find((model) => model.id === requestId)?.reasoning);
   };
 
@@ -357,12 +439,22 @@ export function ProviderDetailPage({
     saved: SaveConfigResult,
     entryId: string,
     context: ReasoningStepContext | undefined,
+    source?: CatalogSource,
   ): ReasoningStepContext | undefined => {
     if (!context?.baseUrl?.trim()) return undefined;
     const revision = modelRevision(saved.runtime, "llm", provider.id, entryId);
     if (revision === undefined) return undefined;
     const savedConfig = asRecord(saved.parsedConfig ?? testConfig.current);
     if (capabilityUrl(savedConfig, provider, "llm") !== context.baseUrl) return undefined;
+    if (source) {
+      const savedSource = catalogSource(
+        savedConfig,
+        provider,
+        "llm",
+        saved.runtime ?? liveRef.current.settings?.runtime,
+      );
+      if (!sameCatalogSource(source, savedSource)) return undefined;
+    }
     return { ...context, revision };
   };
 
@@ -1087,8 +1179,8 @@ export function ProviderDetailPage({
         allowCustom={tab === "llm" || (tab === "asr" && hasAsrCatalog)}
         remoteModels={
           tab === "llm"
-            ? remoteModels.filter((m) => !llmModels.some((v) => viewRequestId(v) === m.id))
-            : remoteModels.filter(
+            ? remoteModelsCurrent.filter((m) => !llmModels.some((v) => viewRequestId(v) === m.id))
+            : remoteModelsCurrent.filter(
                 (m) => !asrViews.some((v) => asrRequestModel(v.model) === m.id.trim()),
               )
         }
@@ -1128,10 +1220,11 @@ export function ProviderDetailPage({
           // The catalog may already say where the automatic reasoning starts.
           const decided =
             provider.id === "openrouter"
-              ? catalogAutoStep(remoteModels.find((model) => model.id === id)?.reasoning)
+              ? catalogAutoStep(remoteModelsCurrent.find((model) => model.id === id)?.reasoning)
               : undefined;
+          const source = currentSourceFor("llm");
           const catalogContext: ReasoningStepContext = {
-            baseUrl: capabilityUrl(testConfig.current, provider, "llm"),
+            baseUrl: source.url,
             expected: undefined,
           };
           void save((latest) => withAddedModel(latest, provider.id, "llm", { id, name })).then(
@@ -1142,7 +1235,7 @@ export function ProviderDetailPage({
                   id,
                   undefined,
                   decided,
-                  addedStepContext(saved, id, catalogContext),
+                  addedStepContext(saved, id, catalogContext, source),
                 );
               }
               setModelModal({ kind: "llm", entryId: id, detect: decided === undefined });

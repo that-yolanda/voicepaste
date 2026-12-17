@@ -40,6 +40,7 @@ import {
   getModelRegistry,
   getStats,
   listAsrModels,
+  listLlmModels,
   loadBuiltinHotwords,
   loadBuiltinPrompts,
   loadHotwords,
@@ -88,6 +89,20 @@ describe("settings bridge — data methods", () => {
       configObject: { app: { hotkey: "F14" } },
       baseRevision: 7,
     });
+  });
+
+  it("listLlmModels returns the model source metadata without a key", async () => {
+    const result = {
+      data: [{ id: "vendor/model", reasoning: { mandatory: false } }],
+      source: {
+        url: "https://openrouter.ai/api/v1",
+        credentialRevision: 4,
+        configRevision: 9,
+      },
+    };
+    mockInvoke.mockResolvedValueOnce(result);
+    await expect(listLlmModels("openrouter")).resolves.toEqual(result);
+    expect(invoke).toHaveBeenCalledWith("list_llm_models", { providerId: "openrouter" });
   });
 
   it("getMicrophoneStatus invokes get_microphone_status", async () => {

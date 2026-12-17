@@ -178,6 +178,7 @@ pub async fn get_settings_data(state: State<'_, AppState>) -> Result<serde_json:
             "hotkeyIssues": crate::hotkey::compile_bindings(&config.app, &state.config_manager.load_prompts()).1,
             "modelRevisions": state.config_manager.model_revisions(),
             "configRevision": snapshot.config_revision,
+            "credentialRevisions": snapshot.credential_revisions,
             "theme": {
                 "preference": theme_preference.clone(),
                 "resolved": resolve_theme(&theme_preference),
@@ -208,6 +209,7 @@ pub async fn save_config_object(
                 "runtime": {
                     "modelRevisions": state.config_manager.model_revisions(),
                     "configRevision": revision,
+                    "credentialRevisions": state.config_manager.credential_revisions(),
                 },
             }));
         }
@@ -293,6 +295,7 @@ pub async fn save_config_object(
             "hotkeyDisplay": hotkey,
             "modelRevisions": state.config_manager.model_revisions(),
             "configRevision": saved_revision,
+            "credentialRevisions": state.config_manager.credential_revisions(),
         },
     }))
 }
@@ -873,12 +876,14 @@ pub async fn list_llm_models(
     state: State<'_, AppState>,
     provider_id: String,
 ) -> Result<serde_json::Value, AppError> {
-    let config = state
-        .config_manager
-        .load_config()
-        .map_err(|_| AppError::new(AppErrorCode::ConfigInvalid))?;
+    let snapshot = state.config_manager.llm_listing_snapshot(&provider_id)?;
     let catalog = model::bundled_registry(&resource_dir(&app)?);
-    crate::llm::list_provider_models(&config, &catalog, &provider_id).await
+    let mut result =
+        crate::llm::list_provider_models(snapshot.config(), &catalog, &provider_id).await?;
+    if let Some(object) = result.as_object_mut() {
+        object.insert("source".to_string(), snapshot.source_json());
+    }
+    Ok(result)
 }
 
 /// List a provider's online ASR model catalog (OpenRouter STT models). The

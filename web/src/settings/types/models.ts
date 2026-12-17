@@ -141,3 +141,10 @@ export interface ReasoningStepContext {
   /** Lifecycle token of the saved entry the request was started for. */
   revision?: number;
 }
+
+/** Where an online LLM model list was fetched from, as reported by the backend. */
+export interface LlmModelListSource {
+  url?: string;
+  credentialRevision?: number | null;
+  configRevision?: number;
+}
