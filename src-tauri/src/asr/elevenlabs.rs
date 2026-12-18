@@ -29,7 +29,7 @@ pub const ELEVENLABS_MODEL_V3_LIVE: &str = "scribe_v3_live";
 /// parameters of the request. [`ElevenLabsRealtimeConfig::settings`] builds it
 /// from the model's resolved settings, whose `model` and `api_key` are the
 /// entry's request model and the provider's key.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ElevenLabsRealtimeConfig {
     pub model: String,
     pub api_key: String,
@@ -44,26 +44,6 @@ pub struct ElevenLabsRealtimeConfig {
     pub secondary_languages: Vec<String>,
     pub enable_keyterms: bool,
     pub transcript_edit: String,
-}
-
-impl Default for ElevenLabsRealtimeConfig {
-    fn default() -> Self {
-        Self {
-            model: ELEVENLABS_MODEL_V2.into(),
-            api_key: String::new(),
-            language: String::new(),
-            filter_background_audio: false,
-            enable_ddc: true,
-            commit_strategy: "vad".into(),
-            vad_silence_threshold_secs: 1.5,
-            vad_threshold: 0.4,
-            min_speech_duration_ms: 100,
-            min_silence_duration_ms: 100,
-            secondary_languages: vec![],
-            enable_keyterms: false,
-            transcript_edit: String::new(),
-        }
-    }
 }
 
 impl ElevenLabsRealtimeConfig {
@@ -869,11 +849,19 @@ mod tests {
 
     use crate::model::CapabilityKind;
 
+    /// The settings of the built-in realtime model as a recording reads them,
+    /// with a test key.
     fn config() -> ElevenLabsRealtimeConfig {
-        ElevenLabsRealtimeConfig {
-            api_key: "test-secret".into(),
-            ..Default::default()
-        }
+        use crate::config::fixtures::{registry, selected, with_credentials};
+        let app = with_credentials(
+            selected("elevenlabs", CapabilityKind::Asr, "elevenlabs-realtime"),
+            "elevenlabs",
+            crate::model::CredentialScope::Asr,
+            json!({"api_key": "test-secret"}),
+        );
+        let catalog = registry();
+        let model = crate::config::resolve_active(&app, &catalog, CapabilityKind::Asr).unwrap();
+        ElevenLabsRealtimeConfig::settings(&model.merged()).unwrap()
     }
 
     fn params(config: &ElevenLabsRealtimeConfig, words: &[String]) -> Vec<(String, String)> {

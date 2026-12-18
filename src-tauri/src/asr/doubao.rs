@@ -20,72 +20,46 @@ use super::{AsrEngine, AsrEvent, AsrSession};
 use crate::config::{default_bits, default_channel, default_format, default_rate, ResolvedModel};
 use crate::errors::{AppError, AppErrorCode};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The settings of a Doubao session. Every value comes from the resolved
+/// model: the catalog's `default_config` under the user's params, then the
+/// provider's credentials. Nothing is defaulted here, so the catalog stays the
+/// one source of defaults.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DoubaoStreamingConfig {
-    #[serde(default = "default_doubao_url")]
     pub url: String,
     /// Which recognition mode the model asks for: "bigmodel_async" (live) or
     /// "bigmodel_nostream" (sentence). Kept apart from the provider's base URL.
-    #[serde(default = "default_recognition_mode")]
     pub recognition_mode: String,
     /// Doubao console auth mode: "legacy" = App ID + Access Token,
     /// "v2" = single API Key (new Volcengine console). Defaults to legacy.
-    #[serde(default = "default_auth_mode")]
     pub auth_mode: String,
-    #[serde(default)]
     pub app_id: String,
-    #[serde(default)]
     pub access_token: String,
-    #[serde(default = "default_doubao_resource_id")]
     pub resource_id: String,
     /// New-console API Key (sent as X-Api-Key). Used only when auth_mode == "v2".
-    #[serde(default)]
     pub api_key: String,
-    #[serde(default = "default_format")]
     pub format: String,
-    #[serde(default = "default_rate")]
     pub rate: u32,
-    #[serde(default = "default_bits")]
     pub bits: u32,
-    #[serde(default = "default_channel")]
     pub channel: u32,
-    #[serde(default = "default_model_name")]
     pub model_name: String,
-    #[serde(default = "default_doubao_model_version")]
     pub model_version: String,
-    #[serde(default = "default_operation")]
     pub operation: String,
-    #[serde(default)]
     pub sequence: u32,
-    #[serde(default)]
     pub language: String,
-    #[serde(default = "default_true")]
     pub enable_ddc: bool,
-    #[serde(default = "default_true")]
     pub enable_itn: bool,
-    #[serde(default)]
     pub enable_nonstream: bool,
-    #[serde(default = "default_true")]
     pub enable_punc: bool,
-    #[serde(default = "default_true")]
     pub show_utterances: bool,
-    #[serde(default = "default_result_type")]
     pub result_type: String,
-    #[serde(default)]
     pub end_window_size: Option<u32>,
-    #[serde(default)]
     pub force_to_speech_time: Option<u32>,
-    #[serde(default = "default_accelerate_score")]
     pub accelerate_score: Option<u32>,
-    #[serde(default)]
     pub vad_segment_duration: Option<u32>,
-    #[serde(default = "default_true_opt")]
     pub enable_accelerate_text: Option<bool>,
-    #[serde(default = "default_ssd_version")]
     pub ssd_version: String,
-    #[serde(default = "default_zh_variant")]
     pub output_zh_variant: String,
-    #[serde(default = "default_empty_corpus")]
     pub corpus: Option<serde_norway::Value>,
 }
 
@@ -169,39 +143,8 @@ fn default_result_type() -> String {
     "full".to_string()
 }
 
-fn default_doubao_url() -> String {
-    "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async".to_string()
-}
-fn default_recognition_mode() -> String {
-    "bigmodel_async".to_string()
-}
-fn default_doubao_resource_id() -> String {
-    "volc.seedasr.sauc.duration".to_string()
-}
-fn default_auth_mode() -> String {
-    "legacy".to_string()
-}
-fn default_doubao_model_version() -> String {
-    "400".to_string()
-}
-fn default_accelerate_score() -> Option<u32> {
-    Some(10)
-}
 fn default_true() -> bool {
     true
-}
-
-fn default_true_opt() -> Option<bool> {
-    Some(true)
-}
-fn default_ssd_version() -> String {
-    "200".to_string()
-}
-fn default_zh_variant() -> String {
-    "off".to_string()
-}
-fn default_empty_corpus() -> Option<serde_norway::Value> {
-    Some(serde_norway::Value::Mapping(serde_norway::Mapping::new()))
 }
 
 impl DoubaoStreamingConfig {
@@ -309,43 +252,6 @@ impl DoubaoStreamingConfig {
                 }
             },
             corpus: self.corpus.clone(),
-        }
-    }
-}
-
-impl Default for DoubaoStreamingConfig {
-    fn default() -> Self {
-        Self {
-            url: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async".to_string(),
-            recognition_mode: "bigmodel_async".to_string(),
-            auth_mode: "legacy".to_string(),
-            app_id: String::new(),
-            access_token: String::new(),
-            resource_id: "volc.seedasr.sauc.duration".to_string(),
-            api_key: String::new(),
-            format: default_format(),
-            rate: default_rate(),
-            bits: default_bits(),
-            channel: default_channel(),
-            model_name: default_model_name(),
-            model_version: "400".to_string(),
-            operation: default_operation(),
-            sequence: 0,
-            language: String::new(),
-            enable_ddc: true,
-            enable_itn: true,
-            enable_nonstream: false,
-            enable_punc: true,
-            show_utterances: true,
-            result_type: default_result_type(),
-            end_window_size: None,
-            force_to_speech_time: None,
-            accelerate_score: Some(10),
-            vad_segment_duration: None,
-            enable_accelerate_text: Some(true),
-            ssd_version: "200".to_string(),
-            output_zh_variant: "off".to_string(),
-            corpus: Some(serde_norway::Value::Mapping(serde_norway::Mapping::new())),
         }
     }
 }
@@ -1929,28 +1835,62 @@ mod tests {
 mod config_tests {
     use super::*;
 
+    /// The built-in model's settings as a recording reads them.
+    fn catalog_config() -> DoubaoStreamingConfig {
+        use crate::config::fixtures::{registry, selected};
+        use crate::model::CapabilityKind;
+        let app = selected("bytedance", CapabilityKind::Asr, "doubao-streaming");
+        let catalog = registry();
+        let model = crate::config::resolve_active(&app, &catalog, CapabilityKind::Asr).unwrap();
+        DoubaoStreamingConfig::settings(&model).unwrap()
+    }
+
     // ── DoubaoStreamingConfig defaults ───────────────────────────────────
 
     #[test]
-    fn doubao_streaming_default_values() {
-        let cfg = DoubaoStreamingConfig::default();
-        assert!(cfg.url.contains("openspeech.bytedance.com"));
-        assert_eq!(cfg.auth_mode, "legacy");
+    fn doubao_streaming_defaults_come_from_the_catalog() {
+        let cfg = catalog_config();
+        assert_eq!(
+            cfg.url,
+            "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
+        );
+        assert_eq!(cfg.recognition_mode, "bigmodel_async");
+        assert_eq!(cfg.auth_mode, "");
+        assert_eq!(cfg.resource_id, "volc.seedasr.sauc.duration");
         assert_eq!(cfg.format, "pcm");
         assert_eq!(cfg.rate, 16000);
         assert_eq!(cfg.bits, 16);
         assert_eq!(cfg.channel, 1);
         assert_eq!(cfg.model_name, "bigmodel");
+        assert_eq!(cfg.model_version, "400");
         assert_eq!(cfg.operation, "submit");
         assert!(cfg.enable_itn);
         assert!(cfg.enable_punc);
+        assert!(cfg.enable_nonstream);
+        assert_eq!(cfg.accelerate_score, Some(10));
+
+        // A user's params still replace the catalog's.
+        use crate::config::fixtures::{registry, selected, with_params};
+        use crate::model::CapabilityKind;
+        let app = with_params(
+            selected("bytedance", CapabilityKind::Asr, "doubao-streaming"),
+            "bytedance",
+            CapabilityKind::Asr,
+            "doubao-streaming",
+            json!({"enable_nonstream": false, "recognition_mode": "bigmodel_nostream"}),
+        );
+        let catalog = registry();
+        let model = crate::config::resolve_active(&app, &catalog, CapabilityKind::Asr).unwrap();
+        let cfg = DoubaoStreamingConfig::settings(&model).unwrap();
+        assert!(!cfg.enable_nonstream);
+        assert!(cfg.url.ends_with("/bigmodel_nostream"));
     }
 
     // ── DoubaoStreamingConfig conversions ────────────────────────────────
 
     #[test]
     fn to_connection_config_maps_fields() {
-        let cfg = DoubaoStreamingConfig::default();
+        let cfg = catalog_config();
         let conn = cfg.to_connection_config();
         assert_eq!(conn.url, cfg.url);
         assert_eq!(conn.auth_mode, cfg.auth_mode);
@@ -1962,7 +1902,7 @@ mod config_tests {
 
     #[test]
     fn to_audio_config_maps_fields() {
-        let cfg = DoubaoStreamingConfig::default();
+        let cfg = catalog_config();
         let audio = cfg.to_audio_config();
         assert_eq!(audio.format, cfg.format);
         assert_eq!(audio.rate, cfg.rate);
@@ -1974,7 +1914,7 @@ mod config_tests {
     fn to_request_config_empty_language_becomes_none() {
         let cfg = DoubaoStreamingConfig {
             language: String::new(),
-            ..Default::default()
+            ..catalog_config()
         };
         let req = cfg.to_request_config();
         assert_eq!(req.language, None);
@@ -1984,7 +1924,7 @@ mod config_tests {
     fn to_request_config_language_preserved() {
         let cfg = DoubaoStreamingConfig {
             language: "zh".to_string(),
-            ..Default::default()
+            ..catalog_config()
         };
         let req = cfg.to_request_config();
         assert_eq!(req.language, Some("zh".to_string()));
@@ -1994,7 +1934,7 @@ mod config_tests {
     fn to_request_config_language_whitespace_becomes_none() {
         let cfg = DoubaoStreamingConfig {
             language: "   ".to_string(),
-            ..Default::default()
+            ..catalog_config()
         };
         let req = cfg.to_request_config();
         assert_eq!(req.language, None);
