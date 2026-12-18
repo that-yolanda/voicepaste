@@ -28,11 +28,16 @@ the last polish prompt), so each successful write bumps an in-memory config
 revision that `get_settings_data` reports as `runtime.configRevision`. The
 settings page sends it back with a whole-config save; when the backend wrote in
 between, the save is refused with `{ok: false, conflict: true}`, and the page
-rereads the file and rebuilds its edit on top of it. Online model lists are
-bound to the source they were fetched from: `runtime.credentialRevisions` holds
-an opaque token per provider capability that changes with its address or key,
-and `list_llm_models` reports the token it used, so a list or a catalog
-reasoning step from an older address or key is dropped.
+rereads the file and rebuilds its edit on top of it.
+
+LLM model lists are bound to the source they were fetched from:
+`runtime.credentialRevisions` holds an opaque token per provider capability
+that changes with its address or key, and `list_llm_models` reports the token
+its request used, so a list or a catalog reasoning step from an older address
+or key is dropped. The OpenRouter ASR listing does not use these tokens: when
+it clears a selection, `list_asr_models` compares the selection, its request
+model, address, key and in-memory lifecycle tokens against a snapshot the
+backend took under the config lock before the request.
 
 ## Default Value Resolution
 
@@ -359,8 +364,9 @@ runs in the settings write queue and does both parts under the config lock:
    pointed at the model.
 3. The staged directory is removed.
 
-When the save fails, the files are moved back and nothing changed. When the
-save succeeded but the cleanup did not, the deletion stands and only the
+When the save fails, the config is left as it was and the files are moved
+back; if that move fails too, the staged directory stays for the next
+recovery below. When the save succeeded but the cleanup did not, the deletion stands and only the
 hidden directory is left: the next startup or model scan removes it once a
 readable format 2 config confirms the entry is gone, or restores it when the
 entry is still there. The scan returns what it could not settle as
