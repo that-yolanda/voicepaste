@@ -16,7 +16,12 @@ import i18next from "i18next";
 import type { FeedbackEnvironment, FeedbackPayload } from "@/settings/lib/feedback";
 import type { HistoryPage } from "@/settings/types/history";
 import type { HotwordData } from "@/settings/types/hotwords";
-import type { AutoReasoningStep, ReasoningStepContext, RemoteModel } from "@/settings/types/models";
+import type {
+  AutoReasoningStep,
+  LlmModelListSource,
+  ReasoningStepContext,
+  RemoteModel,
+} from "@/settings/types/models";
 import type { PromptItem } from "@/settings/types/prompts";
 
 export async function getFeedbackEnvironment(): Promise<FeedbackEnvironment> {
