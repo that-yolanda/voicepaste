@@ -1379,6 +1379,7 @@ fn set_param(entry: &mut Value, key: &str, value: Value) -> Option<()> {
         .insert(key.into(), value);
     Some(())
 }
+/// The address the catalog declares for polishing with Qwen.
 #[cfg(test)]
 const TEST_QWEN_URL: &str = "https://maas.qianwenaiapi.com/compatible-mode/v1";
 
@@ -1794,9 +1795,6 @@ mod reasoning_tests {
     use std::fs;
     use AutoReasoningStep::{Low, On};
 
-    /// The address the catalog declares for polishing with Qwen.
-    const QWEN_DEFAULT_URL: &str = "https://maas.qianwenaiapi.com/compatible-mode/v1";
-
     /// A config manager over a temp dir whose config.yaml holds one Qwen
     /// polishing model, `m1`, with the given parameters.
     fn manager_with_model(
@@ -1963,7 +1961,7 @@ mod reasoning_tests {
         let (data, resources, manager) = manager_with_model(None);
 
         let recorded =
-            test_remember(&manager, "qwen", "m1", None, QWEN_DEFAULT_URL, None, Low).unwrap();
+            test_remember(&manager, "qwen", "m1", None, TEST_QWEN_URL, None, Low).unwrap();
 
         assert!(recorded);
         assert_eq!(stored_params(&manager).auto_reasoning_effort, Some(Low));
@@ -1981,14 +1979,14 @@ mod reasoning_tests {
     fn recording_is_skipped_when_the_entry_cannot_be_found() {
         let (data, _resources, manager) = manager_with_model(None);
 
-        for (provider, entry) in [
-            ("qwen", "removed-model"),
-            ("not-a-provider", "m1"),
-            ("../qwen", "m1"),
+        for (provider, entry, model) in [
+            ("qwen", "removed-model", None),
+            ("qwen", "m1", Some("another-request-string")),
+            ("not-a-provider", "m1", None),
+            ("../qwen", "m1", None),
         ] {
             assert!(
-                !test_remember(&manager, provider, entry, None, QWEN_DEFAULT_URL, None, Low)
-                    .unwrap()
+                !test_remember(&manager, provider, entry, model, TEST_QWEN_URL, None, Low).unwrap()
             );
         }
         assert_eq!(stored_params(&manager).auto_reasoning_effort, None);
@@ -2004,7 +2002,7 @@ mod reasoning_tests {
         }));
 
         let recorded =
-            test_remember(&manager, "qwen", "m1", None, QWEN_DEFAULT_URL, None, Low).unwrap();
+            test_remember(&manager, "qwen", "m1", None, TEST_QWEN_URL, None, Low).unwrap();
 
         assert!(!recorded);
         assert_eq!(
@@ -2020,7 +2018,7 @@ mod reasoning_tests {
     fn recording_is_skipped_when_the_stored_step_changed_meanwhile() {
         // A request began seeing no stored step; meanwhile another one settled on "low".
         let (data, _resources, manager) = manager_with_model(None);
-        test_remember(&manager, "qwen", "m1", None, QWEN_DEFAULT_URL, None, Low).unwrap();
+        test_remember(&manager, "qwen", "m1", None, TEST_QWEN_URL, None, Low).unwrap();
 
         // The first request must not overwrite that newer result...
         assert!(!test_remember(
@@ -2028,7 +2026,7 @@ mod reasoning_tests {
             "qwen",
             "m1",
             None,
-            QWEN_DEFAULT_URL,
+            TEST_QWEN_URL,
             None,
             AutoReasoningStep::Default
         )
@@ -2040,7 +2038,7 @@ mod reasoning_tests {
             "qwen",
             "m1",
             None,
-            QWEN_DEFAULT_URL,
+            TEST_QWEN_URL,
             Some(Low),
             AutoReasoningStep::Default
         )
@@ -2072,7 +2070,7 @@ mod reasoning_tests {
             .save_config(&serde_norway::to_value(config).unwrap())
             .unwrap();
 
-        assert!(!test_remember(&manager, "qwen", "m1", None, QWEN_DEFAULT_URL, None, Low).unwrap());
+        assert!(!test_remember(&manager, "qwen", "m1", None, TEST_QWEN_URL, None, Low).unwrap());
         assert_eq!(params_on_disk(&data).auto_reasoning_effort, None);
 
         // A request that began for the model the entry asks for now is recorded.
@@ -2081,7 +2079,7 @@ mod reasoning_tests {
             "qwen",
             "m1",
             Some("other-model"),
-            QWEN_DEFAULT_URL,
+            TEST_QWEN_URL,
             None,
             Low
         )
@@ -2109,7 +2107,7 @@ mod reasoning_tests {
             .unwrap();
 
         // Found at the default endpoint, which is no longer where the provider is called.
-        assert!(!test_remember(&manager, "qwen", "m1", None, QWEN_DEFAULT_URL, None, Low).unwrap());
+        assert!(!test_remember(&manager, "qwen", "m1", None, TEST_QWEN_URL, None, Low).unwrap());
         // The URL is compared as the request spells it, without its trailing slash.
         assert!(test_remember(
             &manager,
@@ -2172,7 +2170,7 @@ mod reasoning_tests {
 
     #[test]
     fn a_blank_url_and_the_spelled_out_default_are_the_same_endpoint() {
-        let on_disk = config_with("{auto_reasoning_effort: default}", QWEN_DEFAULT_URL);
+        let on_disk = config_with("{auto_reasoning_effort: default}", TEST_QWEN_URL);
         let mut incoming = config_with("{}", "");
 
         preserve_auto_reasoning(&mut incoming, &on_disk, &fixtures::registry());
@@ -2268,7 +2266,7 @@ mod reasoning_tests {
     #[test]
     fn saving_settings_through_the_manager_keeps_the_recorded_step() {
         let (data, _resources, manager) = manager_with_model(None);
-        test_remember(&manager, "qwen", "m1", None, QWEN_DEFAULT_URL, None, Low).unwrap();
+        test_remember(&manager, "qwen", "m1", None, TEST_QWEN_URL, None, Low).unwrap();
         // The UI rebuilds the model list from what it displays: the tier and the
         // other parameters, not the backend's field.
         let mut config = manager.load_config().unwrap();
@@ -2291,7 +2289,7 @@ mod reasoning_tests {
     #[test]
     fn saving_a_manually_picked_tier_clears_the_recorded_step() {
         let (data, _resources, manager) = manager_with_model(None);
-        test_remember(&manager, "qwen", "m1", None, QWEN_DEFAULT_URL, None, Low).unwrap();
+        test_remember(&manager, "qwen", "m1", None, TEST_QWEN_URL, None, Low).unwrap();
         let mut config = manager.load_config().unwrap();
         set_params(&mut config, serde_json::json!({"reasoning_effort": "none"}));
 
@@ -2328,34 +2326,6 @@ mod reasoning_tests {
     }
 
     #[test]
-    fn a_detection_leaves_a_manual_tier_to_its_user() {
-        // The user's tier is sent as picked; no detected step is kept beside it.
-        let chosen = LlmModelParams {
-            reasoning_effort: Some(High),
-            ..Default::default()
-        };
-        let (data, _resources, manager) = manager_with_model(Some(chosen.clone()));
-
-        assert!(!test_detect(&manager, "qwen", "m1", None, Some(Low)).unwrap());
-        assert_eq!(params_on_disk(&data), chosen);
-    }
-
-    #[test]
-    fn a_detection_records_nothing_for_a_model_that_is_no_longer_there() {
-        let (_data, _resources, manager) = manager_with_model(None);
-
-        for (provider, entry, model) in [
-            ("qwen", "removed-model", None),
-            ("qwen", "m1", Some("another-request-string")),
-            ("not-a-provider", "m1", None),
-            ("../qwen", "m1", None),
-        ] {
-            assert!(!test_detect(&manager, provider, entry, model, Some(Low)).unwrap());
-        }
-        assert_eq!(stored_params(&manager).auto_reasoning_effort, None);
-    }
-
-    #[test]
     fn a_result_of_a_removed_model_does_not_bring_it_back() {
         // A detection begins, the page removes the model and saves, and the
         // detection ends afterwards.
@@ -2368,7 +2338,7 @@ mod reasoning_tests {
             .unwrap();
 
         assert!(!test_detect(&manager, "qwen", "m1", None, Some(Low)).unwrap());
-        assert!(!test_remember(&manager, "qwen", "m1", None, QWEN_DEFAULT_URL, None, Low).unwrap());
+        assert!(!test_remember(&manager, "qwen", "m1", None, TEST_QWEN_URL, None, Low).unwrap());
         let restarted = ConfigManager::new(data.path(), resources.path());
         let after = restarted.load_config().unwrap();
         assert!(after.providers.is_empty());

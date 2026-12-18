@@ -978,33 +978,59 @@ mod tests {
         }
     }
 
+    /// Where OpenRouter (key and address shared), Qwen (key shared, an
+    /// address per capability) and Volcengine (nothing shared) store each
+    /// credential.
     #[test]
-    fn openrouter_shares_one_key_and_one_address() {
+    fn providers_declare_where_each_credential_is_stored() {
         let registry: ModelRegistry = serde_json::from_str(EMBEDDED_REGISTRY).unwrap();
-        let openrouter = provider(&registry, "openrouter");
-        assert_eq!(keys(&openrouter.credentials.shared), ["url", "api_key"]);
-        assert!(openrouter.credentials.asr.is_empty());
-        assert!(openrouter.credentials.llm.is_empty());
-        for capability in [CapabilityKind::Asr, CapabilityKind::Llm] {
-            assert_eq!(
-                openrouter.scope_of(capability, "api_key"),
-                Some(CredentialScope::Shared)
-            );
-            assert_eq!(
-                openrouter.scope_of(capability, "url"),
-                Some(CredentialScope::Shared)
-            );
+        type Keys = &'static [&'static str];
+        let cases: [(&str, Keys, Keys, Keys); 3] = [
+            ("openrouter", &["url", "api_key"], &[], &[]),
+            ("qwen", &["api_key"], &["url"], &["url"]),
+            (
+                "bytedance",
+                &[],
+                &["url", "api_key", "app_id", "access_token", "auth_mode"],
+                &["url", "api_key"],
+            ),
+        ];
+        for (id, shared, asr, llm) in cases {
+            let owner = provider(&registry, id);
+            assert_eq!(keys(&owner.credentials.shared), shared, "{id}");
+            assert_eq!(keys(&owner.credentials.asr), asr, "{id}");
+            assert_eq!(keys(&owner.credentials.llm), llm, "{id}");
+            // A shared key serves both capabilities; a capability's own key, and
+            // a name both capabilities declare, belong to that capability alone.
+            for capability in [CapabilityKind::Asr, CapabilityKind::Llm] {
+                let own = if capability == CapabilityKind::Asr {
+                    asr
+                } else {
+                    llm
+                };
+                for key in shared {
+                    assert_eq!(
+                        owner.scope_of(capability, key),
+                        Some(CredentialScope::Shared)
+                    );
+                }
+                for key in own {
+                    assert_eq!(
+                        owner.scope_of(capability, key),
+                        Some(CredentialScope::from(capability)),
+                        "{id}: {key}"
+                    );
+                }
+            }
         }
+        // A key no scope declares is no credential.
+        let openrouter = provider(&registry, "openrouter");
         assert_eq!(openrouter.scope_of(CapabilityKind::Llm, "language"), None);
-    }
-
-    #[test]
-    fn qwen_shares_its_key_but_keeps_an_address_per_capability() {
-        let registry: ModelRegistry = serde_json::from_str(EMBEDDED_REGISTRY).unwrap();
+        let volcengine = provider(&registry, "bytedance");
+        assert!(volcengine.is_credential("auth_mode"));
+        assert!(!volcengine.is_credential("resource_id"));
+        // Qwen's two addresses default to different endpoints.
         let qwen = provider(&registry, "qwen");
-        assert_eq!(keys(&qwen.credentials.shared), ["api_key"]);
-        assert_eq!(keys(&qwen.credentials.asr), ["url"]);
-        assert_eq!(keys(&qwen.credentials.llm), ["url"]);
         let default = |scope: CredentialScope| {
             qwen.spec(scope).fields[0]
                 .default
@@ -1013,39 +1039,6 @@ mod tests {
         };
         assert!(default(CredentialScope::Asr).starts_with("wss://"));
         assert!(default(CredentialScope::Llm).starts_with("https://"));
-        assert_ne!(default(CredentialScope::Asr), default(CredentialScope::Llm));
-        assert_eq!(
-            qwen.scope_of(CapabilityKind::Asr, "api_key"),
-            Some(CredentialScope::Shared)
-        );
-        assert_eq!(
-            qwen.scope_of(CapabilityKind::Llm, "url"),
-            Some(CredentialScope::Llm)
-        );
-    }
-
-    #[test]
-    fn volcengine_keeps_each_capability_to_its_own_key_and_address() {
-        let registry: ModelRegistry = serde_json::from_str(EMBEDDED_REGISTRY).unwrap();
-        let volcengine = provider(&registry, "bytedance");
-        assert!(volcengine.credentials.shared.is_empty());
-        assert_eq!(
-            keys(&volcengine.credentials.asr),
-            ["url", "api_key", "app_id", "access_token", "auth_mode"]
-        );
-        assert_eq!(keys(&volcengine.credentials.llm), ["url", "api_key"]);
-        for key in ["url", "api_key"] {
-            assert_eq!(
-                volcengine.scope_of(CapabilityKind::Asr, key),
-                Some(CredentialScope::Asr)
-            );
-            assert_eq!(
-                volcengine.scope_of(CapabilityKind::Llm, key),
-                Some(CredentialScope::Llm)
-            );
-        }
-        assert!(volcengine.is_credential("auth_mode"));
-        assert!(!volcengine.is_credential("resource_id"));
     }
 
     #[test]
