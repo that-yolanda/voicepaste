@@ -32,28 +32,35 @@ const RELEASE_IDENTIFIER: &str = "com.yolanda.voicepaste";
 /// The identifier `pnpm dev` runs under (`src-tauri/tauri.dev.conf.json`).
 const DEV_IDENTIFIER: &str = "com.yolanda.voicepaste.dev";
 
-/// Whether this is the installed release: the only build that imports an
-/// Electron installation and installs updates.
+/// Whether a build may start under `identifier`, and if so whether it is the
+/// installed release: the only build that imports an Electron installation and
+/// installs updates. A debug build must never open the data of an installed
+/// release, so it starts only under the development identifier.
+fn startup(debug: bool, identifier: &str) -> Option<bool> {
+    if debug {
+        (identifier == DEV_IDENTIFIER).then_some(false)
+    } else {
+        Some(identifier == RELEASE_IDENTIFIER)
+    }
+}
+
 pub(crate) fn is_production(identifier: &str) -> bool {
-    !cfg!(debug_assertions) && identifier == RELEASE_IDENTIFIER
+    startup(cfg!(debug_assertions), identifier) == Some(true)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let context = tauri::generate_context!();
     let identifier = context.config().identifier.clone();
-    // A debug build must never open the data of an installed release: it runs
-    // only under the development identifier `pnpm dev` passes, checked before
-    // anything resolves a path.
-    if cfg!(debug_assertions) && identifier != DEV_IDENTIFIER {
+    // Checked before anything resolves a path.
+    let Some(production) = startup(cfg!(debug_assertions), &identifier) else {
         // No logger exists yet: it would need the data directory this refuses.
         eprintln!(
             "Debug builds run only as {DEV_IDENTIFIER}; start the app with `pnpm dev`. \
              This build is {identifier}."
         );
         std::process::exit(1);
-    }
-    let production = is_production(&identifier);
+    };
     let builder = tauri::Builder::default();
 
     // Tao's default Raw Input registration can starve keytap's Windows
@@ -358,4 +365,25 @@ fn setup_tray(app: &mut App, language: lang::Language) -> Result<(), Box<dyn std
     app.manage(tray);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_dev_identifier_starts_a_debug_build_and_only_the_release_one_is_production() {
+        assert_eq!(startup(true, DEV_IDENTIFIER), Some(false));
+        for other in [
+            RELEASE_IDENTIFIER,
+            "com.yolanda.VoicePaste.dev",
+            "com.example.test",
+        ] {
+            assert_eq!(startup(true, other), None, "{other}");
+        }
+        assert_eq!(startup(false, RELEASE_IDENTIFIER), Some(true));
+        for other in [DEV_IDENTIFIER, "com.yolanda.VoicePaste", "com.example.test"] {
+            assert_eq!(startup(false, other), Some(false), "{other}");
+        }
+    }
 }
