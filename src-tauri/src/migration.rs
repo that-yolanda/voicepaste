@@ -171,6 +171,8 @@ fn read_legacy_registry(
 fn archive_registry(data_dir: &Path) {
     match files::archive(&data_dir.join(LEGACY_REGISTRY_FILE), ARCHIVE_STEM, "json") {
         Ok(_) => log_migration!(info, "archived the old registry.json"),
+        // Profiles that never had one, such as v2.1.9 without added models.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => log_migration!(
             warn,
             "kept registry.json for the next launch: {}",
