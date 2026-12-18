@@ -114,7 +114,9 @@ pub(super) fn convert(
         };
         let key = |m: &Mapping| m.get(kv("api_key")).and_then(filled).map(String::from);
         let (key_asr, key_llm) = (key(&asr), key(&llm));
-        let differed = matches!((&key_asr, &key_llm), (Some(a), Some(l)) if a != l);
+        // Only a key both sides share can conflict; Volcengine keeps two.
+        let shares_key = fields(&provider.credentials.shared).any(|f| f == "api_key");
+        let differed = shares_key && matches!((&key_asr, &key_llm), (Some(a), Some(l)) if a != l);
         if differed {
             report.add(
                 Code::SharedKeyDiffered,
@@ -1408,5 +1410,17 @@ model_providers:
             written.contains("local_asr:\n  asr:\n    models: []"),
             "{written}"
         );
+    }
+
+    #[test]
+    fn volcengine_keeps_separate_speech_and_polishing_keys_and_its_selection() {
+        let yaml = "config_version: 1\naudio:\n  credentials:\n    bytedance: {api_key: speech-key}\nllm:\n  provider: bytedance\n  default_model: ark-model\n  bytedance: {api_key: polish-key, models: [{id: ark-model}]}\nmodel_providers:\n  added: [bytedance]\n";
+        let (config, _, report) = upgrade(yaml, None);
+        let llm = config.active.llm.as_ref().unwrap();
+        assert_eq!(
+            (llm.provider.as_str(), llm.model_id.as_str()),
+            ("bytedance", "ark-model")
+        );
+        assert!(!report.has(Code::SharedKeyDiffered) && !report.has(Code::LlmSelectionCleared));
     }
 }
