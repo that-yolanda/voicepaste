@@ -474,6 +474,7 @@ test("the panel reads from provider-wide actions and key down to each tab", () =
   const remove = screen.getByRole("button", { name: "移除" });
   const key = screen.getByDisplayValue("qwen-shared-key");
   const tabs = screen.getByRole("tablist");
+  before(screen.getByRole("button", { name: /配置教程|申请 API Key/ }), tabs);
   before(remove, key);
   before(key, tabs);
   before(tabs, screen.getByDisplayValue("wss://asr.example/inference"));
@@ -481,7 +482,11 @@ test("the panel reads from provider-wide actions and key down to each tab", () =
 
   // Without shared fields the actions come straight before the tabs.
   detail(bytedance);
-  before(screen.getByRole("button", { name: "移除" }), screen.getByRole("tablist"));
+  const doubaoTabs = screen.getByRole("tablist");
+  before(screen.getByRole("button", { name: "移除" }), doubaoTabs);
+  const regions = document.querySelectorAll('[aria-label="接入凭证"]');
+  expect(regions).toHaveLength(1);
+  before(doubaoTabs, regions[0]);
 });
 
 test("shared API keys are saved under the provider's shared credentials", async () => {
