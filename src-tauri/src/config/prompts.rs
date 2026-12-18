@@ -43,7 +43,7 @@ pub struct PromptItem {
 /// new string form directly, and the legacy array form (`["A+B"]` or
 /// `["A","B"]`) by joining elements with "+". Legacy numeric arrays
 /// (`[29, 54, 4]`) drop their numbers → `""` (v2 user data never carries them;
-/// `migration::migrate_prompts` already converted v1). Legacy compat — once
+/// the Electron import already converted v1). Legacy compat — once
 /// all user data is migrated to strings this can collapse to `as_str`.
 pub(super) fn hotkey_value_to_string(v: Option<&serde_norway::Value>) -> String {
     match v {

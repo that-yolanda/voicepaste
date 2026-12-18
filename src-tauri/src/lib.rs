@@ -86,7 +86,9 @@ pub fn run() {
             // Convert persisted data before runtime config loading. A failed import
             // or schema upgrade retains the original data and stops startup instead
             // of reading it with new semantics.
-            migration::run(&data_dir, &resource_dir).map_err(std::io::Error::other)?;
+            let legacy = migration::detect_legacy_dir();
+            migration::run(&data_dir, &resource_dir, legacy.as_deref())
+                .map_err(std::io::Error::other)?;
 
             // Initialize services
             let config_manager = config::ConfigManager::new(&data_dir, &resource_dir);

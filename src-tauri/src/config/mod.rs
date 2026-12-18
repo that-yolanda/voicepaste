@@ -43,8 +43,8 @@ pub use resolve::{credentials as provider_credentials, resolve_active, ResolvedM
 ///
 /// Format 2 keeps providers and their models under `providers` and the
 /// selections under `active`. Format 1, which scattered them over `audio`,
-/// `llm` and `model_providers`, is not read: its conversion is release work
-/// and `migration::run` stops startup on it rather than rewrite it.
+/// `llm` and `model_providers`, is converted by `migration::run` before the
+/// config is read.
 pub const CONFIG_VERSION: u32 = 2;
 
 pub const SILERO_VAD_ID: &str = "silero-vad";
