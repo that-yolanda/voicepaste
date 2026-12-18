@@ -12,7 +12,7 @@ Qianwen AI and Alibaba Cloud Bailian both connect through **Model Services → Q
 
 1. Find your platform edition and region in the table below, open **Get API key** in that row, and follow its **Official guide**. Obtain credentials separately for each platform.
 2. Check that the model is enabled, your key permits access, and quota is available. For Bailian, also confirm the region and workspace.
-3. Enter a key separately in VoicePaste’s speech and language-model settings. A key with access to both capabilities on one platform can be entered in both places.
+3. VoicePaste asks for the API key once and uses it for both speech recognition and language models, so the key needs access to both. Each capability still has its own URL.
 
 ### Platform links and endpoints
 
@@ -35,7 +35,7 @@ Obtain credentials and copy endpoints from the same row. When changing platform,
 ## 2. Speech recognition
 
 1. Open **Model Services** and expand Qwen. Use **Show remaining** if needed.
-2. Select **Speech recognition** and enter the API key and matching WebSocket URL under **Credentials**.
+2. Enter the API key at the top of the provider, then select **Speech recognition** and enter the matching WebSocket URL.
 3. Choose a built-in model: **Qwen ASR 3.1 Message** supports dictation with optional filler removal and expression cleanup; **Qwen ASR 3.1 Streaming** supports continuous transcription and language hints. See the [official model guide](https://platform.qianwenai.com/docs/developer-guides/speech/speech-to-text-models).
 4. Open the model row, keep default parameters, click **Test**, then **Set as default** after success.
 5. Try real recording in another app's text field to confirm final text and pasting.
@@ -44,7 +44,7 @@ Plain **Voice input** inserts the recognizer's returned text directly. A templat
 
 ## 3. Language models / text polishing
 
-1. Select **LLM** within Qwen and enter that tab's API key and API base URL.
+1. Select **LLM** within Qwen and enter the API base URL. The API key entered at the top is used here too.
 2. Click **Add model** and select a text model. If listing is unavailable, choose **Add a custom model** and enter an API Model ID from your platform.
 3. Open the model row, click **Test**, then **Set as default**. Continue with [Text Polishing](/en/docs/templates) and a template shortcut.
 
