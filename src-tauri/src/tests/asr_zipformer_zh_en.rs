@@ -33,7 +33,6 @@ use crate::model::{ModelEntry, ModelRegistry};
 /// The model under test.
 const MODEL_ID: &str = "sherpa-onnx-streaming-zipformer-zh-en";
 
-
 /// Resolve a test fixture under `src/tests/fixtures/`.
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
