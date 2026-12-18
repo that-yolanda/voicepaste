@@ -22,6 +22,18 @@ Only what the user chose is written. Defaults come from `registry.json` and are
 never copied into `config.yaml`. Explicit empty strings, empty lists and `null`
 params written by the user stay as written where the provider accepts them.
 
+Every write takes one lock and replaces the file atomically. The backend also
+writes on its own (a recorded reasoning step, a cleared OpenRouter selection,
+the last polish prompt), so each successful write bumps an in-memory config
+revision that `get_settings_data` reports as `runtime.configRevision`. The
+settings page sends it back with a whole-config save; when the backend wrote in
+between, the save is refused with `{ok: false, conflict: true}`, and the page
+rereads the file and rebuilds its edit on top of it. Online model lists are
+bound to the source they were fetched from: `runtime.credentialRevisions` holds
+an opaque token per provider capability that changes with its address or key,
+and `list_llm_models` reports the token it used, so a list or a catalog
+reasoning step from an older address or key is dropped.
+
 ## Default Value Resolution
 
 ### Merge Order
@@ -338,9 +350,23 @@ Offline models are downloaded to `{app_data_dir}/models/<model-id>/`. The downlo
 3. Downloaded archive (tar.bz2) is extracted to the model directory
 4. `getDownloadedModels()` checks which registry entries have corresponding directories
 
-Deleting a model removes its entry from `config.yaml` through the normal save;
-for offline models the settings page also calls `deleteModel` to delete the
-files. A failed file deletion leaves the entry and selection in place.
+Deleting an online model removes its entry through the normal save. A
+downloaded offline ASR model is deleted with `delete_local_asr_model`, which
+runs in the settings write queue and does both parts under the config lock:
+
+1. Its directory is moved aside to `models/.deleting-<id>`.
+2. The config is saved without the entry, and without the selection when it
+   pointed at the model.
+3. The staged directory is removed.
+
+When the save fails, the files are moved back and nothing changed. When the
+save succeeded but the cleanup did not, the deletion stands and only the
+hidden directory is left: the next startup or model scan removes it once a
+readable format 2 config confirms the entry is gone, or restores it when the
+entry is still there. The scan returns what it could not settle as
+`recoveryErrors` for the page to show; while staged files wait, writes that
+would replace a missing or unreadable config are refused. Shared base models
+(VAD, punctuation) have no entry and are deleted with `deleteModel`.
 
 ## Hotwords (`hotwords.json`)
 

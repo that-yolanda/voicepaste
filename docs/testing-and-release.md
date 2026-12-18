@@ -59,23 +59,13 @@ explain why. A mocked WebView test covers UI behavior only.
 
 ### Current migration behavior
 
-`migration::run` runs before config loading and starts with
-`check_current_format`, which never writes a file:
-
-- An existing `config.yaml` that cannot be read, does not parse, has no
-  `config_version`, or has a version other than 2 stops startup and leaves the
-  data directory untouched.
-- A missing `config.yaml` next to a leftover `{app_data_dir}/registry.json`
-  stops startup instead of treating the directory as a fresh install.
-- A fresh directory carrying the legacy Electron import marker also stops
-  startup instead of importing old data.
-
-This keeps format 0, format 1 and Electron-era data from being silently
-rewritten or mistaken for a new profile while the format 2 conversion is not yet
-released. The older conversion helpers (`run_legacy`, `upgrade_to_format_1`,
-`migrate_custom_asr_models`) remain after the guard and are no-ops for format 2
-and new directories. The Electron import marker (`.migration_state`) remains
-independent of `config_version`.
+`migration::run` runs before config loading and stops startup, without writing
+a file, on any data of an earlier format; see the
+[format guard](configuration.md#format-guard-and-pending-migration). This keeps
+format 0, format 1 and Electron-era data from being silently rewritten or
+mistaken for a new profile while the format 2 conversion is not yet released.
+The Electron import marker (`.migration_state`) remains independent of
+`config_version`.
 
 Retest both upgrade paths on a release build before publishing, once the format
 1 → 2 conversion lands:

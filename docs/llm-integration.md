@@ -130,7 +130,7 @@ the wire.
 
 Only a real polish records the step (`LlmPurpose::Polish`), and only when the
 reply that succeeded is complete and asked for something other than "off".
-`ConfigManager::remember_auto_reasoning_at` re-reads the file under the config
+`ConfigManager::record_reasoning_step` re-reads the file under the config
 lock and writes nothing when the entry's lifecycle token changed (it was
 removed and added again), the entry is gone, now asks for another model or
 sits at another endpoint, a manual tier has been set, or the stored step
@@ -143,7 +143,11 @@ captures the entry's lifecycle token (`modelRevisions` in `get_settings_data`),
 the normalized base URL and the stored step when a detection starts, and hands
 them with what it found to `record_auto_reasoning_step`. The backend checks
 all of them under the config lock; an answer of "off" clears the recorded
-step only when they still match.
+step only when they still match. A step read from the OpenRouter catalog also
+carries the opaque credential revision of the listing it came from
+(`source.credentialRevision` of `list_llm_models`); the backend drops it when
+the provider's address or key changed since, and drops a catalog step that
+has no revision.
 
 ### Settings page
 
@@ -226,7 +230,7 @@ field.
 | How the settings page reads the catalog | `catalogAutoStep` in `web/src/settings/lib/providers.ts` |
 | When the settings page detects a step | `LlmModelConfigModal` in `web/src/settings/components/models/ModelConfigModal.tsx`; the ten-second cap is `DETECTION_TIMEOUT_MS` in `ModelTest.tsx` |
 | What makes a recorded step stale, and what a save may carry | `preserve_auto_reasoning` in `config/manager.rs` |
-| When a step is recorded, by a polish or by a detection | `remember_auto_reasoning_at` and `record_detected_step_at` in `config/manager.rs` |
+| When a step is recorded, by a polish or by a detection | `record_reasoning_step` in `config/manager.rs` |
 
 ## Verifying the Reasoning Fallback
 
