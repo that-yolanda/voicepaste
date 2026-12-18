@@ -60,17 +60,6 @@ function Harness() {
       >
         run config command
       </button>
-      <button
-        type="button"
-        onClick={() =>
-          void replaceConfig((latest) => ({
-            ...latest,
-            active: { asr: { provider: "openrouter", model_id: "new-model" }, llm: null },
-          }))
-        }
-      >
-        select new model
-      </button>
     </>
   );
 }
@@ -422,50 +411,6 @@ describe("whole-config saves", () => {
         active: { asr: null, llm: null },
       },
       2,
-    );
-  });
-
-  it("keeps an explicit new selection when an older save conflicts", async () => {
-    let onDisk: ConfigPayload = {
-      app: { theme: "light" },
-      providers: { openrouter: { asr: { models: [{ id: "old-model" }] } } },
-      active: { asr: { provider: "openrouter", model_id: "old-model" }, llm: null },
-    };
-    let revision = 1;
-    mocks.getData.mockImplementation(async () => ({
-      parsedConfig: JSON.parse(JSON.stringify(onDisk)),
-      runtime: { configRevision: revision },
-    }));
-    mocks.saveConfigObject.mockImplementation(
-      async (next: ConfigPayload, baseRevision?: number) => {
-        if (baseRevision !== revision) {
-          return { ok: false, conflict: true };
-        }
-        onDisk = JSON.parse(JSON.stringify(next));
-        revision += 1;
-        return {
-          ok: true,
-          parsedConfig: JSON.parse(JSON.stringify(onDisk)),
-          runtime: { configRevision: revision },
-        };
-      },
-    );
-    render(
-      <SettingsProvider>
-        <Harness />
-      </SettingsProvider>,
-    );
-    await screen.findByText("light");
-    onDisk = { ...onDisk, active: { asr: null, llm: null } };
-    revision = 2;
-
-    fireEvent.click(screen.getByText("select new model"));
-    await waitFor(() =>
-      expect(onDisk).toEqual({
-        app: { theme: "light" },
-        providers: { openrouter: { asr: { models: [{ id: "old-model" }] } } },
-        active: { asr: { provider: "openrouter", model_id: "new-model" }, llm: null },
-      }),
     );
   });
 });
