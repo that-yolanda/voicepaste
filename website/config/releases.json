@@ -1,7 +1,42 @@
 {
-  "latest": "v2.1.9",
+  "latest": "v2.1.10",
   "githubReleases": "https://github.com/that-yolanda/voicepaste/releases",
   "releases": [
+    {
+      "version": "v2.1.10",
+      "date": "2026-12-18",
+      "releaseUrl": "https://github.com/that-yolanda/voicepaste/releases/tag/v2.1.10",
+      "files": [
+        {
+          "platform": "macos-arm64",
+          "filename": "VoicePaste_2.1.10_aarch64.dmg",
+          "url": "https://github.com/that-yolanda/voicepaste/releases/download/v2.1.10/VoicePaste_2.1.10_aarch64.dmg",
+          "size": 16658552
+        },
+        {
+          "platform": "macos-x64",
+          "filename": "VoicePaste_2.1.10_x64.dmg",
+          "url": "https://github.com/that-yolanda/voicepaste/releases/download/v2.1.10/VoicePaste_2.1.10_x64.dmg",
+          "size": 18798313
+        },
+        {
+          "platform": "windows-x64",
+          "filename": "VoicePaste_2.1.10_x64-setup.exe",
+          "url": "https://github.com/that-yolanda/voicepaste/releases/download/v2.1.10/VoicePaste_2.1.10_x64-setup.exe",
+          "size": 10768880
+        },
+        {
+          "platform": "windows-msi",
+          "filename": "VoicePaste_2.1.10_x64_en-US.msi",
+          "url": "https://github.com/that-yolanda/voicepaste/releases/download/v2.1.10/VoicePaste_2.1.10_x64_en-US.msi",
+          "size": 15474688
+        }
+      ],
+      "notes": {
+        "en": "This update makes Home the place to finish setup and review history, lets you control how much polishing models reason, unifies provider settings around shared API keys, and upgrades your existing settings automatically.\n\n### Breaking Changes\n- **Settings Upgrade to a New Format** — On first launch, VoicePaste converts your settings to a new format and keeps the original as `config.before-v2.yaml` in its data folder. Earlier versions cannot read the upgraded settings, so restore that backup before going back to 2.1.9.\n- **One API Key for Qwen and OpenRouter** — Qwen and OpenRouter now use a single API key for both speech recognition and polishing. If you had entered two different keys, the speech key is kept and no polishing model is selected; check the key and choose your polishing model again.\n\n### Added\n- **Home as the Setup Entry Point** — Home lists completed and pending setup steps together, takes you to each missing setting, and returns you to the checklist afterward.\n- **Full-Text History Cards** — Each history entry is a card with its full text and line breaks. Switch between the original transcript and the polished result, copy whichever is shown, and reach every action from one menu. History loads 10 entries at a time instead of whole days.\n- **Retry Failed Entries on the Card** — A failed entry shows a Retry button right after the failure reason.\n- **Reasoning Control for Polishing** — Each language model has an automatic or manual reasoning setting. Automatic mode asks for no reasoning when the model allows it and finds the lowest step it accepts once, when you add the model.\n\n### Changed\n- **Unified Provider Settings** — Provider actions and the shared API key sit above the speech and language model tabs, and credential fields appear only where the provider uses them, with defaults shown as placeholders.\n- **Adding a Model Is Separate from Using It** — New models stay unselected unless you choose \"Add and use model\". Recognition and polishing use only a model you selected, and the app asks you to choose one when the selection is empty or no longer available.\n- **Custom OpenRouter Speech Models Kept in Your Settings** — Speech models you added from the OpenRouter catalog move into your settings during the upgrade, so improvements to built-in models now reach every install.\n\n### Fixed\n- **Models That Always Reason No Longer Fail** — Polishing with a model that refuses to turn reasoning off now steps down to a level it accepts instead of failing, and a reply cut off by the output limit is never pasted.\n- **Claude Models Polish Without Errors** — Anthropic requests no longer send temperature or top_p, which newer Claude models rejected.\n- **Clearer Shortcut Labels** — The hotkey page states which key starts recording, which stops it, and when releasing a key finishes.\n- **Steadier Permission Guidance** — Permission status and actions stay consistent between Home and the settings pages.\n- **Deleting Local Model Files Clears the Default** — Removing a downloaded model's files no longer leaves it selected for recognition.\n- **Settings Stay Current** — The settings window reloads when you return to it, saves made in quick succession no longer overwrite each other, and a crash can no longer leave the settings file truncated.\n\n### Removed\n- **Separate Setup Tour** — The step-by-step setup guide is replaced by the checklist on Home.",
+        "zh": "本次更新让首页成为完成配置和查看历史的入口，支持自行控制润色模型的推理强度，以共享 API Key 统一服务商设置，并自动升级已有配置。\n\n### 破坏性变更\n- **配置升级为新格式** — 首次启动时，VoicePaste 会把配置转换为新格式，并在数据目录中将原配置保留为 `config.before-v2.yaml`。旧版本无法读取升级后的配置，如需退回 2.1.9，请先恢复该备份。\n- **千问与 OpenRouter 只用一个 API Key** — 千问和 OpenRouter 的语音识别与润色现在共用同一个 API Key。若之前填写了两个不同的 Key，升级后保留语音识别的 Key，并取消润色模型的选择；请确认 Key 后重新选择润色模型。\n\n### 新增\n- **首页成为配置入口** — 首页同时列出已完成和待完成的配置项，可直接前往缺失的设置，完成后自动回到清单。\n- **全文历史卡片** — 每条历史记录以卡片显示完整文本并保留换行。可在原始转写与润色结果之间切换、复制当前显示的内容，所有操作集中在一个菜单中。历史记录改为每次加载 10 条，不再按整天加载。\n- **在卡片上重试失败记录** — 失败的记录在失败原因后直接显示「重试」按钮。\n- **润色推理控制** — 每个大语言模型都可设置自动或手动推理。自动模式在模型允许时不请求推理，并在添加模型时一次性找出它接受的最低档位。\n\n### 改进\n- **统一的服务商设置** — 服务商操作与共享 API Key 移到识别模型和大语言模型标签页上方；凭证字段只在服务商实际使用的位置出现，并以占位符显示默认值。\n- **添加模型与使用模型分开** — 新添加的模型默认不选中，除非选择「添加并使用模型」。识别和润色只使用你明确选择的模型；选择为空或模型已不可用时，应用会提示你重新选择。\n- **自定义 OpenRouter 语音模型保存在配置中** — 你从 OpenRouter 目录添加的语音模型会在升级时迁入配置，内置模型的改进从此能到达每一台设备。\n\n### 修复\n- **总是推理的模型不再润色失败** — 使用不允许关闭推理的模型润色时，会降到它接受的档位而不是直接失败；被输出上限截断的回复不会再被粘贴。\n- **Claude 模型润色不再报错** — Anthropic 请求不再发送 temperature 和 top_p，新版 Claude 模型会拒绝这两个参数。\n- **更清楚的快捷键说明** — 快捷键页明确标出哪个键开始录音、哪个键结束录音，以及何时松开即结束。\n- **更稳定的权限引导** — 首页与设置页中的权限状态和操作保持一致。\n- **删除本地模型文件会清除默认选择** — 删除已下载模型的文件后，它不再保持为当前识别模型。\n- **设置始终保持最新** — 回到设置窗口时会重新加载配置；连续保存不再互相覆盖；崩溃也不会再让配置文件被截断。\n\n### 移除\n- **独立的分步配置引导** — 分步配置引导由首页的配置清单取代。"
+      }
+    },
     {
       "version": "v2.1.9",
       "date": "2026-11-20",
