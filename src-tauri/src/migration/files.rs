@@ -25,8 +25,7 @@ pub(super) fn sync_file(path: &Path) -> io::Result<()> {
 }
 
 /// Flush a directory's entries, so a created or renamed file survives a power
-/// loss. Windows has no portable equivalent; its rename is already durable
-/// enough for the files flushed before it.
+/// loss. Windows has no portable equivalent (see the module note).
 pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
