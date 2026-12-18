@@ -93,25 +93,28 @@ pub(super) fn convert(
     for provider in added.iter().filter_map(|id| catalog.provider(id)) {
         let id = provider.id.as_str();
         let serves = |capability| provider.capabilities.contains(&capability);
-        let asr_ids = if serves(CapabilityKind::Asr) {
-            src.asr_ids(provider, report)
-        } else {
-            Vec::new()
-        };
+        // Empty for a provider without speech models.
+        let asr_ids = src.asr_ids(provider, report);
         converted.extend(asr_ids.iter().copied());
         // The old runtime read speech credentials for one model at a time.
         let model = selected_asr
             .filter(|s| src.owner(s) == Some(id))
             .or(asr_ids.first().copied())
-            .or_else(|| src.first_model(id));
+            .or_else(|| {
+                src.models
+                    .iter()
+                    .find(|m| m.category == "asr" && m.provider == Some(id))
+                    .map(|m| m.id)
+            });
         let asr = src.old_asr_credentials(provider, model, report);
         let llm = if serves(CapabilityKind::Llm) {
             src.old_llm_credentials(id, llm_provider, report)
         } else {
             Mapping::new()
         };
-        let (key_asr, key_llm) = (text_of(&asr, "api_key"), text_of(&llm, "api_key"));
-        let differed = matches!((key_asr, key_llm), (Some(a), Some(l)) if a != l);
+        let key = |m: &Mapping| m.get(kv("api_key")).and_then(filled).map(String::from);
+        let (key_asr, key_llm) = (key(&asr), key(&llm));
+        let differed = matches!((&key_asr, &key_llm), (Some(a), Some(l)) if a != l);
         if differed {
             report.add(
                 Code::SharedKeyDiffered,
@@ -145,12 +148,11 @@ pub(super) fn convert(
             let mut credentials = pick(&provider.credentials.asr, &asr);
             let mut mode = None;
             if id == "bytedance" {
-                let (url, found) = doubao_url(&asr, src.audio.get(DOUBAO).unwrap_or(&NULL), report);
                 credentials.remove(kv("url"));
-                if let Some(url) = url {
-                    credentials.insert(kv("url"), url);
+                if let Some((url, found)) = doubao_url(&asr, src.audio.get(DOUBAO), report) {
+                    credentials.insert(kv("url"), kv(url));
+                    mode = found;
                 }
-                mode = found;
             }
             let models = src.asr_models(provider, &asr_ids, mode, report);
             if let Some(selected) = selected_asr.filter(|s| asr_ids.contains(s)) {
@@ -379,15 +381,6 @@ impl<'a> Source<'a> {
             .find(|m| m.id == id)
             .and_then(|m| m.provider)
             .or_else(|| self.catalog.model(id).and_then(|m| m.provider.as_deref()))
-    }
-
-    /// The first recognition model of a provider, shown or not.
-    fn first_model(&self, id: &str) -> Option<&str> {
-        let first = self
-            .models
-            .iter()
-            .find(|m| m.category == "asr" && m.provider == Some(id));
-        first.map(|m| m.id)
     }
 
     /// The recognition models of a provider the old page showed, in its order,
@@ -744,43 +737,36 @@ fn credential<'v>(
 
 /// The Volcengine address as v2.1.9 built it, split into the base format 2
 /// stores and the recognition mode, when that is not the catalog default.
-fn doubao_url(
-    credentials: &Mapping,
-    block: &Value,
+fn doubao_url<'c>(
+    credentials: &'c Mapping,
+    block: Option<&'c Value>,
     report: &mut Report,
-) -> (Option<Value>, Option<&'static str>) {
-    let split = |url: &str| -> (String, Option<&'static str>) {
-        let url = url.trim().trim_end_matches('/');
-        for mode in [NOSTREAM, ASYNC] {
-            if let Some(base) = url.strip_suffix(&format!("/{mode}")) {
-                return (base.to_string(), Some(mode).filter(|m| *m == NOSTREAM));
-            }
-        }
-        (url.to_string(), None)
+) -> Option<(&'c str, Option<&'static str>)> {
+    let get = |v: Option<&'c Value>| Some(v?.as_str()?.trim().trim_end_matches('/'));
+    let split = |url: &'c str| {
+        let found = [NOSTREAM, ASYNC]
+            .into_iter()
+            .find_map(|m| Some((url.strip_suffix(&format!("/{m}"))?, m)));
+        found.map_or((url, None), |(base, m)| {
+            (base, Some(m).filter(|m| *m == NOSTREAM))
+        })
     };
-    if let Some(base) = credentials.get(kv("url_base")).and_then(filled) {
+    let url = get(credentials.get(kv("url")));
+    if let Some(base) = get(credentials.get(kv("url_base"))).filter(|b| !b.is_empty()) {
         // The base came with the mode of the model's own address.
-        let model_url = block.get("url").or_else(|| credentials.get(kv("url")));
-        let mode = model_url
-            .and_then(Value::as_str)
-            .and_then(|url| split(url).1);
-        return (Some(kv(&split(base).0)), mode);
+        let mode = get(block.and_then(|b| b.get("url")))
+            .or(url)
+            .and_then(|u| split(u).1);
+        return Some((split(base).0, mode));
     }
-    let Some(url) = credentials.get(kv("url")).and_then(Value::as_str) else {
-        return (None, None);
-    };
-    let trimmed = url.trim().trim_end_matches('/');
-    let known = [NOSTREAM, ASYNC]
-        .iter()
-        .any(|m| trimmed.ends_with(&format!("/{m}")));
-    if !trimmed.is_empty() && !known {
+    let (base, mode) = split(url?);
+    if !base.is_empty() && base.len() == url?.len() {
         report.add(
             Code::DoubaoUrlPathChanged,
             "providers.bytedance.asr.credentials.url",
         );
     }
-    let (base, mode) = split(url);
-    (Some(kv(&base)), mode)
+    Some((base, mode))
 }
 
 /// A capability block, or an empty mapping when it holds nothing.
@@ -836,10 +822,6 @@ fn canonical(id: &str) -> &str {
 /// A string with something in it.
 fn filled(value: &Value) -> Option<&str> {
     value.as_str().filter(|s| !s.trim().is_empty())
-}
-
-fn text_of<'m>(map: &'m Mapping, key: &str) -> Option<&'m str> {
-    map.get(kv(key)).and_then(filled)
 }
 
 fn text(value: Option<&Json>) -> Option<&str> {
