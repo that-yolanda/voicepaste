@@ -28,17 +28,11 @@ use std::path::{Path, PathBuf};
 use sherpa_onnx::OnlineRecognizer;
 
 use crate::asr::sherpa_onnx::online::{build_online_hotwords_buf, build_online_recognizer};
-use crate::model::{self, ModelEntry, ModelRegistry};
+use crate::model::{ModelEntry, ModelRegistry};
 
 /// The model under test.
 const MODEL_ID: &str = "sherpa-onnx-streaming-zipformer-zh-en";
 
-/// Resolve the app data directory (`~/Library/Application Support/com.yolanda.voicepaste`).
-fn app_data_dir() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("com.yolanda.voicepaste")
-}
 
 /// Resolve a test fixture under `src/tests/fixtures/`.
 fn fixture(name: &str) -> PathBuf {
@@ -50,14 +44,16 @@ fn fixture(name: &str) -> PathBuf {
 /// Locate the downloaded model directory plus its registry entry.
 /// Returns `None` (and prints a SKIP note) when the model is not present.
 fn find_model() -> Option<(PathBuf, ModelEntry)> {
-    let data_dir = app_data_dir();
+    // Downloaded models are read from `VOICEPASTE_TEST_MODELS_DIR` only, never
+    // from an installed app's data directory.
+    let models_dir = PathBuf::from(std::env::var_os("VOICEPASTE_TEST_MODELS_DIR")?);
     // The bundled registry: the data dir may still hold a copy an older
     // version left behind, which says nothing about what the app loads now.
     let registry: ModelRegistry =
         serde_json::from_str(include_str!("../../../registry.json")).unwrap();
     let entry = registry.models.iter().find(|m| m.id == MODEL_ID).cloned()?;
 
-    let model_dir = model::model_path(&data_dir, MODEL_ID);
+    let model_dir = models_dir.join(MODEL_ID);
     let tokens_present = entry
         .model_files
         .get("tokens")

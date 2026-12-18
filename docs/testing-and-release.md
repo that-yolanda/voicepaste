@@ -111,7 +111,8 @@ llm-integration = []   # enables LLM integration tests
 
 - Access internal APIs via `use crate::...` (part of the library crate)
 - Test audio fixtures live in `src-tauri/src/tests/fixtures/`
-- ASR models are read from the app data directory — tests never download models
+- ASR model tests read downloaded models from `VOICEPASTE_TEST_MODELS_DIR` and skip when it
+  is unset; they never read an installed app's data directory or download models
 - LLM tests read API keys from environment variables
 
 ### Model Test Speech

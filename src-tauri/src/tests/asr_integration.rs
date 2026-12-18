@@ -47,12 +47,10 @@ fn read_wav(path: &Path) -> Result<(Vec<f32>, i32), String> {
     Ok((samples, 16000))
 }
 
-/// Locate the downloaded FunASR-Nano model directory, if available.
+/// Locate the FunASR-Nano model directory under `VOICEPASTE_TEST_MODELS_DIR`,
+/// if set. Tests never look into an installed app's data directory.
 fn find_funasr_nano_model() -> Option<PathBuf> {
-    let model_dir = dirs::data_dir()
-        .unwrap_or_default()
-        .join("com.yolanda.voicepaste")
-        .join("models")
+    let model_dir = PathBuf::from(std::env::var_os("VOICEPASTE_TEST_MODELS_DIR")?)
         .join("sherpa-onnx-funasr-nano-zh-en-ja-int8");
 
     let marker = model_dir.join("encoder_adaptor.int8.onnx");
