@@ -80,13 +80,11 @@ impl Credentials<'_> {
 
     /// Where a credential of this capability is stored in `config.yaml`.
     pub fn field_path(&self, provider_id: &str, key: &str) -> String {
-        match self.catalog_provider.scope_of(self.capability, key) {
-            Some(CredentialScope::Shared) => format!("providers.{provider_id}.credentials.{key}"),
-            _ => format!(
-                "providers.{provider_id}.{}.credentials.{key}",
-                capability_name(self.capability)
-            ),
-        }
+        let scope = self
+            .catalog_provider
+            .scope_of(self.capability, key)
+            .unwrap_or(CredentialScope::from(self.capability));
+        scope_path(provider_id, scope, key)
     }
 }
 
@@ -254,12 +252,11 @@ impl ResolvedModel<'_> {
     /// that point the user at it.
     pub fn field_path(&self, key: &str) -> String {
         let provider = &self.catalog_provider.id;
-        let capability = capability_name(self.capability);
         match self.catalog_provider.scope_of(self.capability, key) {
-            Some(CredentialScope::Shared) => format!("providers.{provider}.credentials.{key}"),
-            Some(_) => format!("providers.{provider}.{capability}.credentials.{key}"),
+            Some(scope) => scope_path(provider, scope, key),
             None => format!(
-                "providers.{provider}.{capability}.models.{}.params.{key}",
+                "providers.{provider}.{}.models.{}.params.{key}",
+                capability_name(self.capability),
                 self.entry.id
             ),
         }
@@ -301,6 +298,15 @@ fn credential_values(
         }
     }
     values
+}
+
+/// Where a credential stored in `scope` lives in `config.yaml`.
+pub(crate) fn scope_path(provider: &str, scope: CredentialScope, key: &str) -> String {
+    match scope {
+        CredentialScope::Shared => format!("providers.{provider}.credentials.{key}"),
+        CredentialScope::Asr => format!("providers.{provider}.asr.credentials.{key}"),
+        CredentialScope::Llm => format!("providers.{provider}.llm.credentials.{key}"),
+    }
 }
 
 pub(crate) fn capability_name(capability: CapabilityKind) -> &'static str {

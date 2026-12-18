@@ -20,7 +20,7 @@ use crate::model::{
 
 use super::app::normalize_language;
 use super::prompts::{load_default_prompts, normalize_prompt_item, PromptItem};
-use super::resolve::{capability_name, resolve};
+use super::resolve::{capability_name, resolve, scope_path};
 use super::{AppConfig, ModelEntry, ModelRef, CONFIG_VERSION};
 
 /// A token for each model entry that lasts as long as that entry exists in the
@@ -1244,14 +1244,6 @@ fn credential_owner(declared: &ProviderEntry, key: &str) -> Option<CredentialSco
     ]
     .into_iter()
     .find(|scope| declared.spec(*scope).contains(key))
-}
-
-fn scope_path(provider: &str, scope: CredentialScope, key: &str) -> String {
-    match scope {
-        CredentialScope::Shared => format!("providers.{provider}.credentials.{key}"),
-        CredentialScope::Asr => format!("providers.{provider}.asr.credentials.{key}"),
-        CredentialScope::Llm => format!("providers.{provider}.llm.credentials.{key}"),
-    }
 }
 
 /// `auto_reasoning_effort` is the backend's alone to record, after a polish
