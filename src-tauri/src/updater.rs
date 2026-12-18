@@ -29,6 +29,9 @@ pub async fn check_for_update(
     pending: tauri::State<'_, PendingUpdate>,
     inner: tauri::State<'_, AppState>,
 ) -> Result<UpdateInfo, String> {
+    if !crate::is_production(&app.config().identifier) {
+        return Err("Updates are disabled in this build".to_string());
+    }
     let config = inner
         .config_manager
         .load_config()
@@ -90,6 +93,9 @@ pub async fn download_and_install_update(
     app: tauri::AppHandle,
     pending: tauri::State<'_, PendingUpdate>,
 ) -> Result<(), String> {
+    if !crate::is_production(&app.config().identifier) {
+        return Err("Updates are disabled in this build".to_string());
+    }
     let update = pending
         .0
         .lock()

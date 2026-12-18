@@ -27,8 +27,33 @@ mod updater;
 use app_state::*;
 use tauri::{image::Image, tray::TrayIconBuilder, App, Listener, Manager, RunEvent};
 
+/// The identifier of the installed release.
+const RELEASE_IDENTIFIER: &str = "com.yolanda.voicepaste";
+/// The identifier `pnpm dev` runs under (`src-tauri/tauri.dev.conf.json`).
+const DEV_IDENTIFIER: &str = "com.yolanda.voicepaste.dev";
+
+/// Whether this is the installed release: the only build that imports an
+/// Electron installation and installs updates.
+pub(crate) fn is_production(identifier: &str) -> bool {
+    !cfg!(debug_assertions) && identifier == RELEASE_IDENTIFIER
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    let identifier = context.config().identifier.clone();
+    // A debug build must never open the data of an installed release: it runs
+    // only under the development identifier `pnpm dev` passes, checked before
+    // anything resolves a path.
+    if cfg!(debug_assertions) && identifier != DEV_IDENTIFIER {
+        // No logger exists yet: it would need the data directory this refuses.
+        eprintln!(
+            "Debug builds run only as {DEV_IDENTIFIER}; start the app with `pnpm dev`. \
+             This build is {identifier}."
+        );
+        std::process::exit(1);
+    }
+    let production = is_production(&identifier);
     let builder = tauri::Builder::default();
 
     // Tao's default Raw Input registration can starve keytap's Windows
@@ -46,11 +71,11 @@ pub fn run() {
             Some(vec![]),
         ))
         .plugin(tauri_plugin_process::init())
-        .setup(|app| {
+        .setup(move |app| {
             app.manage(feedback::FeedbackWindowState::default());
-            // Register updater plugin
+            // Only the installed release updates itself.
             #[cfg(desktop)]
-            {
+            if production {
                 app.handle()
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
             }
@@ -86,7 +111,8 @@ pub fn run() {
             // Convert persisted data before runtime config loading. A failed import
             // or schema upgrade retains the original data and stops startup instead
             // of reading it with new semantics.
-            let legacy = migration::detect_legacy_dir();
+            // Only the installed release imports an Electron 1.x installation.
+            let legacy = production.then(migration::detect_legacy_dir).flatten();
             migration::run(&data_dir, &resource_dir, legacy.as_deref())
                 .map_err(std::io::Error::other)?;
 
@@ -213,7 +239,7 @@ pub fn run() {
             #[cfg(desktop)]
             updater::download_and_install_update,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|app, event| match event {
             RunEvent::Exit => log::logger().flush(),

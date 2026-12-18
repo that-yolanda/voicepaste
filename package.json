@@ -27,8 +27,8 @@
   ],
   "scripts": {
     "tauri": "tauri",
-    "dev": "tauri dev",
-    "dev:no-watch": "tauri dev --no-watch",
+    "dev": "tauri dev --config src-tauri/tauri.dev.conf.json",
+    "dev:no-watch": "tauri dev --no-watch --config src-tauri/tauri.dev.conf.json",
     "dev:web": "vite",
     "build:web": "vite build",
     "pack": "tsx --env-file=.env scripts/pack.ts",
