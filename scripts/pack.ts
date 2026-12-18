@@ -281,6 +281,13 @@ function collectArtifacts(platformKey: string, version: string): string[] {
         continue;
       }
 
+      // The bundle dir keeps installers from earlier builds (e.g. an old
+      // VoicePaste_<old>_x64-setup.exe next to the new one). Skip any file whose
+      // name carries a different version so it can't overwrite this version's
+      // artifact; unversioned names (VoicePaste.app.tar.gz) still pass.
+      const named = /_(\d+\.\d+\.\d+[^_]*)_/.exec(entry.name)?.[1];
+      if (named && named !== version) continue;
+
       // Updater artifact: copy under its canonical arch-scoped name so multiple
       // macOS targets (aarch64 + x64) no longer collide as VoicePaste.app.tar.gz,
       // and pair it with its .sig.
