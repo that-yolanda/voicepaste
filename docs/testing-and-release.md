@@ -59,58 +59,18 @@ explain why. A mocked WebView test covers UI behavior only.
 
 ### Current migration behavior
 
-`migration::run` runs before config loading and stops startup, without writing
-a file, on any data of an earlier format; see the
-[format guard](configuration.md#format-guard-and-pending-migration). This keeps
-format 0, format 1 and Electron-era data from being silently rewritten or
-mistaken for a new profile while the format 2 conversion is not yet released.
-The Electron import marker (`.migration_state`) remains independent of
+`migration::run` converts format 0 and 1 configs to format 2 at startup and
+stops, without writing a data file, on input it cannot classify; see
+[upgrades from earlier formats](configuration.md#upgrades-from-earlier-formats).
+The Electron import marker (`.migration_state`) is independent of
 `config_version`.
 
-Retest both upgrade paths on a release build before publishing, once the format
-1 → 2 conversion lands:
-
-- A data directory from the previous stable release. After the first launch the
-  converted config is format 2, providers and models keep their order and
-  explicit empty values, selections point at `{provider, model_id}`, and the
-  original file is preserved as a backup outside commits and diagnostics.
-- An empty data directory. After the first launch it holds no `registry.json`.
-
 Validate changes with `cargo test --manifest-path src-tauri/Cargo.toml migration::`.
-Tests use temporary data directories; do not run migrations against personal data
-as part of routine verification.
-
-### Format 1 → 2 conversion (YO-15)
-
-Not part of the development format-2 work; YO-15 owns the release conversion,
-legacy key merging, historical fixtures, snapshots and release scripts. Points
-to cover:
-
-- Convert `audio.provider` + `audio.models` + per-model `audio.<id>` blocks into
-  `providers.<provider>.asr.models[]` entries: `params` from per-model settings,
-  `request_model` from OpenRouter `model` slugs and catalog defaults where
-  needed, dropping old visibility lists.
-- Move `audio.credentials.<provider>` fields to their declared scopes:
-  shared fields (Qwen API key, OpenRouter URL/key) to `providers.<id>.credentials`
-  and independent fields to `providers.<id>.asr.credentials`; merge legacy single
-  keys only when a provider has no scoped value. Never keep two keys for one
-  scope.
-- Convert `audio.custom_models` and user-added OpenRouter catalog entries into
-  `providers.openrouter.asr.models[]` with `request_model` and derived ids, and
-  migrate old data-directory `registry.json` copies into those entries.
-- Convert `llm.provider` / `llm.default_model` / `llm.url` / `llm.api_key` and
-  provider sections into `providers.<id>.llm.models[]` (`model_id` →
-  `request_model`, `{models}` lists, scoped `llm.credentials`) and
-  `active.llm`; map `openai_compatible` to `custom_openai`.
-- Convert `model_providers.added` into `providers` keys and shared credentials
-  into `providers.<id>.credentials`, keeping only provider ids the registry
-  knows and clearing dangling selections to `null`.
-- Fold legacy Qwen smoothing keys into `enable_ddc`; preserve explicit empty
-  values and model order; reject unknown credential keys with a clear backup
-  policy instead of silently dropping user data.
-- Write a format 2 example profile with synthetic credentials, keep a minimal
-  sanitized format 1 fixture and test the conversion, saved-file reload, rollback
-  behavior and startup guard before tagging.
+Tests use temporary data directories and synthetic credentials. The ignored
+`migration::tests::tag_profiles` test builds profiles from the registry and
+example config of released tags and upgrades each twice; run it with `-- --ignored`
+before tagging. Do not run migrations against personal data as part of routine
+verification.
 
 ## Rust Test Conventions
 

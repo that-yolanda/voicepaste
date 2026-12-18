@@ -48,8 +48,11 @@ Read the relevant sections before changing a subsystem.
 
 ## Configuration and Data Migration
 
-- During development, use isolated, disposable data directories for evolving formats.
-  Leave migration code for release preparation unless the user explicitly requests it earlier.
+- `pnpm dev` runs as `com.yolanda.voicepaste.dev` with its own data directory, logs and
+  autostart entry. Debug builds started any other way refuse to start, and never import
+  an Electron 1.x installation or install updates. Only release builds use real user data.
+  Development data is disposable: delete it rather than migrate it when a format changes,
+  and leave migration code for release preparation unless the user asks for it earlier.
 - Version each persisted format independently of the app. Support upgrades from released
   formats and any distributed previews that must retain user data. Skip intermediate local drafts.
 - Before tagging, compare the candidate with the previous stable release, update migrations

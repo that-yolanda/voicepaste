@@ -10,6 +10,14 @@ pnpm dev                  # Desktop app with native recording and paste
 pnpm dev:web              # Vite frontend only
 ```
 
+`pnpm dev` runs as `com.yolanda.voicepaste.dev`, so its data, logs and autostart entry
+live apart from an installed release (macOS:
+`~/Library/Application Support/com.yolanda.voicepaste.dev`, Windows:
+`%APPDATA%\com.yolanda.voicepaste.dev`). Debug builds started without that identifier,
+such as `cargo run` or a bare `cargo tauri dev`, refuse to start. They never import an
+Electron 1.x installation or install updates. Delete the development directory to start
+fresh.
+
 For the bilingual website, follow [website/AGENTS.md](../website/AGENTS.md).
 Run its commands inside `website/` or use `pnpm --dir website dev` from the root.
 Install dependencies separately in each project using its own lockfile.

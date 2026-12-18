@@ -172,8 +172,9 @@ active:
   (or a selected model with params) through the same resolution the runtime
   uses.
 
-See [configuration upgrades](testing-and-release.md#configuration-upgrades) for
-existing installs and the format guard below.
+See [configuration upgrades](testing-and-release.md#configuration-upgrades) and
+[upgrades from earlier formats](#upgrades-from-earlier-formats) for existing
+installs.
 
 ### app — Application Settings
 
@@ -314,25 +315,33 @@ providers:
 - Removing the provider removes all of its entries; downloaded local model
   files stay on disk.
 
-### Format Guard and Pending Migration
+### Upgrades from Earlier Formats
 
-This build reads and writes format 2 only. `migration::run` first runs
-`check_current_format` before touching any file:
+`migration::run` runs before config loading. It reads `config.yaml` first and
+stops startup, without writing a data file, when the file cannot be read or
+parsed, is not a mapping, or has a `config_version` other than none (format 0),
+1 or 2.
 
-- An existing `config.yaml` that cannot be read, does not parse, has no
-  `config_version`, or has a version other than 2 stops startup unchanged.
-- A missing `config.yaml` next to an old `{app_data_dir}/registry.json` stops
-  startup unchanged, so an Electron-era or earlier install is not mistaken for
-  a fresh one.
-- A fresh directory that carries the legacy Electron import marker stops startup
-  unchanged.
-
-The older helpers (`run_legacy`, `upgrade_to_format_1`,
-`migrate_custom_asr_models`) remain after the guard and are no-ops for format 2
-and new directories. The formal format 1 → 2 conversion, legacy key merging,
-historical fixtures, snapshots and release scripts belong to YO-15; the
-conversion checklist is kept in
-[configuration upgrades](testing-and-release.md#format-1--2-conversion-yo-15).
+- A format 0 or 1 config is converted to format 2 in memory and replaced once.
+  The original is kept as `config.before-v2.yaml` (numbered when that name holds
+  other content) and flushed to disk before the replacement. Saved settings,
+  models and their order, parameters, explicit empty values and selections carry
+  over as the v2.1.9 or development settings page left them.
+- The user's OpenRouter models come from `audio.custom_models` and from the old
+  `{app_data_dir}/registry.json`. That copy is then archived as
+  `registry.before-v2.json` and never read again. A copy without a config is
+  archived and the profile starts fresh.
+- Qwen and OpenRouter keep one API key: the first non-empty one in ASR, then LLM
+  order. OpenRouter takes its address from the same side. When the two keys
+  differed, the polishing selection is cleared, so the settings page shows no
+  model selected until the user checks the provider.
+- What has no exact place in format 2 is written as the nearest value and listed
+  in `upgrade-v2.report.json` by code and config path, without stored values. The
+  original stays in the backup only. Parameters of models hidden in the old
+  settings page are not carried over.
+- The Electron 1.x import writes `config.yaml` and the `.migration_state` marker
+  only after every other imported file is on disk, so an interrupted import is
+  redone whole on the next launch.
 
 ### Where to Change What
 
@@ -344,7 +353,7 @@ conversion checklist is kept in
 | Resolution, scopes and credential defaults | `config/resolve.rs` |
 | Provider/model config types and `active` selections | `config/providers.rs` |
 | Save validation and atomic writes | `config/manager.rs` |
-| Format guard and legacy helpers | `migration.rs` |
+| Upgrades from earlier formats and the Electron import | `migration.rs` and `migration/` |
 | Settings-page reads and patches | `web/src/settings/lib/providers.ts` |
 
 ### Model Download
