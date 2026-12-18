@@ -33,6 +33,8 @@ pub(crate) enum Code {
     LlmSelectionCleared,
     /// `model_providers.credentials`, which no old version read.
     SharedCredentialsIgnored,
+    /// A stored credential that is not text, treated as unset.
+    CredentialNotText,
     /// A Volcengine address without a recognition mode.
     DoubaoUrlPathChanged,
     /// An Ollama key, which format 2 does not store.

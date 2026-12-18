@@ -14,7 +14,7 @@ use serde_norway::{Mapping, Value};
 use super::kv;
 use super::report::{Code, Report};
 use crate::config::{AppConfig, CONFIG_VERSION};
-use crate::model::{CapabilityKind, ModelCategory, ModelRegistry, ProviderEntry};
+use crate::model::{CapabilityKind, CredentialSpec, ModelCategory, ModelRegistry, ProviderEntry};
 
 const DOUBAO: &str = "doubao-streaming";
 const OPENROUTER: &str = "openrouter";
@@ -41,16 +41,6 @@ const AUDIO_KEYS: &[&str] = &[
     "asr_defaults",
     "stream_simulate",
 ];
-/// Top-level keys this conversion replaces.
-const CONVERTED_KEYS: &[&str] = &[
-    "config_version",
-    "app",
-    "audio",
-    "llm",
-    "model_providers",
-    "providers",
-    "active",
-];
 
 static NULL: Value = Value::Null;
 
@@ -71,7 +61,6 @@ struct Custom {
 }
 
 struct Source<'a> {
-    config: &'a Value,
     audio: &'a Value,
     llm: &'a Value,
     catalog: &'a ModelRegistry,
@@ -88,95 +77,128 @@ pub(super) fn convert(
     catalog: &ModelRegistry,
     report: &mut Report,
 ) -> Result<Value, String> {
-    let source = Source::new(config, legacy, catalog, report);
-    let added = source.added_providers(report);
-    source.report_residue(&added, report);
-
-    let selected_asr = match source.audio.get("provider") {
+    let src = Source::new(config, legacy, catalog, report);
+    let added = src.added_providers(config, report);
+    let selected_asr = match src.audio.get("provider") {
         // v2.1.9 used Doubao when no model was named at all.
         None => Some(DOUBAO),
         Some(value) => filled(value),
     };
-    let mut providers = Mapping::new();
-    let mut active_asr = None;
-    let mut active_llm = Value::Null;
-    let llm_provider = match source.llm.get("provider") {
+    let llm_provider = match src.llm.get("provider") {
         None => Some("bytedance"),
         Some(value) => filled(value).map(canonical),
     };
-    for id in &added {
-        let Some(entry) = catalog.provider(id) else {
-            continue;
+    let (mut providers, mut converted) = (Mapping::new(), BTreeSet::new());
+    let (mut active_asr, mut active_llm) = (Value::Null, Value::Null);
+    for provider in added.iter().filter_map(|id| catalog.provider(id)) {
+        let id = provider.id.as_str();
+        let serves = |capability| provider.capabilities.contains(&capability);
+        let asr_ids = if serves(CapabilityKind::Asr) {
+            src.asr_ids(provider, report)
+        } else {
+            Vec::new()
         };
+        converted.extend(asr_ids.iter().copied());
+        // The old runtime read speech credentials for one model at a time.
+        let model = selected_asr
+            .filter(|s| src.owner(s) == Some(id))
+            .or(asr_ids.first().copied())
+            .or_else(|| src.first_model(id));
+        let asr = src.old_asr_credentials(provider, model, report);
+        let llm = if serves(CapabilityKind::Llm) {
+            src.old_llm_credentials(id, llm_provider, report)
+        } else {
+            Mapping::new()
+        };
+        let (key_asr, key_llm) = (text_of(&asr, "api_key"), text_of(&llm, "api_key"));
+        let differed = matches!((key_asr, key_llm), (Some(a), Some(l)) if a != l);
+        if differed {
+            report.add(
+                Code::SharedKeyDiffered,
+                format!("providers.{id}.credentials.api_key"),
+            );
+        }
+        // The first key in speech, polishing order wins, and the OpenRouter
+        // address comes from the same side.
+        let (kept, other) = if key_asr.is_some() || key_llm.is_none() {
+            (&asr, &llm)
+        } else {
+            (&llm, &asr)
+        };
+        let mut shared = Mapping::new();
+        for field in fields(&provider.credentials.shared) {
+            let (value, rest) = (kept.get(kv(field)), other.get(kv(field)));
+            if field != "api_key" && rest.is_some() && normalized(value) != normalized(rest) {
+                report.add(
+                    Code::SharedUrlDiffered,
+                    format!("providers.{id}.credentials.{field}"),
+                );
+            }
+            let no_key = key_asr.is_none() && key_llm.is_none();
+            if let Some(value) = value.or(rest.filter(|_| no_key)) {
+                shared.insert(kv(field), value.clone());
+            }
+        }
         let mut out = Mapping::new();
-        let (shared, asr_credentials, llm_credentials, mode, differed) =
-            source.credentials(entry, selected_asr, llm_provider, report);
-        if !shared.is_empty() {
-            out.insert(kv("credentials"), Value::Mapping(shared));
+        put(&mut out, "credentials", shared);
+        if serves(CapabilityKind::Asr) {
+            let mut credentials = pick(&provider.credentials.asr, &asr);
+            let mut mode = None;
+            if id == "bytedance" {
+                let (url, found) = doubao_url(&asr, src.audio.get(DOUBAO).unwrap_or(&NULL), report);
+                credentials.remove(kv("url"));
+                if let Some(url) = url {
+                    credentials.insert(kv("url"), url);
+                }
+                mode = found;
+            }
+            let models = src.asr_models(provider, &asr_ids, mode, report);
+            if let Some(selected) = selected_asr.filter(|s| asr_ids.contains(s)) {
+                active_asr = selection(id, selected);
+            }
+            // An explicitly empty visibility list is kept as an empty list.
+            let explicit =
+                id != OPENROUTER && src.audio.get("models").is_some_and(Value::is_sequence);
+            let models = (explicit || !models.is_empty()).then_some(models);
+            put(&mut out, "asr", block(credentials, models));
         }
-        if entry.capabilities.contains(&CapabilityKind::Asr) {
-            let mut models = source.asr_models(entry, report);
-            if let (Some(mode), Some(doubao)) = (mode, models.iter_mut().find(|m| is(m, DOUBAO))) {
-                let params = doubao
-                    .entry(kv("params"))
-                    .or_insert_with(|| Value::Mapping(Mapping::new()));
-                if let Some(params) = params.as_mapping_mut() {
-                    params.insert(kv("recognition_mode"), kv(mode));
+        if serves(CapabilityKind::Llm) {
+            let mut models = src.llm_models(id, report);
+            if llm_provider == Some(id) {
+                match src.llm_selection(id, &mut models) {
+                    // The key kept is not the one polishing used: nothing is
+                    // selected until the user checks the provider.
+                    Some(_) if differed => report.add(Code::LlmSelectionCleared, "active.llm"),
+                    Some(model) => active_llm = selection(id, &model),
+                    None => {}
                 }
             }
-            if let Some(selected) = selected_asr.filter(|s| models.iter().any(|m| is(m, s))) {
-                active_asr = Some(selection(id, selected));
-            }
-            out.extend(capability("asr", asr_credentials, Some(models)));
-        }
-        if entry.capabilities.contains(&CapabilityKind::Llm) {
-            let mut models = source.llm_models(id, report);
-            if llm_provider == Some(id.as_str()) {
-                let model = source.llm_selection(id, &mut models);
-                // The key kept is not the one polishing used: nothing is
-                // selected until the user checks the provider.
-                if differed && model.is_some() {
-                    report.add(Code::LlmSelectionCleared, "active.llm");
-                } else if let Some(model) = model {
-                    active_llm = selection(id, &model);
-                }
-            }
-            out.extend(capability("llm", llm_credentials, models));
+            put(
+                &mut out,
+                "llm",
+                block(pick(&provider.credentials.llm, &llm), models),
+            );
         }
         providers.insert(kv(id), Value::Mapping(out));
     }
-    if selected_asr.is_some() && active_asr.is_none() {
+    src.report_residue(&added, &converted, report);
+    if selected_asr.is_some() && active_asr.is_null() {
         report.add(Code::SelectionDropped, "audio.provider");
     }
     if active_llm.is_null() && llm_provider.is_some_and(|p| !added.iter().any(|id| id == p)) {
         report.add(Code::SelectionDropped, "llm.provider");
     }
 
-    let mut out = Mapping::new();
-    out.insert(kv("config_version"), Value::from(CONFIG_VERSION));
-    out.insert(
-        kv("app"),
-        config
-            .get("app")
-            .cloned()
-            .unwrap_or(Value::Mapping(Mapping::new())),
-    );
-    out.insert(kv("audio"), source.audio_section());
-    out.insert(kv("providers"), Value::Mapping(providers));
-    let mut active = Mapping::new();
-    active.insert(kv("asr"), active_asr.unwrap_or(Value::Null));
-    active.insert(kv("llm"), active_llm);
-    out.insert(kv("active"), Value::Mapping(active));
-    // Keys of no known section are kept as they were.
-    for (key, value) in config.as_mapping().into_iter().flatten() {
-        if !key
-            .as_str()
-            .is_some_and(|key| CONVERTED_KEYS.contains(&key))
-        {
-            out.insert(key.clone(), value.clone());
-        }
-    }
-    let out = Value::Mapping(out);
+    // `app` and keys of no known section keep their place in the original map.
+    let mut root = config.as_mapping().cloned().unwrap_or_default();
+    root.remove(kv("llm"));
+    root.remove(kv("model_providers"));
+    root.insert(kv("config_version"), Value::from(CONFIG_VERSION));
+    root.insert(kv("audio"), src.audio_section());
+    root.insert(kv("providers"), Value::Mapping(providers));
+    let active = [(kv("asr"), active_asr), (kv("llm"), active_llm)];
+    root.insert(kv("active"), Value::Mapping(active.into_iter().collect()));
+    let out = Value::Mapping(root);
     serde_norway::from_value::<AppConfig>(out.clone())
         .map_err(|_| "the converted config does not have the format 2 shape".to_string())?;
     Ok(out)
@@ -228,71 +250,56 @@ impl<'a> Source<'a> {
                 })
                 .collect(),
         };
-        let customs = customs(audio, legacy, catalog, report);
         Self {
-            config,
             audio,
             llm: config.get("llm").unwrap_or(&NULL),
             catalog,
             models,
-            customs,
+            customs: customs(audio, legacy, catalog, report),
         }
     }
 
     /// The providers the old settings page listed, as `deriveAddedProviders`
     /// worked them out when the list was never saved.
-    fn added_providers(&self, report: &mut Report) -> Vec<String> {
-        let section = self.config.get("model_providers").unwrap_or(&NULL);
+    fn added_providers(&self, config: &Value, report: &mut Report) -> Vec<String> {
+        let section = config.get("model_providers").unwrap_or(&NULL);
         let ids: Vec<String> = match section.get("added").and_then(Value::as_sequence) {
             Some(list) => list
                 .iter()
                 .filter_map(Value::as_str)
-                .map(|id| canonical(id).to_string())
+                .map(String::from)
                 .collect(),
             None => {
                 let mut ids: Vec<String> =
                     DEFAULT_PROVIDERS.iter().map(|id| id.to_string()).collect();
-                if let Some(provider) = self.llm.get("provider").and_then(filled) {
-                    ids.push(canonical(provider).to_string());
-                }
+                ids.extend(self.llm.get("provider").and_then(filled).map(String::from));
                 for (key, value) in self.llm.as_mapping().into_iter().flatten() {
-                    let configured = ["url", "api_key"]
+                    if ["url", "api_key"]
                         .iter()
-                        .any(|field| value.get(*field).and_then(filled).is_some());
-                    if let (Some(key), true) = (key.as_str(), configured) {
-                        ids.push(canonical(key).to_string());
+                        .any(|f| value.get(*f).and_then(filled).is_some())
+                    {
+                        ids.extend(key.as_str().map(String::from));
                     }
                 }
-                for key in self
-                    .audio
-                    .get("credentials")
-                    .and_then(Value::as_mapping)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|(k, _)| k.as_str())
-                {
-                    ids.push(key.to_string());
-                }
-                if let Some(owner) = self
+                ids.extend(self.scoped_credential_ids().map(String::from));
+                let owner = self
                     .audio
                     .get("provider")
                     .and_then(filled)
-                    .and_then(|id| self.owner(id))
-                {
-                    ids.push(owner.to_string());
-                }
+                    .and_then(|id| self.owner(id));
+                ids.extend(owner.map(String::from));
                 ids
             }
         };
         let mut added: Vec<String> = Vec::new();
-        for (index, id) in ids.into_iter().enumerate() {
-            if self.catalog.provider(&id).is_none() {
+        for (index, id) in ids.iter().map(|id| canonical(id)).enumerate() {
+            if self.catalog.provider(id).is_none() {
                 report.add(
                     Code::UnknownProvider,
                     format!("model_providers.added[{index}]"),
                 );
-            } else if !added.contains(&id) {
-                added.push(id);
+            } else if !added.iter().any(|a| a == id) {
+                added.push(id.to_string());
             }
         }
         if section
@@ -308,12 +315,18 @@ impl<'a> Source<'a> {
         added
     }
 
-    /// Data of providers the old page no longer listed stays in the backup.
-    fn report_residue(&self, added: &[String], report: &mut Report) {
-        let known =
+    fn scoped_credential_ids(&self) -> impl Iterator<Item = &str> {
+        let scoped = self.audio.get("credentials").and_then(Value::as_mapping);
+        scoped.into_iter().flatten().filter_map(|(k, _)| k.as_str())
+    }
+
+    /// Data the conversion leaves in the backup only: providers the old page
+    /// no longer listed, and the blocks of models it did not convert.
+    fn report_residue(&self, added: &[String], converted: &BTreeSet<&str>, report: &mut Report) {
+        let dropped =
             |id: &str| self.catalog.provider(id).is_some() && !added.iter().any(|a| a == id);
         for (key, value) in self.llm.as_mapping().into_iter().flatten() {
-            let Some(id) = key.as_str().map(canonical).filter(|id| known(id)) else {
+            let Some(id) = key.as_str().map(canonical).filter(|id| dropped(id)) else {
                 continue;
             };
             let has_data = ["url", "api_key"]
@@ -327,41 +340,26 @@ impl<'a> Source<'a> {
                 report.add(Code::ProviderNotAdded, format!("llm.{id}"));
             }
         }
-        for key in self
-            .audio
-            .get("credentials")
-            .and_then(Value::as_mapping)
-            .into_iter()
-            .flatten()
-            .filter_map(|(k, _)| k.as_str())
-        {
-            if known(key) {
-                report.add(Code::ProviderNotAdded, format!("audio.credentials.{key}"));
-            }
+        for id in self.scoped_credential_ids().filter(|id| dropped(id)) {
+            report.add(Code::ProviderNotAdded, format!("audio.credentials.{id}"));
         }
         if !self.customs.is_empty() && !added.iter().any(|id| id == OPENROUTER) {
             report.add(Code::ProviderNotAdded, "audio.custom_models");
         }
-        // Blocks of models that are not converted: hidden presets and leftovers.
-        let converted: BTreeSet<&str> = added
-            .iter()
-            .filter_map(|id| self.catalog.provider(id))
-            .flat_map(|p| self.asr_ids(p))
-            .collect();
         for (index, (key, value)) in self.audio.as_mapping().into_iter().flatten().enumerate() {
-            let Some(key) = key.as_str() else { continue };
-            if AUDIO_KEYS.contains(&key) || converted.contains(key) {
+            let Some(key) = key
+                .as_str()
+                .filter(|k| !AUDIO_KEYS.contains(k) && !converted.contains(k))
+            else {
                 continue;
-            }
-            let params = value.as_mapping().is_some_and(|block| {
+            };
+            let has_params = value.as_mapping().is_some_and(|block| {
                 block
                     .keys()
                     .any(|k| k.as_str().is_some_and(|k| !CREDENTIAL_KEYS.contains(&k)))
             });
-            if !params {
-                continue;
-            }
             match self.catalog.model(key) {
+                _ if !has_params => {}
                 Some(model) if model.category == ModelCategory::Asr => {
                     report.add(Code::HiddenModelParams, format!("audio.{key}"));
                 }
@@ -383,8 +381,18 @@ impl<'a> Source<'a> {
             .or_else(|| self.catalog.model(id).and_then(|m| m.provider.as_deref()))
     }
 
-    /// The recognition models of a provider the old page showed, in its order.
-    fn asr_ids(&self, provider: &ProviderEntry) -> Vec<&str> {
+    /// The first recognition model of a provider, shown or not.
+    fn first_model(&self, id: &str) -> Option<&str> {
+        let first = self
+            .models
+            .iter()
+            .find(|m| m.category == "asr" && m.provider == Some(id));
+        first.map(|m| m.id)
+    }
+
+    /// The recognition models of a provider the old page showed, in its order,
+    /// that format 2 can hold.
+    fn asr_ids(&self, provider: &ProviderEntry, report: &mut Report) -> Vec<&str> {
         if provider.id == OPENROUTER {
             return self.customs.iter().map(|c| c.id.as_str()).collect();
         }
@@ -393,39 +401,54 @@ impl<'a> Source<'a> {
             .get("models")
             .and_then(Value::as_sequence)
             .map(|list| list.iter().filter_map(Value::as_str).collect());
-        self.models
-            .iter()
-            .filter(|m| {
-                m.category == "asr" && !m.custom && m.provider == Some(provider.id.as_str())
-            })
-            .filter(|m| visible.as_ref().is_none_or(|v| v.contains(m.id)))
-            .map(|m| m.id)
-            .collect()
-    }
-
-    fn asr_models(&self, provider: &ProviderEntry, report: &mut Report) -> Vec<Mapping> {
-        let mut models = Vec::new();
-        for id in self.asr_ids(provider) {
-            let custom = self.customs.iter().find(|c| c.id == id);
-            let catalog_entry = self.catalog.model_for(&provider.id, ModelCategory::Asr, id);
-            if custom.is_none() && catalog_entry.is_none() {
+        let mut ids = Vec::new();
+        for model in self.models.iter().filter(|m| {
+            m.category == "asr"
+                && !m.custom
+                && m.provider == Some(provider.id.as_str())
+                && visible.as_ref().is_none_or(|v| v.contains(m.id))
+        }) {
+            if self
+                .catalog
+                .model_for(&provider.id, ModelCategory::Asr, model.id)
+                .is_some()
+            {
+                ids.push(model.id);
+            } else {
                 report.add(
                     Code::ModelNotInCatalog,
                     format!("audio.models.{}", provider.id),
                 );
-                continue;
             }
+        }
+        ids
+    }
+
+    /// The entries of `ids`, with the parameters of each model's old block.
+    /// `mode` is the Volcengine recognition mode its old address carried.
+    fn asr_models(
+        &self,
+        provider: &ProviderEntry,
+        ids: &[&str],
+        mode: Option<&str>,
+        report: &mut Report,
+    ) -> Vec<Mapping> {
+        let mut models = Vec::new();
+        for (index, id) in ids.iter().copied().enumerate() {
+            let block = self.audio.get(id).and_then(Value::as_mapping);
             let mut entry = Mapping::new();
             entry.insert(kv("id"), kv(id));
-            let label = match custom {
-                Some(custom) => {
-                    entry.insert(kv("name"), kv(&custom.name));
-                    entry.insert(kv("request_model"), kv(&custom.slug));
-                    format!("providers.{OPENROUTER}.asr.models[{}]", models.len())
-                }
-                None => format!("audio.{id}"),
-            };
-            let block = self.audio.get(id).and_then(Value::as_mapping);
+            let custom = self.customs.iter().find(|c| c.id == id);
+            if let Some(custom) = custom {
+                // The page's model field edits the request model in the block.
+                let edited = block.and_then(|b| b.get(kv("model"))).and_then(filled);
+                entry.insert(kv("name"), kv(&custom.name));
+                entry.insert(kv("request_model"), kv(edited.unwrap_or(&custom.slug)));
+            }
+            let catalog_model = self
+                .catalog
+                .model_for(&provider.id, ModelCategory::Asr, id)
+                .and_then(|m| m.request_model.as_deref());
             let mut params = Mapping::new();
             for (key, value) in block.into_iter().flatten() {
                 let Some(key) = key.as_str() else { continue };
@@ -438,158 +461,63 @@ impl<'a> Source<'a> {
                             params.insert(kv("enable_ddc"), value.clone());
                         }
                     }
-                    "model" if custom.is_none() => {
-                        let catalog_model = catalog_entry.and_then(|m| m.request_model.as_deref());
+                    "model" if custom.is_some() => {}
+                    "model" => {
                         if value.as_str().is_some() && value.as_str() != catalog_model {
                             entry.insert(kv("request_model"), value.clone());
                         }
                     }
-                    "model" | "enable_keyterms" if custom.is_some() => {
-                        report.add(Code::ParamsDropped, format!("{label}.{key}"));
+                    "enable_keyterms" if custom.is_some() => {
+                        let path = format!("providers.{OPENROUTER}.asr.models[{index}].{key}");
+                        report.add(Code::ParamsDropped, path);
                     }
                     _ => {
                         params.insert(kv(key), value.clone());
                     }
                 }
             }
-            if !params.is_empty() {
-                entry.insert(kv("params"), Value::Mapping(params));
+            if let Some(mode) = mode.filter(|_| id == DOUBAO) {
+                params.insert(kv("recognition_mode"), kv(mode));
             }
+            put(&mut entry, "params", params);
             models.push(entry);
         }
         models
     }
 
-    /// The credentials of a provider as the old version resolved them, placed
-    /// in the scopes format 2 declares. Returns the shared, speech and
-    /// polishing blocks, the Volcengine recognition mode to keep, and whether
-    /// two different keys met in a shared field.
-    fn credentials(
-        &self,
-        provider: &ProviderEntry,
-        selected_asr: Option<&str>,
-        llm_provider: Option<&str>,
-        report: &mut Report,
-    ) -> (Mapping, Mapping, Mapping, Option<&'static str>, bool) {
-        let id = provider.id.as_str();
-        let asr = if provider.capabilities.contains(&CapabilityKind::Asr) {
-            self.old_asr_credentials(provider, selected_asr, report)
-        } else {
-            Mapping::new()
-        };
-        let llm = if provider.capabilities.contains(&CapabilityKind::Llm) {
-            self.old_llm_credentials(id, llm_provider, report)
-        } else {
-            Mapping::new()
-        };
-        let (mut shared, mut asr_out, mut llm_out) =
-            (Mapping::new(), Mapping::new(), Mapping::new());
-        let key_asr = asr.get(kv("api_key")).and_then(filled);
-        let key_llm = llm.get(kv("api_key")).and_then(filled);
-        let mut differed = false;
-        for field in &provider.credentials.shared.fields {
-            let field = field.key.as_str();
-            let (from_asr, from_llm) = (asr.get(kv(field)), llm.get(kv(field)));
-            // The first key in speech, polishing order wins, and every other
-            // shared field (the OpenRouter address) comes from the same side.
-            let (kept, other) = if key_asr.is_some() || key_llm.is_none() {
-                (from_asr, from_llm)
-            } else {
-                (from_llm, from_asr)
-            };
-            let value = if key_asr.is_none() && key_llm.is_none() {
-                kept.or(other)
-            } else {
-                kept
-            };
-            if field == "api_key" {
-                if let (Some(a), Some(l)) = (key_asr, key_llm) {
-                    if a != l {
-                        differed = true;
-                        report.add(
-                            Code::SharedKeyDiffered,
-                            format!("providers.{id}.credentials.api_key"),
-                        );
-                    }
-                }
-            } else if normalized(value) != normalized(other) && other.is_some() {
-                report.add(
-                    Code::SharedUrlDiffered,
-                    format!("providers.{id}.credentials.{field}"),
-                );
-            }
-            if let Some(value) = value {
-                shared.insert(kv(field), value.clone());
-            }
-        }
-        let mut mode = None;
-        for field in &provider.credentials.asr.fields {
-            let field = field.key.as_str();
-            if id == "bytedance" && field == "url" {
-                let (url, found) =
-                    doubao_url(&asr, self.audio.get(DOUBAO).unwrap_or(&NULL), report);
-                mode = found;
-                if let Some(url) = url {
-                    asr_out.insert(kv("url"), url);
-                }
-            } else if let Some(value) = asr.get(kv(field)) {
-                asr_out.insert(kv(field), value.clone());
-            }
-        }
-        for field in &provider.credentials.llm.fields {
-            if let Some(value) = llm.get(kv(&field.key)) {
-                llm_out.insert(kv(&field.key), value.clone());
-            }
-        }
-        (shared, asr_out, llm_out, mode, differed)
-    }
-
-    /// Speech credentials as the old runtime resolved them for one model: the
-    /// selected one when it is this provider's, else the first it listed.
+    /// Speech credentials as the old runtime resolved them for `model`:
     /// `audio.credentials.<id>` wins over the model's own block, key by key.
     fn old_asr_credentials(
         &self,
         provider: &ProviderEntry,
-        selected: Option<&str>,
+        model: Option<&str>,
         report: &mut Report,
     ) -> Mapping {
         let id = provider.id.as_str();
-        let model = selected
-            .filter(|s| self.owner(s) == Some(id))
-            .or_else(|| self.asr_ids(provider).first().copied())
-            .or_else(|| {
-                self.models
-                    .iter()
-                    .find(|m| m.category == "asr" && m.provider == Some(id))
-                    .map(|m| m.id)
-            });
-        let scoped = self
-            .audio
-            .get("credentials")
-            .and_then(|c| c.get(id))
-            .and_then(Value::as_mapping);
-        let block = model
-            .and_then(|m| self.audio.get(m))
-            .and_then(Value::as_mapping);
         let mut out = Mapping::new();
-        let declared = provider
-            .credentials
-            .shared
-            .fields
-            .iter()
-            .chain(&provider.credentials.asr.fields);
-        for key in declared.map(|f| f.key.as_str()).chain(["url_base"]) {
-            if let Some(value) = scoped
-                .and_then(|s| s.get(kv(key)))
-                .or_else(|| block.and_then(|b| b.get(kv(key))))
-            {
+        if !provider.capabilities.contains(&CapabilityKind::Asr) {
+            return out;
+        }
+        let scoped = self.audio.get("credentials").and_then(|c| c.get(id));
+        let block = model.and_then(|m| self.audio.get(m));
+        let keys = fields(&provider.credentials.shared).chain(fields(&provider.credentials.asr));
+        for key in keys.chain(["url_base"]) {
+            let sources = [
+                scoped.and_then(|s| s.get(key)),
+                block.and_then(|b| b.get(key)),
+            ];
+            if let Some(value) = credential(&sources, id, key, report) {
                 out.insert(kv(key), value.clone());
             }
         }
-        let stray = scoped.into_iter().flatten().any(|(k, _)| {
-            k.as_str()
-                .is_some_and(|k| k != "url_base" && !provider.is_credential(k))
-        });
+        let stray = scoped
+            .and_then(Value::as_mapping)
+            .into_iter()
+            .flatten()
+            .any(|(k, _)| {
+                k.as_str()
+                    .is_some_and(|k| k != "url_base" && !provider.is_credential(k))
+            });
         if stray {
             report.add(Code::ParamsDropped, format!("audio.credentials.{id}"));
         }
@@ -606,14 +534,16 @@ impl<'a> Source<'a> {
         let mut out = Mapping::new();
         for key in ["url", "api_key"] {
             let own = section.get(key);
-            let value = if custom_present || own.and_then(filled).is_some() {
-                own
-            } else if active == Some(id) && self.llm.get(key).is_some_and(Value::is_string) {
-                self.llm.get(key)
+            let top = self
+                .llm
+                .get(key)
+                .filter(|_| active == Some(id) && !custom_present);
+            let sources = if custom_present || own.and_then(filled).is_some() || top.is_none() {
+                [own, None]
             } else {
-                own
+                [top, own]
             };
-            if let Some(value) = value {
+            if let Some(value) = credential(&sources, id, key, report) {
                 out.insert(kv(key), value.clone());
             }
         }
@@ -635,8 +565,13 @@ impl<'a> Source<'a> {
 
     /// The polishing models of a provider. `None` when it never had a list.
     fn llm_models(&self, id: &str, report: &mut Report) -> Option<Vec<Mapping>> {
-        let section = self.llm_section(id);
-        let entries = match section.get("models") {
+        let cached = |model_id: &str| {
+            self.models
+                .iter()
+                .find(|m| m.category == "llm" && m.provider == Some(id) && m.id == model_id)
+                .and_then(|m| m.request_model)
+        };
+        let entries = match self.llm_section(id).get("models") {
             Some(Value::Sequence(entries)) => entries,
             None | Some(Value::Null) => {
                 // No list: the old page showed the cached registry presets.
@@ -645,10 +580,10 @@ impl<'a> Source<'a> {
                     .iter()
                     .filter(|m| m.category == "llm" && m.provider == Some(id))
                     .map(|m| {
-                        let mut entry = Mapping::new();
-                        entry.insert(kv("id"), kv(m.id));
-                        entry.insert(kv("request_model"), kv(m.request_model.unwrap_or(m.id)));
-                        entry
+                        let request = m.request_model.unwrap_or(m.id);
+                        [(kv("id"), kv(m.id)), (kv("request_model"), kv(request))]
+                            .into_iter()
+                            .collect()
                     })
                     .collect();
                 return (!presets.is_empty()).then_some(presets);
@@ -658,9 +593,14 @@ impl<'a> Source<'a> {
                 return None;
             }
         };
-        let mut models = Vec::new();
+        let mut models: Vec<Mapping> = Vec::new();
         for (index, entry) in entries.iter().enumerate() {
-            let Some(model_id) = entry.get("id").and_then(filled) else {
+            let Some(model_id) = entry
+                .get("id")
+                .and_then(filled)
+                .filter(|m| !models.iter().any(|e| is(e, m)))
+            else {
+                // Unnamed, or a second row of the same model: the first wins.
                 report.add(Code::LlmEntryDropped, format!("llm.{id}.models[{index}]"));
                 continue;
             };
@@ -669,13 +609,11 @@ impl<'a> Source<'a> {
             if let Some(name) = entry.get("name").filter(|n| n.is_string()) {
                 out.insert(kv("name"), name.clone());
             }
-            let request = entry.get("model_id").and_then(filled).or_else(|| {
-                self.models
-                    .iter()
-                    .find(|m| m.category == "llm" && m.provider == Some(id) && m.id == model_id)
-                    .and_then(|m| m.request_model)
-            });
-            if let Some(request) = request {
+            if let Some(request) = entry
+                .get("model_id")
+                .and_then(filled)
+                .or_else(|| cached(model_id))
+            {
                 out.insert(kv("request_model"), kv(request));
             }
             if let Some(params) = entry.get("params").filter(|p| p.is_mapping()) {
@@ -690,35 +628,26 @@ impl<'a> Source<'a> {
     /// the provider's single model string, else the first entry.
     fn llm_selection(&self, id: &str, models: &mut Option<Vec<Mapping>>) -> Option<String> {
         let has = |models: &Option<Vec<Mapping>>, name: &str| {
-            models
-                .iter()
-                .flatten()
-                .any(|m| m.get(kv("id")).and_then(Value::as_str) == Some(name))
+            models.iter().flatten().any(|m| is(m, name))
         };
         if let Some(default) = self.llm.get("default_model").and_then(filled) {
             if has(models, default) {
                 return Some(default.to_string());
             }
         }
-        let single = self
-            .llm_section(id)
-            .get("model")
-            .and_then(filled)
-            .or_else(|| self.llm.get("model").and_then(filled));
-        if let Some(single) = single {
+        let single = self.llm_section(id).get("model").and_then(filled);
+        if let Some(single) = single.or_else(|| self.llm.get("model").and_then(filled)) {
             if !has(models, single) {
-                let mut entry = Mapping::new();
-                entry.insert(kv("id"), kv(single));
+                let entry = [(kv("id"), kv(single))].into_iter().collect();
                 models.get_or_insert_with(Vec::new).push(entry);
             }
             return Some(single.to_string());
         }
-        models
-            .iter()
-            .flatten()
-            .next()
-            .and_then(|m| m.get(kv("id")).and_then(Value::as_str))
-            .map(str::to_string)
+        let first = models.iter().flatten().next();
+        first
+            .and_then(|m| m.get(kv("id")))
+            .and_then(Value::as_str)
+            .map(String::from)
     }
 
     fn audio_section(&self) -> Value {
@@ -734,9 +663,7 @@ impl<'a> Source<'a> {
             }
         }
         let mut audio = Mapping::new();
-        if !defaults.is_empty() {
-            audio.insert(kv("asr_defaults"), Value::Mapping(defaults));
-        }
+        put(&mut audio, "asr_defaults", defaults);
         Value::Mapping(audio)
     }
 }
@@ -752,19 +679,12 @@ fn customs(
 ) -> Vec<Custom> {
     let mut found: Vec<Custom> = Vec::new();
     let mut keep = |custom: Option<Custom>, path: String, report: &mut Report| match custom {
-        Some(c) if catalog.model(&c.id).is_none() && !found.iter().any(|f| f.id == c.id) => {
-            found.push(c)
-        }
         Some(c) if found.iter().any(|f| f.id == c.id) => {}
+        Some(c) if catalog.model(&c.id).is_none() => found.push(c),
         _ => report.add(Code::RegistryEntryUnrecognised, path),
     };
-    for (index, entry) in audio
-        .get("custom_models")
-        .and_then(Value::as_sequence)
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
+    let yaml = audio.get("custom_models").and_then(Value::as_sequence);
+    for (index, entry) in yaml.into_iter().flatten().enumerate() {
         let custom = (|| {
             let slug = entry.get("model").and_then(filled)?;
             Some(Custom {
@@ -779,14 +699,13 @@ fn customs(
         })();
         keep(custom, format!("audio.custom_models[{index}]"), report);
     }
-    for (index, entry) in legacy
+    let json = legacy
         .and_then(|r| r.get("models"))
-        .and_then(Json::as_array)
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .filter(|(_, m)| m.get("custom").and_then(Json::as_bool) == Some(true))
-    {
+        .and_then(Json::as_array);
+    for (index, entry) in json.into_iter().flatten().enumerate() {
+        if entry.get("custom").and_then(Json::as_bool) != Some(true) {
+            continue;
+        }
         let custom = (|| {
             if text(entry.get("engine")) != Some(OPENROUTER) {
                 return None;
@@ -803,80 +722,95 @@ fn customs(
     found
 }
 
-fn text(value: Option<&Json>) -> Option<&str> {
-    value
-        .and_then(Json::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+/// The first stored value among `sources`. Only text is a credential:
+/// anything else counts as unset and is reported by its field path.
+fn credential<'v>(
+    sources: &[Option<&'v Value>],
+    provider: &str,
+    key: &str,
+    report: &mut Report,
+) -> Option<&'v Value> {
+    for value in sources.iter().flatten() {
+        if value.is_string() {
+            return Some(value);
+        }
+        report.add(
+            Code::CredentialNotText,
+            format!("providers.{provider}.credentials.{key}"),
+        );
+    }
+    None
 }
 
 /// The Volcengine address as v2.1.9 built it, split into the base format 2
-/// stores and the recognition mode, when it is not the catalog default.
+/// stores and the recognition mode, when that is not the catalog default.
 fn doubao_url(
     credentials: &Mapping,
     block: &Value,
     report: &mut Report,
 ) -> (Option<Value>, Option<&'static str>) {
-    let mode_of = |url: &str| -> Option<&'static str> {
+    let split = |url: &str| -> (String, Option<&'static str>) {
         let url = url.trim().trim_end_matches('/');
-        if url.ends_with(&format!("/{NOSTREAM}")) {
-            Some(NOSTREAM)
-        } else if url.ends_with(&format!("/{ASYNC}")) {
-            Some(ASYNC)
-        } else {
-            None
+        for mode in [NOSTREAM, ASYNC] {
+            if let Some(base) = url.strip_suffix(&format!("/{mode}")) {
+                return (base.to_string(), Some(mode).filter(|m| *m == NOSTREAM));
+            }
         }
+        (url.to_string(), None)
     };
-    let strip = |url: &str| -> String {
-        let url = url.trim().trim_end_matches('/');
-        [NOSTREAM, ASYNC]
-            .iter()
-            .find_map(|mode| url.strip_suffix(&format!("/{mode}")))
-            .unwrap_or(url)
-            .to_string()
-    };
-    let keep_mode = |mode: Option<&'static str>| mode.filter(|m| *m == NOSTREAM);
     if let Some(base) = credentials.get(kv("url_base")).and_then(filled) {
         // The base came with the mode of the model's own address.
-        let model_url = block
-            .get("url")
+        let model_url = block.get("url").or_else(|| credentials.get(kv("url")));
+        let mode = model_url
             .and_then(Value::as_str)
-            .or_else(|| credentials.get(kv("url")).and_then(Value::as_str))
-            .unwrap_or("");
-        return (Some(kv(&strip(base))), keep_mode(mode_of(model_url)));
+            .and_then(|url| split(url).1);
+        return (Some(kv(&split(base).0)), mode);
     }
     let Some(url) = credentials.get(kv("url")).and_then(Value::as_str) else {
         return (None, None);
     };
-    if url.trim().is_empty() {
-        return (Some(kv("")), None);
-    }
-    let mode = mode_of(url);
-    if mode.is_none() {
+    let trimmed = url.trim().trim_end_matches('/');
+    let known = [NOSTREAM, ASYNC]
+        .iter()
+        .any(|m| trimmed.ends_with(&format!("/{m}")));
+    if !trimmed.is_empty() && !known {
         report.add(
             Code::DoubaoUrlPathChanged,
             "providers.bytedance.asr.credentials.url",
         );
     }
-    (Some(kv(&strip(url))), keep_mode(mode))
+    let (base, mode) = split(url);
+    (Some(kv(&base)), mode)
 }
 
-/// A capability block. Speech lists are written when they hold a model;
-/// a polishing list also when it was saved empty.
-fn capability(name: &str, credentials: Mapping, models: Option<Vec<Mapping>>) -> Mapping {
+/// A capability block, or an empty mapping when it holds nothing.
+fn block(credentials: Mapping, models: Option<Vec<Mapping>>) -> Mapping {
     let mut block = Mapping::new();
-    if !credentials.is_empty() {
-        block.insert(kv("credentials"), Value::Mapping(credentials));
+    put(&mut block, "credentials", credentials);
+    if let Some(models) = models {
+        block.insert(
+            kv("models"),
+            Value::Sequence(models.into_iter().map(Value::Mapping).collect()),
+        );
     }
-    if let Some(models) = models.filter(|m| !m.is_empty() || name == "llm") {
-        let models = models.into_iter().map(Value::Mapping).collect();
-        block.insert(kv("models"), Value::Sequence(models));
+    block
+}
+
+/// Insert a mapping under `key` unless it is empty.
+fn put(out: &mut Mapping, key: &str, value: Mapping) {
+    if !value.is_empty() {
+        out.insert(kv(key), Value::Mapping(value));
     }
-    let mut out = Mapping::new();
-    if !block.is_empty() {
-        out.insert(kv(name), Value::Mapping(block));
-    }
-    out
+}
+
+/// The values of a scope's declared fields found in `from`.
+fn pick(spec: &CredentialSpec, from: &Mapping) -> Mapping {
+    let found = fields(spec).filter_map(|f| Some((kv(f), from.get(kv(f))?.clone())));
+    found.collect()
+}
+
+fn fields(spec: &CredentialSpec) -> impl Iterator<Item = &str> {
+    spec.fields.iter().map(|field| field.key.as_str())
 }
 
 fn is(entry: &Mapping, id: &str) -> bool {
@@ -884,10 +818,11 @@ fn is(entry: &Mapping, id: &str) -> bool {
 }
 
 fn selection(provider: &str, model: &str) -> Value {
-    let mut out = Mapping::new();
-    out.insert(kv("provider"), kv(provider));
-    out.insert(kv("model_id"), kv(model));
-    Value::Mapping(out)
+    Value::Mapping(
+        [(kv("provider"), kv(provider)), (kv("model_id"), kv(model))]
+            .into_iter()
+            .collect(),
+    )
 }
 
 fn canonical(id: &str) -> &str {
@@ -903,11 +838,21 @@ fn filled(value: &Value) -> Option<&str> {
     value.as_str().filter(|s| !s.trim().is_empty())
 }
 
+fn text_of<'m>(map: &'m Mapping, key: &str) -> Option<&'m str> {
+    map.get(kv(key)).and_then(filled)
+}
+
+fn text(value: Option<&Json>) -> Option<&str> {
+    value
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// An address for comparison: blank counts as the catalog default.
 fn normalized(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(filled)
-        .map(|url| url.trim().trim_end_matches('/').to_ascii_lowercase())
+    let url = value.and_then(filled)?;
+    Some(url.trim().trim_end_matches('/').to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -1441,5 +1386,45 @@ model_providers:
         let (_, _, report) = upgrade(&yaml, None);
         assert!(report.items.len() >= 4);
         assert!(!serde_json::to_string(&report).unwrap().contains(secret));
+    }
+
+    #[test]
+    fn an_openrouter_model_edited_in_the_old_page_keeps_its_id_and_asks_for_the_edit() {
+        let yaml = "config_version: 1\naudio:\n  provider: openrouter-a\n  openrouter-a: {model: vendor/edited, language: en}\nmodel_providers:\n  added: [openrouter]\n";
+        let registry = legacy_registry(json!([custom("openrouter-a", "vendor/a")]));
+        let (config, _, report) = upgrade(yaml, Some(registry));
+        let catalog = crate::model::with_defined_models(fixtures::registry(), &config);
+        let resolved = resolve_active(&config, &catalog, CapabilityKind::Asr).unwrap();
+        assert_eq!(resolved.id(), "openrouter-a");
+        assert_eq!(resolved.request_model(), "vendor/edited");
+        assert_eq!(resolved.user_params()["language"].as_str(), Some("en"));
+        assert!(!report.has(Code::ParamsDropped));
+    }
+
+    #[test]
+    fn malformed_credentials_count_as_unset_and_duplicate_rows_keep_the_first() {
+        let yaml = "config_version: 1\naudio:\n  provider: ''\n  credentials:\n    qwen: {api_key: false, url: 7}\nllm:\n  provider: deepseek\n  deepseek: {api_key: [x], models: [{id: m, name: First}, {id: m, name: Second}]}\nmodel_providers:\n  added: [qwen, deepseek]\n";
+        let (config, _, report) = upgrade(yaml, None);
+        let qwen = config.provider("qwen").unwrap();
+        assert!(
+            qwen.credentials.is_empty()
+                && qwen.asr.as_ref().is_none_or(|a| a.credentials.is_empty())
+        );
+        let deepseek = config.provider("deepseek").unwrap().llm.as_ref().unwrap();
+        assert!(deepseek.credentials.is_empty());
+        assert_eq!(deepseek.models().len(), 1);
+        assert_eq!(deepseek.models()[0].name.as_deref(), Some("First"));
+        assert!(report.has(Code::CredentialNotText) && report.has(Code::LlmEntryDropped));
+    }
+
+    #[test]
+    fn an_explicitly_empty_speech_list_stays_empty() {
+        let yaml = "config_version: 1\naudio: {provider: '', models: []}\nmodel_providers:\n  added: [local_asr]\n";
+        let (_, out, _) = upgrade(yaml, None);
+        let written = serde_norway::to_string(&out["providers"]).unwrap();
+        assert!(
+            written.contains("local_asr:\n  asr:\n    models: []"),
+            "{written}"
+        );
     }
 }

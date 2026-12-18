@@ -305,27 +305,37 @@ mod tests {
             (".migration_state", "{}"),
             ("registry.json", REGISTRY),
             ("prompts.json", "[]"),
+            // Older backups and archives are never replaced.
+            ("config.before-v2.yaml", "older backup"),
+            ("registry.before-v2.json", "older archive"),
         ]);
         assert!(run(&p.data, &p.resources, None).unwrap());
         assert_eq!(
             names(&p.data),
             [
                 ".migration_state",
+                "config.before-v2.1.yaml",
                 "config.before-v2.yaml",
                 "config.yaml",
                 "prompts.json",
+                "registry.before-v2.1.json",
                 "registry.before-v2.json",
                 "upgrade-v2.report.json"
             ]
         );
-        assert_eq!(read(&p.data.join("config.before-v2.yaml")), RELEASED);
-        assert_eq!(read(&p.data.join("registry.before-v2.json")), REGISTRY);
+        assert_eq!(read(&p.data.join("config.before-v2.yaml")), "older backup");
+        assert_eq!(read(&p.data.join("config.before-v2.1.yaml")), RELEASED);
+        assert_eq!(
+            read(&p.data.join("registry.before-v2.json")),
+            "older archive"
+        );
+        assert_eq!(read(&p.data.join("registry.before-v2.1.json")), REGISTRY);
         let report: serde_json::Value =
             serde_json::from_str(&read(&p.data.join("upgrade-v2.report.json"))).unwrap();
         assert_eq!(report["from_format"], 1);
         #[cfg(unix)]
         for name in [
-            "config.before-v2.yaml",
+            "config.before-v2.1.yaml",
             "config.yaml",
             "upgrade-v2.report.json",
         ] {
@@ -350,7 +360,7 @@ mod tests {
         let upgraded = read(&p.data.join("config.yaml"));
         assert!(!run(&p.data, &p.resources, None).unwrap());
         assert_eq!(read(&p.data.join("config.yaml")), upgraded);
-        assert_eq!(names(&p.data).len(), 6);
+        assert_eq!(names(&p.data).len(), 8);
     }
 
     #[test]
@@ -371,8 +381,33 @@ mod tests {
             config.active.asr.as_ref().unwrap().model_id,
             "doubao-streaming"
         );
+        assert!(read(&p.data.join("upgrade-v2.report.json")).contains("LLM_URL_KEPT"));
+        assert_eq!(read(&p.data.join("config.before-v2.yaml")), original);
+    }
+
+    /// Values the report must never carry, stored where the conversion drops
+    /// or reports them; the settings page then saves the result unchanged.
+    #[test]
+    fn the_report_holds_no_stored_values_and_the_settings_page_saves_the_upgrade() {
+        let original = "config_version: 1\naudio:\n  provider: sentinel-block\n  sentinel-block: {sentinel-param: sentinel-value}\n  custom_models: [{id: sentinel-id}]\n  credentials:\n    qwen: {api_key: sentinel-key, url: [sentinel-url]}\nllm:\n  provider: deepseek\n  deepseek: {api_key: {sentinel: 1}, models: [{id: m}, {id: m, name: sentinel-name}]}\nmodel_providers:\n  added: [qwen, deepseek, sentinel-provider]\n";
+        let p = profile(&[("config.yaml", original), (".migration_state", "{}")]);
+        assert!(run(&p.data, &p.resources, None).unwrap());
+        let manager = crate::config::ConfigManager::new(&p.data, &p.resources);
+        let editable = manager.get_editable_config().unwrap();
+        manager.save_config(&editable).unwrap();
+        let config = manager.load_config().unwrap();
+        let qwen = config.provider("qwen").unwrap();
+        assert_eq!(qwen.credentials["api_key"].as_str(), Some("sentinel-key"));
+
         let report = read(&p.data.join("upgrade-v2.report.json"));
-        assert!(report.contains("LLM_URL_KEPT") && !report.contains("token"));
+        assert!(!report.contains("sentinel"), "{report}");
+        for code in [
+            "CREDENTIAL_NOT_TEXT",
+            "LLM_ENTRY_DROPPED",
+            "UNKNOWN_PROVIDER",
+        ] {
+            assert!(report.contains(code), "{code}");
+        }
         assert_eq!(read(&p.data.join("config.before-v2.yaml")), original);
     }
 
@@ -400,24 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn backups_and_archives_never_replace_a_different_file() {
-        let p = profile(&[
-            ("config.yaml", RELEASED),
-            (".migration_state", "{}"),
-            ("registry.json", REGISTRY),
-            ("config.before-v2.yaml", "older backup"),
-            ("registry.before-v2.json", "older archive"),
-        ]);
-        assert!(run(&p.data, &p.resources, None).unwrap());
-        assert_eq!(read(&p.data.join("config.before-v2.yaml")), "older backup");
-        assert_eq!(read(&p.data.join("config.before-v2.1.yaml")), RELEASED);
-        assert_eq!(
-            read(&p.data.join("registry.before-v2.json")),
-            "older archive"
-        );
-        assert_eq!(read(&p.data.join("registry.before-v2.1.json")), REGISTRY);
-
-        // A same backup is reused; a copy left by an interrupted archive goes.
+    fn a_same_backup_is_reused_and_an_interrupted_archive_finishes() {
         let q = profile(&[
             ("config.yaml", RELEASED),
             (".migration_state", "{}"),
