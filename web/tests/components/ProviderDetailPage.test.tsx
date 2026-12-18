@@ -151,7 +151,7 @@ beforeEach(() => {
   };
   // Whole-config saves as the settings provider runs them: one at a time, and
   // each built from the config the one before it loaded.
-  let queue = Promise.resolve();
+  let queue: Promise<unknown> = Promise.resolve();
   mocks.replace.mockImplementation((build: (current: Rec) => unknown) => {
     const pending = queue.then(async () => {
       const next = build(mocks.config) as Rec;

@@ -44,6 +44,11 @@ import {
 
 type Rec = Record<string, unknown>;
 const rec = (value: unknown): Rec => (value && typeof value === "object" ? (value as Rec) : {});
+/** The first LLM entry of the Qwen provider in a config. */
+const firstQwenLlmEntry = (config: Rec): Rec => {
+  const models = rec(rec(rec(config.providers).qwen).llm).models;
+  return rec(Array.isArray(models) ? models[0] : undefined);
+};
 
 const PROVIDERS: RegistryProvider[] = [
   {
@@ -692,7 +697,7 @@ describe("editing saved LLM entries without dropping private parameters", () => 
     expect(view.params).toEqual({ temperature: 0.2 });
     expect(view.autoReasoningStep).toBe("low");
     const next = withLlmEntryEdit(base, "qwen", { ...toModelEntry(view), name: "New name" });
-    expect(rec(rec(rec(rec(next.providers).qwen).llm).models as Rec[])[0]).toEqual({
+    expect(firstQwenLlmEntry(next)).toEqual({
       id: "m1",
       name: "New name",
       request_model: "vendor/old",
@@ -708,7 +713,7 @@ describe("editing saved LLM entries without dropping private parameters", () => 
     const view = llmModelViews(empty, "qwen", [])[0];
     expect(view.params).toBeUndefined();
     const next = withLlmEntryEdit(empty, "qwen", { ...toModelEntry(view), name: "Renamed" });
-    const entry = rec(rec(rec(rec(next.providers).qwen).llm).models as Rec[])[0];
+    const entry = firstQwenLlmEntry(next);
     expect(entry).toEqual({ id: "m1", name: "Renamed", params: {} });
     expect(Object.hasOwn(entry, "params")).toBe(true);
   });
@@ -719,7 +724,7 @@ describe("editing saved LLM entries without dropping private parameters", () => 
       ...toModelEntry(view),
       params: { ...view.params, temperature: 0.6 },
     });
-    const entry = rec(rec(rec(rec(next.providers).qwen).llm).models as Rec[])[0];
+    const entry = firstQwenLlmEntry(next);
     expect(rec(entry.params)).toEqual({ temperature: 0.6, unknown_option: true });
   });
 
@@ -764,7 +769,7 @@ describe("editing saved LLM entries without dropping private parameters", () => 
     const view = llmModelViews(config, "qwen", [])[0];
     expect(view.params).toEqual({ temperature: 0.2 });
     const next = withLlmEntryEdit(config, "qwen", { ...toModelEntry(view), name: "Renamed" });
-    const entry = rec(rec(rec(rec(next.providers).qwen).llm).models as Rec[])[0];
+    const entry = firstQwenLlmEntry(next);
     expect(entry).toEqual({
       id: "m1",
       name: "Renamed",
@@ -792,13 +797,13 @@ describe("editing saved LLM entries without dropping private parameters", () => 
       ...toModelEntry(view),
       params: { temperature: 0.6 },
     });
-    const entry = rec(rec(rec(rec(next.providers).qwen).llm).models as Rec[])[0];
+    const entry = firstQwenLlmEntry(next);
     expect(rec(entry.params)).toEqual({ reasoning_effort: "ultra", temperature: 0.6 });
   });
 
   test("reset clears request_model and params but keeps the name", () => {
     const next = withLlmEntryReset(base, "qwen", "m1");
-    const entry = rec(rec(rec(rec(next.providers).qwen).llm).models as Rec[])[0];
+    const entry = firstQwenLlmEntry(next);
     expect(entry).toEqual({ id: "m1", name: "Old name", extra_entry_field: "kept" });
     expect(Object.hasOwn(entry, "params")).toBe(false);
     expect(Object.hasOwn(entry, "request_model")).toBe(false);

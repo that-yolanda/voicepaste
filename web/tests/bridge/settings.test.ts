@@ -252,7 +252,7 @@ describe("settings bridge — data methods", () => {
   });
 
   it("recordAutoReasoningStep refuses a result without request identity", async () => {
-    invoke.mockClear();
+    mockInvoke.mockClear();
     await expect(recordAutoReasoningStep("qwen", "m1", null, "low")).resolves.toBe(false);
     await expect(
       recordAutoReasoningStep("qwen", "m1", null, "low", {
