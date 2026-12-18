@@ -389,7 +389,7 @@ mod tests {
     /// or reports them; the settings page then saves the result unchanged.
     #[test]
     fn the_report_holds_no_stored_values_and_the_settings_page_saves_the_upgrade() {
-        let original = "config_version: 1\naudio:\n  provider: sentinel-block\n  sentinel-block: {sentinel-param: sentinel-value}\n  custom_models: [{id: sentinel-id}]\n  credentials:\n    qwen: {api_key: sentinel-key, url: [sentinel-url]}\nllm:\n  provider: deepseek\n  deepseek: {api_key: {sentinel: 1}, models: [{id: m}, {id: m, name: sentinel-name}]}\nmodel_providers:\n  added: [qwen, deepseek, sentinel-provider]\n";
+        let original = "config_version: 1\naudio:\n  provider: sentinel-block\n  sentinel-block: {sentinel-param: sentinel-value}\n  custom_models: [{id: sentinel-id}]\n  credentials:\n    qwen: {api_key: sentinel-key, url: [sentinel-url]}\nllm:\n  provider: deepseek\n  deepseek: {api_key: {sentinel: 1}, models: [{id: m, params: {api_key: sentinel-param-key}}, {id: m, name: sentinel-name}]}\nmodel_providers:\n  added: [qwen, deepseek, sentinel-provider]\n";
         let p = profile(&[("config.yaml", original), (".migration_state", "{}")]);
         assert!(run(&p.data, &p.resources, None).unwrap());
         let manager = crate::config::ConfigManager::new(&p.data, &p.resources);

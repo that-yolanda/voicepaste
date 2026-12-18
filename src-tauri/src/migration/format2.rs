@@ -177,7 +177,7 @@ pub(super) fn convert(
             put(&mut out, "asr", block(credentials, models));
         }
         if serves(CapabilityKind::Llm) {
-            let mut models = src.llm_models(id, report);
+            let mut models = src.llm_models(provider, report);
             if llm_provider == Some(id) {
                 match src.llm_selection(id, &mut models) {
                     // The key kept is not the one polishing used: nothing is
@@ -569,7 +569,8 @@ impl<'a> Source<'a> {
     }
 
     /// The polishing models of a provider. `None` when it never had a list.
-    fn llm_models(&self, id: &str, report: &mut Report) -> Option<Vec<Mapping>> {
+    fn llm_models(&self, provider: &ProviderEntry, report: &mut Report) -> Option<Vec<Mapping>> {
+        let id = provider.id.as_str();
         let cached = |model_id: &str| {
             self.models
                 .iter()
@@ -621,8 +622,18 @@ impl<'a> Source<'a> {
             {
                 out.insert(kv("request_model"), kv(request));
             }
-            if let Some(params) = entry.get("params").filter(|p| p.is_mapping()) {
-                out.insert(kv("params"), params.clone());
+            if let Some(mut params) = entry.get("params").and_then(Value::as_mapping).cloned() {
+                params.retain(|key, _| {
+                    let credential = key.as_str().is_some_and(|k| provider.is_credential(k));
+                    if credential {
+                        report.add(
+                            Code::ParamsDropped,
+                            format!("llm.{id}.models[{index}].params"),
+                        );
+                    }
+                    !credential
+                });
+                out.insert(kv("params"), Value::Mapping(params));
             }
             models.push(out);
         }
