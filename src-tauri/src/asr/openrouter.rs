@@ -52,8 +52,7 @@ impl OpenRouterAsrConfig {
     /// address and key. A value of the wrong shape is refused here rather than
     /// silently replaced by a default at runtime.
     pub(crate) fn settings(merged: &Value) -> Result<Self, AppError> {
-        serde_json::from_value(merged.clone())
-            .map_err(|_| AppError::new(AppErrorCode::AsrConfigInvalid))
+        serde_json::from_value(merged.clone()).map_err(super::settings_error)
     }
 
     /// Whether the request can be formed: the model, the address and the two

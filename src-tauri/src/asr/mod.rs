@@ -84,6 +84,23 @@ pub(crate) fn check_settings(model: &ResolvedModel) -> Result<(), AppError> {
     }
 }
 
+/// An adapter could not read its settings from a model's resolved settings.
+/// A missing field is named, so [`ResolvedModel::locate`] points at the
+/// provider, the model and the field; any other mismatch stays unspecific, as
+/// its message may quote a value.
+pub(crate) fn settings_error(error: serde_json::Error) -> AppError {
+    let message = error.to_string();
+    match message
+        .strip_prefix("missing field `")
+        .and_then(|rest| rest.split('`').next())
+    {
+        Some(field) => {
+            AppError::new(AppErrorCode::AsrConfigFieldInvalid).with_param("field", field)
+        }
+        None => AppError::new(AppErrorCode::AsrConfigInvalid),
+    }
+}
+
 /// Whether the provider lets the user define recognition models, which the
 /// bundled catalog holds none of. Such a provider's entry is described by its
 /// `request_model`; any other provider only offers built-in models.
@@ -276,8 +293,10 @@ mod tests {
             engines.insert(entry.engine.clone());
             // No key is set: whether one is needed is the engine's report when a
             // session starts, not a reason to refuse the model here.
-            check_settings(&model)
-                .unwrap_or_else(|error| panic!("{}: {} {:?}", entry.id, error.code, error.params));
+            if let Err(error) = check_settings(&model) {
+                let error = model.locate(error);
+                panic!("{provider}/{}: {} {:?}", entry.id, error.code, error.params);
+            }
             if let Some(engine) = model.engine() {
                 // The local engine reads its settings as one object without a
                 // struct of its own; the online engines have one each.
@@ -324,14 +343,14 @@ mod tests {
     }
 
     /// An adapter that fills in nothing on its own is given every field by the
-    /// catalog. A field missing here would silently use the code's default.
+    /// catalog. A field missing here would make the model unusable.
     #[test]
     fn a_catalog_entry_declares_every_parameter_its_adapter_reads() {
         let registry = fixtures::registry();
         for entry in registry
             .models
             .iter()
-            .filter(|model| model.engine == "volcengine")
+            .filter(|model| matches!(model.engine.as_str(), "volcengine" | "elevenlabs"))
         {
             let provider = entry.provider.as_deref().unwrap();
             let config = fixtures::selected(provider, CapabilityKind::Asr, &entry.id);
@@ -343,13 +362,52 @@ mod tests {
             )
             .unwrap();
             let merged = model.merged();
-            for field in fields_of::<doubao::DoubaoStreamingConfig>() {
+            for field in adapter_fields(&entry.engine) {
                 assert!(
                     merged.get(&field).is_some(),
-                    "{}: the catalog does not declare {field}",
+                    "{provider}/{}: the catalog does not declare {field}",
                     entry.id
                 );
             }
+        }
+    }
+
+    /// A catalog entry that leaves out a field its adapter needs is refused
+    /// when a save or a recording reads it, naming the provider, the model and
+    /// the field.
+    #[test]
+    fn a_catalog_entry_missing_a_required_field_is_named_when_read() {
+        for (provider, model_id, field) in [
+            ("bytedance", "doubao-streaming", "ssd_version"),
+            ("elevenlabs", "elevenlabs-realtime", "vad_threshold"),
+        ] {
+            let mut registry = fixtures::registry();
+            registry
+                .models
+                .iter_mut()
+                .find(|model| model.id == model_id)
+                .and_then(|model| model.default_config.as_mut())
+                .and_then(serde_json::Value::as_object_mut)
+                .unwrap()
+                .remove(field);
+            let config = fixtures::selected(provider, CapabilityKind::Asr, model_id);
+            let model = resolve(
+                &config,
+                &registry,
+                CapabilityKind::Asr,
+                &ModelRef::new(provider, model_id),
+            )
+            .unwrap();
+            let error = model.locate(check_settings(&model).unwrap_err());
+            assert_eq!(
+                error.code,
+                AppErrorCode::AsrConfigFieldInvalid,
+                "{model_id}"
+            );
+            assert_eq!(
+                error.params["field"],
+                format!("providers.{provider}.asr.models.{model_id}.params.{field}")
+            );
         }
     }
 

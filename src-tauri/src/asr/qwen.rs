@@ -92,8 +92,7 @@ impl QwenConfig {
             }
         }
         fields.remove("disfluency_removal_enabled");
-        serde_json::from_value(Value::Object(fields))
-            .map_err(|_| AppError::new(AppErrorCode::AsrConfigInvalid))
+        serde_json::from_value(Value::Object(fields)).map_err(super::settings_error)
     }
 
     /// The WebSocket endpoint of the workspace the key belongs to.

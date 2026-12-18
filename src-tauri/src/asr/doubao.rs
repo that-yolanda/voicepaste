@@ -190,7 +190,7 @@ impl DoubaoStreamingConfig {
             );
             target.insert("recognition_mode".into(), json!(mode));
         }
-        serde_json::from_value(merged).map_err(|_| AppError::new(AppErrorCode::AsrConfigInvalid))
+        serde_json::from_value(merged).map_err(super::settings_error)
     }
 
     pub fn to_connection_config(&self) -> ConnectionConfig {
