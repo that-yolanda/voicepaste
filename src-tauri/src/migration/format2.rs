@@ -158,7 +158,17 @@ pub(super) fn convert(
             }
             let models = src.asr_models(provider, &asr_ids, mode, report);
             if let Some(selected) = selected_asr.filter(|s| asr_ids.contains(s)) {
-                active_asr = selection(id, selected);
+                // v2.1.9 sent nothing for an OpenRouter model whose id was cleared.
+                let model = src.audio.get(selected).and_then(|b| b.get("model"));
+                if id == OPENROUTER
+                    && model
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| m.trim().is_empty())
+                {
+                    report.add(Code::RequestModelBlank, "audio.provider");
+                } else {
+                    active_asr = selection(id, selected);
+                }
             }
             // An explicitly empty visibility list is kept as an empty list.
             let explicit =
@@ -1422,5 +1432,16 @@ model_providers:
             ("bytedance", "ark-model")
         );
         assert!(!report.has(Code::SharedKeyDiffered) && !report.has(Code::LlmSelectionCleared));
+    }
+
+    #[test]
+    fn a_cleared_openrouter_model_id_is_not_selected() {
+        let yaml = "config_version: 1\naudio:\n  provider: openrouter-a\n  openrouter-a: {model: ''}\n  credentials:\n    openrouter: {api_key: test-key}\nmodel_providers:\n  added: [openrouter]\n";
+        let registry = legacy_registry(json!([custom("openrouter-a", "vendor/a")]));
+        let (config, _, report) = upgrade(yaml, Some(registry));
+        assert!(config.active.asr.is_none());
+        assert!(report.has(Code::RequestModelBlank));
+        let openrouter = config.provider("openrouter").unwrap().asr.as_ref().unwrap();
+        assert_eq!(openrouter.models()[0].id, "openrouter-a");
     }
 }

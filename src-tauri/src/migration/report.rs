@@ -33,6 +33,8 @@ pub(crate) enum Code {
     LlmSelectionCleared,
     /// `model_providers.credentials`, which no old version read.
     SharedCredentialsIgnored,
+    /// A model id the user cleared, so the model is not selected.
+    RequestModelBlank,
     /// A stored credential that is not text, treated as unset.
     CredentialNotText,
     /// A Volcengine address without a recognition mode.
