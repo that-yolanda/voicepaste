@@ -1,19 +1,27 @@
 //! Durable file operations for upgrades: files that hold credentials are
 //! created private, every step is flushed before the next one relies on it,
 //! and nothing that already exists is overwritten.
+//!
+//! Accepted risk: Windows has no portable directory flush and `rename` there is
+//! not write-through, so a power loss right after a step may lose its rename or
+//! unlink. Interrupted processes are covered; power-loss ordering on Windows is
+//! not.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-/// Write `bytes` over `path` and flush the file.
+/// Write `bytes` over `path` and flush the file through the same handle.
 pub(super) fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    fs::write(path, bytes)?;
-    sync_file(path)
+    let mut file = File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
+/// Flush a file another handle wrote. Windows flushes only through a handle
+/// opened for writing, so the file is reopened that way, without truncating.
 pub(super) fn sync_file(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
+    OpenOptions::new().write(true).open(path)?.sync_all()
 }
 
 /// Flush a directory's entries, so a created or renamed file survives a power

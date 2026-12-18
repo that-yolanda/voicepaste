@@ -325,10 +325,10 @@ fn migrate_history(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Copy a file over `dst` and flush it to disk.
+/// Copy a file's contents over `dst` and flush it to disk. The bytes are
+/// written through a fresh handle, so a read-only source stays importable.
 fn copy_synced(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::copy(src, dst)?;
-    sync_file(dst)
+    write_synced(dst, &fs::read(src)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -758,6 +758,10 @@ llm:
         let src = tmp.path().join("stats.json");
         let dst = tmp.path().join("out.json");
         fs::write(&src, r#"{"firstUsedAt":"2026-01-01","totalSessions":5,"totalCharacters":99,"dailyCounts":{}}"#).unwrap();
+        // A read-only source is still imported and flushed.
+        let mut readonly = fs::metadata(&src).unwrap().permissions();
+        readonly.set_readonly(true);
+        fs::set_permissions(&src, readonly).unwrap();
         migrate_stats(&src, &dst).unwrap();
         assert_eq!(
             fs::read_to_string(&dst).unwrap(),
