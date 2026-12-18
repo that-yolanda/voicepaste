@@ -835,51 +835,48 @@ export function ProviderDetailPage({
 
   return (
     <section aria-label={providerName} className="space-y-3">
-      <div className="flex items-center gap-2">
-        {showTabs && (
-          <SegmentedControl
-            role="tablist"
-            align="start"
-            label={t("ui.models.capabilities")}
-            value={tab}
-            options={provider.capabilities.map((cap) => ({
-              value: cap,
-              label: t(cap === "asr" ? "ui.models.tab_asr" : "ui.models.tab_llm"),
-            }))}
-            onChange={(value) => switchTab(value as CapabilityKind)}
-          />
-        )}
-
-        <div className="ml-auto flex shrink-0 items-center justify-end gap-2">
-          {provider.docs_url && (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => {
-                const url = `${provider.docs_url}${provider.id === "bytedance" && tab === "llm" ? "#text-models" : ""}`;
-                void openExternalUrl(url).catch(() => showToast(t("ui.nav.help_error"), "error"));
-              }}
-            >
-              {t(
-                provider.docs_url.startsWith("https://voicepaste.dev/")
-                  ? "ui.models.setup_guide"
-                  : "ui.models.get_api_key",
-              )}
-              <ExternalLink size={13} />
-            </Button>
-          )}
+      <div className="flex items-center justify-end gap-2">
+        {provider.docs_url && (
           <Button
             variant="ghost"
-            size="icon"
-            title={t("ui.models.remove_provider")}
-            onClick={() => setRemoveProviderOpen(true)}
+            size="sm"
+            onClick={() => {
+              const url = `${provider.docs_url}${provider.id === "bytedance" && tab === "llm" ? "#text-models" : ""}`;
+              void openExternalUrl(url).catch(() => showToast(t("ui.nav.help_error"), "error"));
+            }}
           >
-            <Trash2 size={14} />
-            <span className="sr-only">{t("ui.models.remove_provider")}</span>
+            {t(
+              provider.docs_url.startsWith("https://voicepaste.dev/")
+                ? "ui.models.setup_guide"
+                : "ui.models.get_api_key",
+            )}
+            <ExternalLink size={13} />
           </Button>
-        </div>
+        )}
+        <Button
+          variant="ghost"
+          size="icon"
+          title={t("ui.models.remove_provider")}
+          onClick={() => setRemoveProviderOpen(true)}
+        >
+          <Trash2 size={14} />
+          <span className="sr-only">{t("ui.models.remove_provider")}</span>
+        </Button>
       </div>
       {renderCredentialCard("shared", sharedFields)}
+      {showTabs && (
+        <SegmentedControl
+          role="tablist"
+          align="start"
+          label={t("ui.models.capabilities")}
+          value={tab}
+          options={provider.capabilities.map((cap) => ({
+            value: cap,
+            label: t(cap === "asr" ? "ui.models.tab_asr" : "ui.models.tab_llm"),
+          }))}
+          onChange={(value) => switchTab(value as CapabilityKind)}
+        />
+      )}
       {renderCredentialCard(tab, activeCapFields)}
 
       {hasAsr && (tab === "asr" || !showTabs) && renderModelSection("asr")}

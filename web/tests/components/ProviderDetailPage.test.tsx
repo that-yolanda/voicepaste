@@ -461,6 +461,29 @@ test("Qwen shares its key across capabilities while each URL belongs to its tab"
   });
 });
 
+test("the panel reads from provider-wide actions and key down to each tab", () => {
+  const before = (a: Element, b: Element) =>
+    expect(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  mocks.config.providers = {
+    qwen: {
+      credentials: { api_key: "qwen-shared-key" },
+      asr: { credentials: { url: "wss://asr.example/inference" } },
+    },
+  };
+  const view = detail(qwen);
+  const remove = screen.getByRole("button", { name: "移除" });
+  const key = screen.getByDisplayValue("qwen-shared-key");
+  const tabs = screen.getByRole("tablist");
+  before(remove, key);
+  before(key, tabs);
+  before(tabs, screen.getByDisplayValue("wss://asr.example/inference"));
+  view.unmount();
+
+  // Without shared fields the actions come straight before the tabs.
+  detail(bytedance);
+  before(screen.getByRole("button", { name: "移除" }), screen.getByRole("tablist"));
+});
+
 test("shared API keys are saved under the provider's shared credentials", async () => {
   const provider: RegistryProvider = {
     ...bytedance,
