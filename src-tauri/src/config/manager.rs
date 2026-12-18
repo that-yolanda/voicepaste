@@ -148,10 +148,10 @@ pub(crate) struct PolishSnapshot {
 }
 
 /// The result of a whole-config save checked against the revision the page
-/// built it from. A conflict returns the current file so the caller can retry.
+/// built it from. On a conflict the page reads the current file and retries.
 pub(crate) enum SaveConfigOutcome {
     Saved(u64),
-    Conflict { config: Value, revision: u64 },
+    Conflict,
 }
 
 pub(crate) struct SettingsSnapshot {
@@ -225,7 +225,6 @@ impl CredentialRevisions {
 pub(crate) struct LlmListingSnapshot {
     config: AppConfig,
     url: String,
-    config_revision: u64,
     credential_revision: Option<u64>,
 }
 
@@ -240,11 +239,6 @@ impl LlmListingSnapshot {
     }
 
     #[cfg(test)]
-    pub(crate) fn config_revision(&self) -> u64 {
-        self.config_revision
-    }
-
-    #[cfg(test)]
     pub(crate) fn credential_revision(&self) -> Option<u64> {
         self.credential_revision
     }
@@ -254,7 +248,6 @@ impl LlmListingSnapshot {
     pub(crate) fn source_json(&self) -> serde_json::Value {
         serde_json::json!({
             "url": self.url,
-            "configRevision": self.config_revision,
             "credentialRevision": self.credential_revision,
         })
     }
@@ -474,23 +467,16 @@ impl ConfigManager {
     }
 
     /// Save a whole config only if no backend write happened since the page
-    /// read `expected_revision`. On a mismatch the current file is returned
-    /// for the page to rebuild its edit on top of it.
+    /// read `expected_revision`. On a mismatch nothing is written and the page
+    /// rebuilds its edit on top of the current file.
     pub(crate) fn save_config_if_revision(
         &self,
         config: &Value,
         expected_revision: Option<u64>,
     ) -> Result<SaveConfigOutcome, AppError> {
         let _guard = self.hotkey_updates.lock().unwrap();
-        if let Some(expected) = expected_revision {
-            let current = self.config_revision();
-            if current != expected {
-                let latest = self.get_editable_config()?;
-                return Ok(SaveConfigOutcome::Conflict {
-                    config: latest,
-                    revision: current,
-                });
-            }
+        if expected_revision.is_some_and(|expected| expected != self.config_revision()) {
+            return Ok(SaveConfigOutcome::Conflict);
         }
         self.save_config_locked(config)?;
         Ok(SaveConfigOutcome::Saved(self.config_revision()))
@@ -530,7 +516,7 @@ impl ConfigManager {
         self.credential_revisions_for(&config)
     }
 
-    /// Snapshot the config, URL and write/credential revisions for one LLM
+    /// Snapshot the config, URL and credential revision for one LLM
     /// model-list request under the config lock.
     pub(crate) fn llm_listing_snapshot(
         &self,
@@ -552,7 +538,6 @@ impl ConfigManager {
         Ok(LlmListingSnapshot {
             config,
             url,
-            config_revision: self.config_revision(),
             credential_revision,
         })
     }
@@ -590,7 +575,7 @@ impl ConfigManager {
         // The same resolution the runtime uses, so what is accepted is what runs.
         let saved = json(&raw);
         let on_disk = on_disk.as_ref().map(json);
-        let catalog = crate::model::load_registry(&candidate, &self.resource_dir);
+        let catalog = crate::model::with_defined_models(catalog, &candidate);
         validate_providers(&candidate, &catalog, &saved, on_disk.as_ref())?;
         self.write_config(&raw)
     }
@@ -754,26 +739,6 @@ impl ConfigManager {
             return Ok(false);
         }
         raw["active"]["asr"] = Value::Null;
-        self.write_config(&raw)?;
-        Ok(true)
-    }
-
-    /// Empty the selection of `capability` when `matches` holds for the config
-    /// on disk. Nothing is selected in its place.
-    #[cfg(test)]
-    pub(crate) fn clear_selection_if(
-        &self,
-        capability: CapabilityKind,
-        matches_selection: impl FnOnce(&AppConfig) -> bool,
-    ) -> Result<bool, AppError> {
-        let _guard = self.hotkey_updates.lock().unwrap();
-        let mut raw = self.get_editable_config()?;
-        let current: AppConfig =
-            serde_norway::from_value(raw.clone()).map_err(|error| invalid(&error.to_string()))?;
-        if current.selection(capability).is_none() || !matches_selection(&current) {
-            return Ok(false);
-        }
-        raw["active"][capability_name(capability)] = Value::Null;
         self.write_config(&raw)?;
         Ok(true)
     }
@@ -3205,53 +3170,6 @@ mod provider_tests {
     }
 
     #[test]
-    fn clearing_a_selection_in_the_background_matches_the_model_it_names() {
-        let first = qwen(MESSAGE, json!({}));
-        let first = with_model(first, QWEN, CapabilityKind::Asr, STREAMING);
-        let (data, _resources, manager) = manager_with(&first);
-        save(&manager, &first);
-        let is = |id: &'static str| {
-            move |config: &AppConfig| {
-                config.selection(CapabilityKind::Asr) == Some(&ModelRef::new(QWEN, id))
-            }
-        };
-        // Another model is in use: nothing changes.
-        assert!(!manager
-            .clear_selection_if(CapabilityKind::Asr, is(STREAMING))
-            .unwrap());
-        assert_eq!(
-            manager
-                .load_config()
-                .unwrap()
-                .selection(CapabilityKind::Asr),
-            Some(&ModelRef::new(QWEN, MESSAGE))
-        );
-        // The model it names is the one in use: the selection is emptied.
-        assert!(manager
-            .clear_selection_if(CapabilityKind::Asr, is(MESSAGE))
-            .unwrap());
-        assert_eq!(
-            manager
-                .load_config()
-                .unwrap()
-                .selection(CapabilityKind::Asr),
-            None
-        );
-        let restarted = ConfigManager::new(data.path(), data.path());
-        let raw = restarted.get_editable_config().unwrap();
-        assert_eq!(raw["active"]["asr"], Value::Null);
-        // Nothing else was touched.
-        assert_eq!(
-            serde_json::to_value(&on_disk(data.path()).providers).unwrap(),
-            serde_json::to_value(&first.providers).unwrap()
-        );
-        // With nothing selected there is nothing to clear.
-        assert!(!manager
-            .clear_selection_if(CapabilityKind::Asr, is(MESSAGE))
-            .unwrap());
-    }
-
-    #[test]
     fn the_file_holds_format_2_and_only_what_the_user_chose() {
         let first = qwen(MESSAGE, json!({"max_sentence_silence": 400}));
         let first = with_credentials(first, QWEN, CredentialScope::Llm, json!({"url": ""}));
@@ -3550,7 +3468,7 @@ mod provider_tests {
         // A saved base address with a trailing slash is normalized the same way
         // the request URL is, so a missing model still clears the selection.
         let first = openrouter_selected("https://openrouter.ai/api/v1/", "vendor/old");
-        let (_data, _resources, manager) = manager_with(&first);
+        let (data, resources, manager) = manager_with(&first);
         let snapshot = manager.openrouter_listing_snapshot(OPENROUTER).unwrap();
         assert_eq!(snapshot.url(), "https://openrouter.ai/api/v1");
         assert_eq!(snapshot.api_key(), "a-key");
@@ -3559,6 +3477,18 @@ mod provider_tests {
             .clear_openrouter_selection_if_unchanged(&snapshot, true)
             .unwrap());
         assert_eq!(selected_asr_ref(&manager), None);
+        // The file holds an explicit null, a restart reads the same, and
+        // nothing else was touched.
+        let restarted = ConfigManager::new(data.path(), resources.path());
+        assert_eq!(
+            restarted.get_editable_config().unwrap()["active"]["asr"],
+            Value::Null
+        );
+        assert_eq!(selected_asr_ref(&restarted), None);
+        assert_eq!(
+            serde_json::to_value(&on_disk(data.path()).providers).unwrap(),
+            serde_json::to_value(&first.providers).unwrap()
+        );
 
         // Changing the address: the listing for A must not clear the selection at B.
         let first = openrouter_selected("https://openrouter.ai/api/v1", "vendor/old");
@@ -3972,11 +3902,11 @@ mod provider_tests {
         let outcome = manager
             .save_config_if_revision(&serde_norway::to_value(&stale).unwrap(), Some(base))
             .unwrap();
-        let SaveConfigOutcome::Conflict { config, revision } = outcome else {
-            panic!("the stale save must conflict");
-        };
-        assert_eq!(revision, cleared_revision);
-        let latest: AppConfig = serde_norway::from_value(config).unwrap();
+        assert!(matches!(outcome, SaveConfigOutcome::Conflict));
+        // Nothing was written: the page reads the current file and revision.
+        assert_eq!(manager.config_revision(), cleared_revision);
+        let latest: AppConfig =
+            serde_norway::from_value(manager.get_editable_config().unwrap()).unwrap();
         assert_eq!(latest.selection(CapabilityKind::Asr), None);
         assert_ne!(latest.app.theme, "dark");
 
@@ -4028,7 +3958,6 @@ mod provider_tests {
         let source = snapshot.source_json();
         assert_eq!(source["url"], "https://a.example/v1");
         assert_eq!(source["credentialRevision"], token);
-        assert_eq!(source["configRevision"], snapshot.config_revision());
         assert!(!source.to_string().contains("a-key"));
         let rendered = manager.credential_revisions().to_string();
         assert!(rendered.contains("llm:openrouter"));

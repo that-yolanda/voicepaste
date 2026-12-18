@@ -280,7 +280,14 @@ pub(crate) fn bundled_registry(resource_dir: &Path) -> ModelRegistry {
 /// data directory, so an upgrade brings the new built-in definitions along by
 /// itself instead of relying on a version comparison with a stale copy.
 pub fn load_registry(config: &AppConfig, resource_dir: &Path) -> ModelRegistry {
-    let mut registry = bundled_registry(resource_dir);
+    with_defined_models(bundled_registry(resource_dir), config)
+}
+
+/// `registry` extended with the models the user defined in `config`.
+pub(crate) fn with_defined_models(
+    mut registry: ModelRegistry,
+    config: &AppConfig,
+) -> ModelRegistry {
     let defined: Vec<ModelEntry> = config
         .user_defined_models()
         .filter_map(|(provider, entry)| {

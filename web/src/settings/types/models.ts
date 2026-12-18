@@ -156,5 +156,4 @@ export interface CatalogReasoningResult {
 export interface LlmModelListSource {
   url?: string;
   credentialRevision?: number | null;
-  configRevision?: number;
 }

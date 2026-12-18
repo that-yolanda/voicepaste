@@ -145,12 +145,7 @@ beforeEach(() => {
   }));
   mocks.save.mockImplementation(async (next: Rec, baseRevision?: number) => {
     if (baseRevision !== mocks.revision) {
-      return {
-        ok: false,
-        conflict: true,
-        parsedConfig: clone(mocks.onDisk),
-        runtime: runtime(),
-      };
+      return { ok: false, conflict: true };
     }
     mocks.onDisk = clone(next);
     mocks.revision += 1;

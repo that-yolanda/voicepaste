@@ -97,7 +97,6 @@ describe("settings bridge — data methods", () => {
       source: {
         url: "https://openrouter.ai/api/v1",
         credentialRevision: 4,
-        configRevision: 9,
       },
     };
     mockInvoke.mockResolvedValueOnce(result);

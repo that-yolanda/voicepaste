@@ -201,17 +201,8 @@ pub async fn save_config_object(
         .save_config_if_revision(&config_object, base_revision)?
     {
         crate::config::SaveConfigOutcome::Saved(revision) => revision,
-        crate::config::SaveConfigOutcome::Conflict { config, revision } => {
-            return Ok(serde_json::json!({
-                "ok": false,
-                "conflict": true,
-                "parsedConfig": config,
-                "runtime": {
-                    "modelRevisions": state.config_manager.model_revisions(),
-                    "configRevision": revision,
-                    "credentialRevisions": state.config_manager.credential_revisions(),
-                },
-            }));
+        crate::config::SaveConfigOutcome::Conflict => {
+            return Ok(serde_json::json!({ "ok": false, "conflict": true }));
         }
     };
 

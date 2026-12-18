@@ -365,12 +365,7 @@ describe("whole-config saves", () => {
     mocks.saveConfigObject.mockImplementation(
       async (next: ConfigPayload, baseRevision?: number) => {
         if (baseRevision !== revision) {
-          return {
-            ok: false,
-            conflict: true,
-            parsedConfig: JSON.parse(JSON.stringify(onDisk)),
-            runtime: { configRevision: revision },
-          };
+          return { ok: false, conflict: true };
         }
         onDisk = JSON.parse(JSON.stringify(next));
         revision += 1;
@@ -426,12 +421,7 @@ describe("whole-config saves", () => {
     mocks.saveConfigObject.mockImplementation(
       async (next: ConfigPayload, baseRevision?: number) => {
         if (baseRevision !== revision) {
-          return {
-            ok: false,
-            conflict: true,
-            parsedConfig: JSON.parse(JSON.stringify(onDisk)),
-            runtime: { configRevision: revision },
-          };
+          return { ok: false, conflict: true };
         }
         onDisk = JSON.parse(JSON.stringify(next));
         revision += 1;
