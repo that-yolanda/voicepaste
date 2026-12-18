@@ -1438,8 +1438,7 @@ fn stored_auto_step_of(
         .llm
         .as_ref()?
         .model(entry_id)
-        .map(|entry| entry.llm_params().auto_reasoning_effort)
-        .flatten()
+        .and_then(|entry| entry.llm_params().auto_reasoning_effort)
 }
 
 #[cfg(test)]
