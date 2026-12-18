@@ -150,16 +150,8 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   const replaceConfig = useCallback(
     (build: (latest: ConfigPayload) => ConfigPayload) =>
       queueConfigWrite(async () => {
-        // A backend without write revisions (or a read without one) gets a
-        // fresh read before building, so it still saves on top of current data.
-        if (configRevisionRef.current === undefined) await load();
-        const save = () => {
-          const revision = configRevisionRef.current;
-          const config = build(configRef.current ?? {});
-          return revision === undefined
-            ? saveConfigObject(config)
-            : saveConfigObject(config, revision);
-        };
+        const save = () =>
+          saveConfigObject(build(configRef.current ?? {}), configRevisionRef.current);
         let result = await save();
         for (let attempt = 0; result?.conflict && attempt < 5; attempt += 1) {
           await load();

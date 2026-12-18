@@ -155,14 +155,7 @@ export function capabilityUrl(
   provider: RegistryProvider,
   capability: CapabilityKind,
 ): string {
-  const scope = credentialScopeOf(provider, capability, "url");
-  if (!scope) return "";
-  const stored = credentialValues(config, provider.id, scope).url;
-  const value =
-    typeof stored === "string" && stored.trim() !== ""
-      ? stored
-      : credentialDefault(provider, scope, "url");
-  return value.trim().replace(/\/+$/, "");
+  return credentialValue(config, provider, capability, "url").trim().replace(/\/+$/, "");
 }
 
 /** One credential value, falling back to the catalog default when blank. */
@@ -627,25 +620,6 @@ export function withAddedModel(
   const block = ensureCapability(provider, capability);
   const models = Array.isArray(block.models) ? [...block.models] : [];
   models.push(cleanEntry(entry));
-  block.models = models;
-  return next;
-}
-
-/** Replace one model entry by id (appending when absent), preserving its position. */
-export function withModelEntry(
-  config: Rec,
-  providerId: string,
-  capability: CapabilityKind,
-  entry: ModelEntry,
-): Rec {
-  const next = cloneConfig(config);
-  const provider = ensureProvider(next, providerId);
-  const block = ensureCapability(provider, capability);
-  const models = Array.isArray(block.models) ? [...block.models] : [];
-  const cleaned = cleanEntry(entry);
-  const index = models.findIndex((raw) => asRecord(raw).id === entry.id);
-  if (index === -1) models.push(cleaned);
-  else models[index] = cleaned;
   block.models = models;
   return next;
 }

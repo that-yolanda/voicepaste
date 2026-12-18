@@ -398,16 +398,11 @@ export interface DownloadedModelsScan {
 }
 
 export async function scanDownloadedModels(): Promise<DownloadedModelsScan> {
-  const result = await invoke<
-    { models?: string[]; recoveryErrors?: ModelRecoveryError[] } | string[]
-  >("get_downloaded_models");
-  if (result && typeof result === "object" && !Array.isArray(result)) {
-    return {
-      models: Array.isArray(result.models) ? result.models : [],
-      recoveryErrors: Array.isArray(result.recoveryErrors) ? result.recoveryErrors : [],
-    };
-  }
-  return { models: Array.isArray(result) ? result : [], recoveryErrors: [] };
+  const result = await invoke<Partial<DownloadedModelsScan> | null>("get_downloaded_models");
+  return {
+    models: Array.isArray(result?.models) ? result.models : [],
+    recoveryErrors: Array.isArray(result?.recoveryErrors) ? result.recoveryErrors : [],
+  };
 }
 
 export async function getDownloadedModels(): Promise<string[]> {

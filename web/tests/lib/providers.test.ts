@@ -30,7 +30,6 @@ import {
   withCredential,
   withLlmEntryEdit,
   withLlmEntryReset,
-  withModelEntry,
   withModelParams,
   withModelRequestModel,
   withoutProvider,
@@ -505,7 +504,7 @@ describe("config patches", () => {
     expect(rec(fresh.active)).toEqual({ asr: { provider: "qwen", model_id: "m" }, llm: null });
   });
 
-  test("adding or editing a model keeps order, other entries and explicit empty params", () => {
+  test("adding a model keeps order, other entries and explicit empty params", () => {
     const base = config({
       qwen: {
         asr: {
@@ -516,17 +515,6 @@ describe("config patches", () => {
     const added = withAddedModel(base, "qwen", "asr", { id: "third" });
     expect(rec(rec(rec(added.providers).qwen).asr).models).toEqual([
       { id: "first", params: { language: "" } },
-      { id: "second" },
-      { id: "third" },
-    ]);
-    const edited = withModelEntry(added, "qwen", "asr", {
-      id: "first",
-      name: "First",
-      request_model: "vendor/first",
-      params: { language: "" },
-    });
-    expect(rec(rec(rec(edited.providers).qwen).asr).models).toEqual([
-      { id: "first", name: "First", request_model: "vendor/first", params: { language: "" } },
       { id: "second" },
       { id: "third" },
     ]);

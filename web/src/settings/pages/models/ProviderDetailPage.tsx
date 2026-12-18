@@ -512,15 +512,26 @@ export function ProviderDetailPage({
     return await onRegistryChange();
   };
 
-  /** Catalog additions open the saved model's configuration. */
-  const addAsrModelFlow = async (slug: string, displayName?: string) => {
+  /**
+   * The id an OpenRouter slug is added under; undefined for a blank slug, or,
+   * with a toast, for one whose id or slug is already added.
+   */
+  const newAsrModelId = (slug: string): string | undefined => {
     const trimmed = slug.trim();
-    if (!trimmed) return;
+    if (!trimmed) return undefined;
     const id = customModelId(trimmed);
     if (asrViews.some((view) => view.model.id === id || asrRequestModel(view.model) === trimmed)) {
       showToast(t("ui.models.duplicate_model"), "error");
-      return;
+      return undefined;
     }
+    return id;
+  };
+
+  /** Catalog additions open the saved model's configuration. */
+  const addAsrModelFlow = async (slug: string, displayName?: string) => {
+    const id = newAsrModelId(slug);
+    if (!id) return;
+    const trimmed = slug.trim();
     const entry: ModelEntry<Config> = {
       id,
       name: displayName?.trim() || trimmed,
@@ -940,8 +951,8 @@ export function ProviderDetailPage({
               const current = asRecord(view?.entry.params);
               const next: Config = { ...current };
               for (const [key, value] of Object.entries(patch)) {
-                if (isNested(value) && isRecordValue(next[key])) {
-                  next[key] = { ...(next[key] as Config), ...(value as Config) };
+                if (isRecordValue(value) && isRecordValue(next[key])) {
+                  next[key] = { ...next[key], ...value };
                 } else {
                   next[key] = value;
                 }
@@ -1118,17 +1129,9 @@ export function ProviderDetailPage({
             <ModelAddActions
               disabled={savingModel || !newAsrModel.slug.trim()}
               onAdd={(useModel) => {
+                const id = newAsrModelId(newAsrModel.slug);
+                if (!id) return;
                 const slug = newAsrModel.slug.trim();
-                if (!slug) return;
-                const id = customModelId(slug);
-                if (
-                  asrViews.some(
-                    (view) => view.model.id === id || asrRequestModel(view.model) === slug,
-                  )
-                ) {
-                  showToast(t("ui.models.duplicate_model"), "error");
-                  return;
-                }
                 const language = newAsrModel.language.trim();
                 const temperature = newAsrModel.temperature.trim()
                   ? Number(newAsrModel.temperature)
@@ -1309,10 +1312,6 @@ export function ProviderDetailPage({
       <Toast toast={toast} />
     </section>
   );
-}
-
-function isNested(value: unknown): boolean {
-  return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
 function isRecordValue(value: unknown): value is Config {

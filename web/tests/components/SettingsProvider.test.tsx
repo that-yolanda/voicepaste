@@ -112,9 +112,12 @@ describe("settings initialization", () => {
     mocks.saveConfigObject.mockResolvedValue(undefined);
     fireEvent.click(screen.getByText("save"));
     await waitFor(() =>
-      expect(mocks.saveConfigObject).toHaveBeenCalledWith({
-        app: { theme: "dark", language: "en" },
-      }),
+      expect(mocks.saveConfigObject).toHaveBeenCalledWith(
+        {
+          app: { theme: "dark", language: "en" },
+        },
+        undefined,
+      ),
     );
   });
 });
@@ -170,14 +173,20 @@ describe("whole-config saves", () => {
     fireEvent.click(screen.getByText("replace language"));
     await waitFor(() => expect(mocks.saveConfigObject).toHaveBeenCalledOnce());
     // The second save is built when its turn comes, not from the screen as it was.
-    expect(mocks.saveConfigObject).toHaveBeenCalledWith({ ...onDisk, llm: { provider: "qwen" } });
+    expect(mocks.saveConfigObject).toHaveBeenCalledWith(
+      { ...onDisk, llm: { provider: "qwen" } },
+      undefined,
+    );
 
     await act(async () => written());
     await waitFor(() => expect(mocks.saveConfigObject).toHaveBeenCalledTimes(2));
-    expect(mocks.saveConfigObject).toHaveBeenLastCalledWith({
-      app: { theme: "light", language: "en" },
-      llm: { provider: "qwen" },
-    });
+    expect(mocks.saveConfigObject).toHaveBeenLastCalledWith(
+      {
+        app: { theme: "light", language: "en" },
+        llm: { provider: "qwen" },
+      },
+      undefined,
+    );
   });
 
   it("an earlier refresh cannot put a provider back after a save removed it", async () => {
@@ -220,9 +229,9 @@ describe("whole-config saves", () => {
 
     fireEvent.click(screen.getByText("remove providers"));
     await waitFor(() =>
-      expect(mocks.saveConfigObject).toHaveBeenCalledWith({ app: { theme: "light" } }),
+      expect(mocks.saveConfigObject).toHaveBeenCalledWith({ app: { theme: "light" } }, undefined),
     );
-    await waitFor(() => expect(mocks.getData).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(mocks.getData).toHaveBeenCalledTimes(3));
 
     // The old read answers after the save's own reload completed.
     await act(async () => releaseRefresh(oldSnapshot));
@@ -231,9 +240,12 @@ describe("whole-config saves", () => {
     // The next ordinary edit is built from the saved config, not the stale read.
     fireEvent.click(screen.getByText("save"));
     await waitFor(() =>
-      expect(mocks.saveConfigObject).toHaveBeenLastCalledWith({ app: { theme: "dark" } }),
+      expect(mocks.saveConfigObject).toHaveBeenLastCalledWith(
+        { app: { theme: "dark" } },
+        undefined,
+      ),
     );
-    expect(mocks.saveConfigObject).toHaveBeenLastCalledWith({ app: { theme: "dark" } });
+    expect(mocks.saveConfigObject).toHaveBeenLastCalledWith({ app: { theme: "dark" } }, undefined);
   });
 
   it("queues a backend config command with whole-config saves and rereads between them", async () => {
@@ -275,10 +287,13 @@ describe("whole-config saves", () => {
     fireEvent.click(screen.getByText("run config command"));
     fireEvent.click(screen.getByText("save"));
     await waitFor(() =>
-      expect(mocks.saveConfigObject).toHaveBeenLastCalledWith({
-        app: { theme: "dark" },
-        active: { asr: null, llm: null },
-      }),
+      expect(mocks.saveConfigObject).toHaveBeenLastCalledWith(
+        {
+          app: { theme: "dark" },
+          active: { asr: null, llm: null },
+        },
+        undefined,
+      ),
     );
     expect(mocks.runCommand).toHaveBeenCalledOnce();
 
@@ -338,12 +353,15 @@ describe("whole-config saves", () => {
 
     // The next save must not build from the pre-command snapshot.
     fireEvent.click(screen.getByText("save"));
-    await waitFor(() => expect(mocks.getData).toHaveBeenCalledTimes(5));
+    await waitFor(() => expect(mocks.getData).toHaveBeenCalledTimes(4));
     await waitFor(() =>
-      expect(mocks.saveConfigObject).toHaveBeenLastCalledWith({
-        app: { theme: "dark" },
-        active: { asr: null, llm: null },
-      }),
+      expect(mocks.saveConfigObject).toHaveBeenLastCalledWith(
+        {
+          app: { theme: "dark" },
+          active: { asr: null, llm: null },
+        },
+        undefined,
+      ),
     );
     expect(onDisk).toEqual({
       app: { theme: "dark" },
