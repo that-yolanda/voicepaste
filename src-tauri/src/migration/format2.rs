@@ -208,7 +208,9 @@ pub(super) fn convert(
     root.remove(kv("llm"));
     root.remove(kv("model_providers"));
     root.insert(kv("config_version"), Value::from(CONFIG_VERSION));
-    root.insert(kv("audio"), src.audio_section());
+    // Like a fresh install, a profile without shared defaults has no `audio`.
+    root.remove(kv("audio"));
+    put(&mut root, "audio", src.audio_section());
     root.insert(kv("providers"), Value::Mapping(providers));
     let active = [(kv("asr"), active_asr), (kv("llm"), active_llm)];
     root.insert(kv("active"), Value::Mapping(active.into_iter().collect()));
@@ -666,7 +668,7 @@ impl<'a> Source<'a> {
             .map(String::from)
     }
 
-    fn audio_section(&self) -> Value {
+    fn audio_section(&self) -> Mapping {
         let mut defaults = self
             .audio
             .get("asr_defaults")
@@ -680,7 +682,7 @@ impl<'a> Source<'a> {
         }
         let mut audio = Mapping::new();
         put(&mut audio, "asr_defaults", defaults);
-        Value::Mapping(audio)
+        audio
     }
 }
 
@@ -1454,5 +1456,19 @@ model_providers:
         assert!(report.has(Code::RequestModelBlank));
         let openrouter = config.provider("openrouter").unwrap().asr.as_ref().unwrap();
         assert_eq!(openrouter.models()[0].id, "openrouter-a");
+    }
+
+    #[test]
+    fn audio_is_written_only_when_it_holds_shared_defaults() {
+        let (config, out, _) = upgrade("config_version: 1\naudio: {provider: ''}\n", None);
+        assert!(out.get("audio").is_none());
+        assert!(config.audio.is_empty());
+        let yaml = "config_version: 1\naudio: {provider: '', stream_simulate: true}\n";
+        let (_, out, _) = upgrade(yaml, None);
+        let written = serde_norway::to_string(&out["audio"]).unwrap();
+        assert!(
+            written.contains("asr_defaults:\n  stream_simulate: true"),
+            "{written}"
+        );
     }
 }
