@@ -1,5 +1,34 @@
 # Changelog
 
+## v2.1.10 (2026-12-18)
+This update makes Home the place to finish setup and review history, lets you control how much polishing models reason, unifies provider settings around shared API keys, and upgrades your existing settings automatically.
+
+### Breaking Changes
+- **Settings Upgrade to a New Format** — On first launch, VoicePaste converts your settings to a new format and keeps the original as `config.before-v2.yaml` in its data folder. Earlier versions cannot read the upgraded settings, so restore that backup before going back to 2.1.9.
+- **One API Key for Qwen and OpenRouter** — Qwen and OpenRouter now use a single API key for both speech recognition and polishing. If you had entered two different keys, the speech key is kept and no polishing model is selected; check the key and choose your polishing model again.
+
+### Added
+- **Home as the Setup Entry Point** — Home lists completed and pending setup steps together, takes you to each missing setting, and returns you to the checklist afterward.
+- **Full-Text History Cards** — Each history entry is a card with its full text and line breaks. Switch between the original transcript and the polished result, copy whichever is shown, and reach every action from one menu. History loads 10 entries at a time instead of whole days.
+- **Retry Failed Entries on the Card** — A failed entry shows a Retry button right after the failure reason.
+- **Reasoning Control for Polishing** — Each language model has an automatic or manual reasoning setting. Automatic mode asks for no reasoning when the model allows it and finds the lowest step it accepts once, when you add the model.
+
+### Changed
+- **Unified Provider Settings** — Provider actions and the shared API key sit above the speech and language model tabs, and credential fields appear only where the provider uses them, with defaults shown as placeholders.
+- **Adding a Model Is Separate from Using It** — New models stay unselected unless you choose "Add and use model". Recognition and polishing use only a model you selected, and the app asks you to choose one when the selection is empty or no longer available.
+- **Custom OpenRouter Speech Models Kept in Your Settings** — Speech models you added from the OpenRouter catalog move into your settings during the upgrade, so improvements to built-in models now reach every install.
+
+### Fixed
+- **Models That Always Reason No Longer Fail** — Polishing with a model that refuses to turn reasoning off now steps down to a level it accepts instead of failing, and a reply cut off by the output limit is never pasted.
+- **Claude Models Polish Without Errors** — Anthropic requests no longer send temperature or top_p, which newer Claude models rejected.
+- **Clearer Shortcut Labels** — The hotkey page states which key starts recording, which stops it, and when releasing a key finishes.
+- **Steadier Permission Guidance** — Permission status and actions stay consistent between Home and the settings pages.
+- **Deleting Local Model Files Clears the Default** — Removing a downloaded model's files no longer leaves it selected for recognition.
+- **Settings Stay Current** — The settings window reloads when you return to it, saves made in quick succession no longer overwrite each other, and a crash can no longer leave the settings file truncated.
+
+### Removed
+- **Separate Setup Tour** — The step-by-step setup guide is replaced by the checklist on Home.
+
 ## v2.1.9 (2026-11-20)
 This update fixes a macOS issue where dictation could paste stale clipboard text, and polishes two settings details.
 
