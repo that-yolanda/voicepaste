@@ -21,7 +21,10 @@ export function pageMetadata(
   locale: Locale,
   path: string,
   title: string,
-  description: string
+  description: string,
+  // Titles that already end with the brand skip the layout's
+  // "%s | VoicePaste" template so the brand is not repeated.
+  { brandedTitle = false }: { brandedTitle?: boolean } = {}
 ): Metadata {
   // Shared brand banner, 1280x640 (2:1); platforms that crop to 1.91:1
   // only trim the empty side margins.
@@ -29,7 +32,7 @@ export function pageMetadata(
     locale === "zh" ? "/assets/banner-zh.png" : "/assets/banner-en.png"
   return {
     metadataBase: new URL(siteUrl),
-    title,
+    title: brandedTitle ? { absolute: title } : title,
     description,
     alternates: {
       canonical: `/${locale}${path}`,

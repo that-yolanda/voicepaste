@@ -17,13 +17,13 @@ export function HomeContent({ locale }: { locale: Locale }) {
         >
           <h1
             id="hero-title"
-            className="reveal mx-auto max-w-3xl text-[clamp(18px,2vw,24px)] text-muted-foreground"
+            className="reveal mx-auto max-w-3xl font-sans font-normal tracking-normal text-muted-foreground max-sm:text-lg"
           >
             {locale === "en"
-              ? "A free, lightweight, open-source desktop voice tool."
-              : "免费、轻量、开源的桌面语音输入工具。"}
+              ? "Open-source dictation for Mac and Windows"
+              : "免费、轻量、开源的电脑语音输入工具"}
           </h1>
-          <p className="reveal mt-5 font-heading text-display font-semibold tracking-[-0.045em] text-balance">
+          <p className="reveal mt-3 font-heading text-display font-semibold tracking-[-0.045em] text-balance">
             {locale === "en" ? (
               <>
                 Think freely.
@@ -34,10 +34,28 @@ export function HomeContent({ locale }: { locale: Locale }) {
               "慢慢想，随意说。"
             )}
           </p>
-          <p className="reveal mx-auto mt-6 max-w-2xl leading-[1.8] text-balance max-sm:text-lg">
-            {locale === "en"
-              ? "VoicePaste turns scattered thoughts into clear writing."
-              : "VoicePaste 帮你把零散想法整理成清楚的文字。"}
+          <p className="reveal mx-auto mt-6 max-w-3xl leading-[1.8] text-balance break-keep text-muted-foreground max-sm:text-lg">
+            {locale === "en" ? (
+              <>
+                <span className="block">
+                  Voice typing with local models offline, or online models with
+                  your own API&nbsp;key.
+                </span>
+                <span className="block">
+                  Press a shortcut, speak, and the text lands in the app
+                  you&apos;re using.
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="block">
+                  下载本地模型离线识别，也可以自带 API&nbsp;Key 使用在线模型。
+                </span>
+                <span className="block">
+                  按下快捷键说话，文字直接粘贴到正在用的应用里。
+                </span>
+              </>
+            )}
           </p>
           <div className="reveal mt-8 flex flex-col items-center">
             <div className="flex flex-wrap gap-3">
@@ -49,13 +67,7 @@ export function HomeContent({ locale }: { locale: Locale }) {
               className="mt-5 inline-block text-sm hover:underline hover:underline-offset-4"
               href={`/${locale}/downloads#history-title`}
             >
-              <span>
-                {locale === "en" ? (
-                  <>{"Previous releases →"}</>
-                ) : (
-                  <>{"历史版本 →"}</>
-                )}
-              </span>
+              {locale === "en" ? "More versions →" : "更多版本 →"}
             </Link>
           </div>
           <AutoVideo locale={locale} />
@@ -122,13 +134,7 @@ export function HomeContent({ locale }: { locale: Locale }) {
                   className="mt-5 inline-block text-sm hover:underline hover:underline-offset-4"
                   href={`/${locale}/downloads#history-title`}
                 >
-                  <span>
-                    {locale === "en" ? (
-                      <>{"Previous releases →"}</>
-                    ) : (
-                      <>{"历史版本 →"}</>
-                    )}
-                  </span>
+                  {locale === "en" ? "More versions →" : "更多版本 →"}
                 </Link>
               </div>
             </div>

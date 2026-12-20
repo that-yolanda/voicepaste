@@ -8,21 +8,21 @@ import { HomeContent } from "@/components/home-content"
 
 const homeCopy = {
   en: {
-    title: "Free Open-Source Voice Input for Mac & Windows | VoicePaste",
+    title: "Free Open-Source Dictation Software for Mac & Windows | VoicePaste",
     description:
-      "VoicePaste is a free, open-source voice input tool for macOS and Windows. Dictate, translate, and polish text with your own speech and language models.",
+      "Press a shortcut, speak, and VoicePaste pastes the text into any app. Download a local model for offline speech recognition or use your own API key. Free, open source (MIT), and under 20 MB to install.",
     features: [
       "Global-shortcut voice input in any app",
       "Online or local speech recognition, including offline models",
       "Translation and polishing with your own language model",
       "Hotwords for names, products, and technical terms",
-      "Free and open source",
+      "Free and open source (MIT)",
     ],
   },
   zh: {
-    title: "免费开源的 Mac 与 Windows 语音输入工具 | VoicePaste",
+    title: "免费开源的电脑语音输入工具，支持 Windows 和 Mac | VoicePaste",
     description:
-      "VoicePaste 是免费开源的 macOS 与 Windows 语音输入工具，可将语音转为文字，并用自己的大语言模型翻译、润色与整理。",
+      "VoicePaste 是免费开源的电脑语音输入工具，安装包不到 20 MB。按快捷键说话，文字直接粘贴到当前应用；可下载本地模型离线识别，支持中英混说、热词与润色，是免费开源的 Typeless 替代。",
     features: [
       "全局快捷键在任意应用内语音输入",
       "在线或本地语音识别，支持完全离线",
@@ -41,7 +41,8 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     lang,
     "",
     homeCopy[lang].title,
-    homeCopy[lang].description
+    homeCopy[lang].description,
+    { brandedTitle: true }
   )
 }
 export default async function Home({ params }: Props) {

@@ -1,4 +1,5 @@
 import type { Metadata } from "next"
+import Link from "next/link"
 import { notFound } from "next/navigation"
 import { ViewTransition } from "react"
 import { isLocale } from "@/lib/i18n"
@@ -15,10 +16,13 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   return pageMetadata(
     lang,
     "/downloads",
-    lang === "en" ? "Download & release notes" : "下载与更新日志",
     lang === "en"
-      ? "Download VoicePaste for macOS and Windows. Read what's new in each release."
-      : "下载适用于 macOS 与 Windows 的 VoicePaste，查看每个版本的新功能、改进与修复。"
+      ? "Download VoicePaste for Windows & Mac — Free Dictation App"
+      : "下载 VoicePaste：免费的 Windows 与 Mac 电脑语音输入",
+    lang === "en"
+      ? "Download free, open-source dictation for macOS on Apple Silicon or Intel and for Windows x64. Installers are under 20 MB. Release notes for every version are below."
+      : "下载免费开源的 VoicePaste 电脑语音输入工具，支持 macOS（Apple Silicon、Intel）和 Windows x64，安装包不到 20 MB。页面下方有每个版本的更新日志。",
+    { brandedTitle: true }
   )
 }
 export default async function Downloads({ params }: Props) {
@@ -36,6 +40,11 @@ export default async function Downloads({ params }: Props) {
             {latest.version} · <time dateTime={latest.date}>{latest.date}</time>
           </p>
         </div>
+        <p className="mt-4 max-w-2xl text-muted-foreground">
+          {en
+            ? "Free and open-source dictation for macOS on Apple Silicon or Intel and for Windows x64."
+            : "免费开源的电脑语音输入工具，支持 macOS（Apple Silicon、Intel）和 Windows x64。"}
+        </p>
         <section
           className="mt-10"
           aria-label={en ? "Download installers" : "下载安装包"}
@@ -78,6 +87,16 @@ export default async function Downloads({ params }: Props) {
               </div>
             </article>
           </div>
+          <p className="mt-6 text-center text-sm text-muted-foreground">
+            {en ? "New to VoicePaste? Follow the " : "第一次使用？跟着"}
+            <Link
+              className="text-foreground underline underline-offset-4"
+              href={`/${lang}/docs`}
+            >
+              {en ? "quick start" : "快速开始"}
+            </Link>
+            {en ? " to finish setup →" : "完成安装和配置 →"}
+          </p>
         </section>
         <section className="mt-16 md:mt-20" aria-labelledby="history-title">
           <div className="mb-10 flex flex-wrap items-baseline justify-between gap-4">
