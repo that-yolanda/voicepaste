@@ -1,17 +1,22 @@
 ---
 title: "Local speech recognition models"
-description: "Download and configure local recognition models, segmented output, supporting models, inference backends, and voice detection settings."
+description: "Download local speech recognition models for offline speech to text without an API key, then configure segmented output, supporting models, inference backends, and voice detection."
 ---
 
-Local speech models process audio on your device without an API key. Download the model files first; recognition can then run offline using your computer’s memory and processor. See [Model compatibility](/en/docs/compatibility) for models, languages, and capabilities.
+Local speech models turn VoicePaste into an open-source speech to text app that runs on your device. After you download a model, offline speech to text needs no API key; recognition uses your computer’s memory and processor. See [Model compatibility](/en/docs/compatibility) for models, languages, and capabilities.
 
 ## Download and select a model
 
 1. Open **Model Services** and expand **Local ASR**.
 2. Download a model suitable for your language and device. Required voice activity detection (VAD) and punctuation models are prepared according to its configuration.
 3. Wait for the download, open the model row, click **Test**, then **Set as default**. Local models only appear in the top selector after downloading.
+4. Switch to another app, press your shortcut, and say a sentence to confirm the text is pasted. For the full first-run setup, see [Quick start](/en/docs).
 
 ![Updated Model Services and local model settings](/assets/docs/model-services-en.png)
+
+## Languages and dialects
+
+All local models recognize Mandarin Chinese, and most also recognize English. SenseVoice, FunASR-Nano, and Qwen3-ASR support Cantonese. FunASR-Nano also supports Wu, Min Nan, Hakka, Gan, Xiang, and Jin. See [Model compatibility](/en/docs/compatibility) for each model’s full language list.
 
 ## Model tests
 

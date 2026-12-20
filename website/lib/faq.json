@@ -35,6 +35,23 @@
   },
   {
     "question": {
+      "en": "How is VoicePaste different from Typeless or Wispr Flow?",
+      "zh": "和 Typeless、Wispr Flow 有什么区别？"
+    },
+    "answer": {
+      "en": "VoicePaste is free and open source, with no subscription. Run a local model offline without an API key, or bring your own key (BYOK) and pay the provider directly for what you use.",
+      "zh": "VoicePaste 免费开源，没有订阅。可以下载本地模型离线识别，不需要 API Key；也可以自带 API Key（BYOK），按实际用量直接向服务商付费。"
+    },
+    "link": {
+      "path": "/docs/faq#alternatives",
+      "label": {
+        "en": "Read more in the FAQ",
+        "zh": "查看完整解答"
+      }
+    }
+  },
+  {
+    "question": {
       "en": "Can I use it offline?",
       "zh": "可以完全离线使用吗？"
     },

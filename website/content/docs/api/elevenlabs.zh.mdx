@@ -1,11 +1,16 @@
 ---
 title: "ElevenLabs"
-description: "接入 ElevenLabs Scribe v2 Realtime 语音识别：创建带语音转文字权限的 API Key，并配置流式识别。"
+description: "接入 ElevenLabs 实时语音识别：创建带语音转文字权限的 API Key，并在 VoicePaste 中配置流式识别。"
 ---
 
-VoicePaste 接入 ElevenLabs 的 Scribe v2 Realtime，用于实时语音转文字。
+VoicePaste 接入 ElevenLabs 的实时语音识别，边说边转写文字。
 
 ## 1. 语音识别
+
+### 支持的模型
+
+- [Scribe v2 Realtime](https://elevenlabs.io/blog/introducing-scribe-v2-realtime)：实时多语种转写。
+- Scribe v3 Live：多语种识别更准确，并结合上下文判断何时确认文本。
 
 ### 申请 API Key
 
@@ -20,7 +25,7 @@ VoicePaste 接入 ElevenLabs 的 Scribe v2 Realtime，用于实时语音转文�
 
 1. 打开「模型服务」，展开 ElevenLabs；未显示时，点击列表底部「显示其余」。
 2. 在「接入凭证」填写 API Key，完成编辑后保存。
-3. 点击 Scribe v2 Realtime 模型行，先保留默认参数并点击「测试」。成功后「设为默认」。
+3. 点击要使用的模型行，先保留默认参数并点击「测试」。成功后「设为默认」。
 4. 到输入框用快捷键完成一次真实语音输入，确认录音与粘贴可用。
 
 ### 按需调整识别设置
@@ -33,5 +38,3 @@ VoicePaste 接入 ElevenLabs 的 Scribe v2 Realtime，用于实时语音转文�
 
 - [API 权限、账户额度与网络](/zh/docs/faq#online-recognition)
 - [启用热词](/zh/docs/faq#hotwords)
-
-官方参考：[Scribe v2 Realtime](https://elevenlabs.io/blog/introducing-scribe-v2-realtime)
