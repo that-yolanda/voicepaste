@@ -2,6 +2,12 @@ import Link from "next/link"
 import { Check } from "lucide-react"
 import type { Locale } from "@/lib/i18n"
 import asrModels from "@/lib/model-support.json"
+import { summarizeLanguages } from "@/lib/model-languages"
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover"
 
 const llmServices = [
   { name: ["千问/百炼", "Qwen / Bailian"], online: true, guide: "api/qwen" },
@@ -26,6 +32,17 @@ const speechGuides: Record<string, string> = {
   local_asr: "local-models",
 }
 
+// OpenRouter speech models are added by each user from its online catalog,
+// so they are not in the registry-backed catalog; most traits vary by model.
+// VoicePaste transcribes whole clips and sends no hotwords to OpenRouter.
+const openRouterSpeech = {
+  streaming: false,
+  hotwords: false,
+  smoothing: "model",
+  punctuation: "model",
+  itn: "model",
+} as const
+
 const capabilityColumns = [
   ["streaming", "流式输出", "Streaming output"],
   ["hotwords", "热词", "Hotwords"],
@@ -43,9 +60,60 @@ function ModelLanguages({
 }) {
   const en = locale === "en"
   const names = new Intl.DisplayNames([locale], { type: "language" })
-  const languages = codes.map((code) => names.of(code) ?? code)
+  const name = (code: string) => names.of(code) ?? code
   const separator = en ? ", " : "、"
-  return <p>{languages.join(separator)}</p>
+  const { shown, hiddenCount } = summarizeLanguages(codes)
+  if (hiddenCount === 0) return <p>{shown.map(name).join(separator)}</p>
+  return (
+    <p>
+      {shown.map(name).join(separator)}
+      {en ? " " : ""}
+      <Popover>
+        <PopoverTrigger
+          className="cursor-pointer underline decoration-dotted underline-offset-4 hover:decoration-solid"
+          aria-label={
+            en
+              ? `Show all ${codes.length} languages`
+              : `查看全部 ${codes.length} 种语言`
+          }
+        >
+          {en ? `+${hiddenCount} more` : `等 ${codes.length} 种`}
+        </PopoverTrigger>
+        <PopoverContent className="w-80 leading-relaxed">
+          {codes.map(name).join(separator)}
+        </PopoverContent>
+      </Popover>
+    </p>
+  )
+}
+
+function CapabilityCell({
+  value,
+  locale,
+}: {
+  value: boolean | "model"
+  locale: Locale
+}) {
+  const en = locale === "en"
+  if (value === "model") {
+    return (
+      <td className="model-capability text-sm whitespace-nowrap">
+        {en ? "Depends on model" : "取决于模型"}
+      </td>
+    )
+  }
+  return (
+    <td className="model-capability">
+      <span className="sr-only">
+        {value ? (en ? "Yes" : "支持") : en ? "No" : "不支持"}
+      </span>
+      {value ? (
+        <Check size={16} className="mx-auto" aria-hidden="true" />
+      ) : (
+        <span aria-hidden="true">—</span>
+      )}
+    </td>
+  )
 }
 
 export function RecognitionModelsTable({
@@ -120,26 +188,11 @@ export function RecognitionModelsTable({
               {detailed && (
                 <>
                   {capabilityColumns.map(([key]) => (
-                    <td key={key} className="model-capability">
-                      <span className="sr-only">
-                        {model.capabilities[key]
-                          ? en
-                            ? "Yes"
-                            : "支持"
-                          : en
-                            ? "No"
-                            : "不支持"}
-                      </span>
-                      {model.capabilities[key] ? (
-                        <Check
-                          size={16}
-                          className="mx-auto"
-                          aria-hidden="true"
-                        />
-                      ) : (
-                        <span aria-hidden="true">—</span>
-                      )}
-                    </td>
+                    <CapabilityCell
+                      key={key}
+                      value={model.capabilities[key]}
+                      locale={locale}
+                    />
                   ))}
                   <td>
                     <Link
@@ -152,6 +205,34 @@ export function RecognitionModelsTable({
               )}
             </tr>
           ))}
+          <tr>
+            {detailed && <th scope="rowgroup">OpenRouter</th>}
+            <th scope="row">
+              {en
+                ? "Speech models in the OpenRouter catalog"
+                : "OpenRouter 目录中的语音模型"}
+            </th>
+            <td>{en ? "Online" : "在线"}</td>
+            <td className="model-features">
+              <p>{en ? "Depends on model" : "取决于模型"}</p>
+            </td>
+            {detailed && (
+              <>
+                {capabilityColumns.map(([key]) => (
+                  <CapabilityCell
+                    key={key}
+                    value={openRouterSpeech[key]}
+                    locale={locale}
+                  />
+                ))}
+                <td>
+                  <Link href={`/${locale}/docs/models`}>
+                    {en ? "Configure" : "配置指南"}
+                  </Link>
+                </td>
+              </>
+            )}
+          </tr>
         </tbody>
       </table>
     </div>
@@ -257,9 +338,30 @@ export function SupportedModels({ locale }: { locale: Locale }) {
         {en ? "Supported models" : "支持模型"}
       </h2>
       <p className="mt-6 max-w-3xl text-muted-foreground">
-        {en
-          ? "Bring your own API key for online models. Keep audio and text on your device with local recognition and polishing."
-          : "在线模型，填写自己申请的 API Key；本地识别与润色，让音频和文本留在设备上。"}
+        {en ? (
+          <>
+            Bring your own API key for online models. Keep audio and text on
+            your device with{" "}
+            <Link
+              className="text-foreground underline underline-offset-4"
+              href={`/${locale}/docs/local-models`}
+            >
+              local recognition
+            </Link>{" "}
+            and polishing.
+          </>
+        ) : (
+          <>
+            在线模型，填写自己申请的 API Key；
+            <Link
+              className="text-foreground underline underline-offset-4"
+              href={`/${locale}/docs/local-models`}
+            >
+              本地识别
+            </Link>
+            与润色，让音频和文本留在设备上。
+          </>
+        )}
       </p>
       <ModelTables locale={locale} />
       <Link
